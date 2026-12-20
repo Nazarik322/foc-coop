@@ -1,6 +1,11 @@
 name: Party UI Windows
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish verified preview from main
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
@@ -14,11 +19,14 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - name: Build and verify Windows executable
+        id: verify
         shell: pwsh
         working-directory: tools
         run: |
@@ -31,6 +39,7 @@ jobs:
           $v = [Reflection.AssemblyName]::GetAssemblyName($app.FullName).Version.ToString(3)
           if ($app.Name -ne "FoC-Party-UI-$v.exe") { throw 'Version mismatch' }
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "party-ui-v$v") { throw 'Wrong tag' }
+          "tag=party-ui-v$v" >> $env:GITHUB_OUTPUT
           $p = Start-Process $app.FullName -ArgumentList '--invalid-test-argument' -WindowStyle Hidden -PassThru -Wait
           if ($p.ExitCode -ne 2) { throw 'Entry point failed' }
           New-Item -ItemType Directory ../dist | Out-Null
@@ -43,7 +52,7 @@ jobs:
           if-no-files-found: error
   preview:
     needs: build
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/party-ui-v')
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/party-ui-v')) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -53,7 +62,12 @@ jobs:
           name: party-ui-windows
       - name: Publish new preview only
         env:
+          TAG: ${{ needs.build.outputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256.txt
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "FoC Party UI ${GITHUB_REF_NAME#party-ui-v}" --generate-notes FoC-Party-UI-*.exe SHA256.txt
+          echo 'Steam 12831 · Windows x64 · RU/EN. Close the game before updating. This is a menu preview. Online co-op is unverified.' > notes.md
+          if [ "$TAG" = party-ui-v0.6.2 ]; then
+            echo 'Версия в левом нижнем углу экрана «Кооператив», ожидание ответа лобби и возврат к 0.6.1 при наличии копии. Совместное прохождение не подтверждено.' >> notes.md
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "FoC Party UI ${TAG#party-ui-v}" --notes-file notes.md FoC-Party-UI-*.exe SHA256.txt
