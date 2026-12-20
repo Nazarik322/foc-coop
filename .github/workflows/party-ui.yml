@@ -70,4 +70,7 @@ jobs:
           if [ "$TAG" = party-ui-v0.6.2 ]; then
             echo 'Версия в левом нижнем углу экрана «Кооператив», ожидание ответа лобби и возврат к 0.6.1 при наличии копии. Совместное прохождение не подтверждено.' >> notes.md
           fi
+          if [ "$TAG" = party-ui-v0.6.3 ]; then
+            echo 'Закрой игру. Установщик находит библиотеки Steam. Проверь путь или нажми «Обзор…», затем «Установить». В описании CO-OP ищи 0.6.3. Исправлена проверка открытия панели при незаданном флаге родительского меню. Отображение в игре и совместная сессия требуют проверки.' >> notes.md
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "FoC Party UI ${TAG#party-ui-v}" --notes-file notes.md FoC-Party-UI-*.exe SHA256.txt
