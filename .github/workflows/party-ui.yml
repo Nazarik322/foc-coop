@@ -76,4 +76,7 @@ jobs:
           if [ "$TAG" = party-ui-v0.6.4 ]; then
             echo 'Тестовая версия. Загрузка панели объединена с загрузкой выбора главы. Проверены установка и откат на копии. Появление панели и работа лобби в игре не подтверждены. В описании CO-OP ищи 0.6.4.' >> notes.md
           fi
+          if [ "$TAG" = party-ui-v0.6.6 ]; then
+            echo 'Закрой игру перед установкой. Сдвинут номер версии в главном меню. В CO-OP нажми OPEN LOBBY или свободное место. Если игра не подтвердила группу, RETRY после тайм-аута пробует отдельный вызов лобби кампании при доступном онлайне. Установка и откат до 0.6.5 проверены на копии. Приглашения Steam и совместное прохождение не подтверждены.' >> notes.md
+          fi
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --latest=false --title "FoC Party UI ${TAG#party-ui-v}" --notes-file notes.md FoC-Party-UI-*.exe SHA256.txt
