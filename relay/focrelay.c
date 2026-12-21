@@ -147,6 +147,9 @@ static char g_dir[MAX_PATH];
 static SOCKET g_cs = INVALID_SOCKET;          /* join: socket the guest game talks to */
 static struct sockaddr_in g_gameAddr; static int g_haveGame;
 static DWORD g_hostSeen; static unsigned long long g_tx, g_rx;
+static unsigned long long g_sendDrops, g_localDrops;
+enum { LOCAL_BATCH = 32 };
+static int g_backlog;
 static volatile LONG g_quit; static char g_stopWhy[64];
 /* svc mode (2026-10-21, Escalation through the game's menus): one relay per game, started by the DLL. A local UDP
  * control socket (port in relay.status "svcport=") talks to the DLL:
@@ -173,6 +176,7 @@ static void Status(void) {
             g_isSvc ? "svc" : g_isHost ? "host" : "join", g_state, g_me, g_lobby, g_hostId, g_isHost ? g_npeers : (g_hostId ? 1 : 0), g_tx, g_rx,
             g_gamePort, g_localPort, GetCurrentProcessId());
     fprintf(f, "go=%s\nlobbytype=%d\n", g_go, g_lobbyType);
+    fprintf(f, "steamGameDrops=%llu\nlocalGameDrops=%llu\n", g_sendDrops, g_localDrops);
     if (g_isSvc) fprintf(f, "svcport=%d\n", g_svcPort);
     for (int i = 0; i < g_npeers; i++) fprintf(f, "peer=%llu tx=%llu rx=%llu\n", g_peers[i].id, g_peers[i].tx, g_peers[i].rx);
     if (g_fr) { const char* pn = SteamAPI_ISteamFriends_GetPersonaName(g_fr); fprintf(f, "persona=%s\n", pn ? pn : ""); }
@@ -192,13 +196,19 @@ static void Status(void) {
 static void SetState(const char* s) { if (strcmp(s, g_state)) { strncpy(g_state, s, sizeof(g_state) - 1); printf("state: %s\n", s); Status(); } }
 
 static void Ident(NetIdentity* id, uint64_t sid) { memset(id, 0, sizeof(*id)); SteamAPI_SteamNetworkingIdentity_SetSteamID64(id, sid); }
-static void SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
+static int SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
     NetIdentity id; Ident(&id, sid);
     for (int tries = 0; tries < 5; tries++) {
         int r = SteamAPI_ISteamNetworkingMessages_SendMessageToUser(g_nm, &id, d, (uint32_t)n, flags, ch);
-        if (r == 1 /* k_EResultOK */ || !(flags & 8)) return;
-        Sleep(5);
+        if (r == 1 /* k_EResultOK */) return 1;
+        if (!(flags & 8)) break;
+        /* Periodic keepalives already retry. Never stall the other players
+           waiting for the offline peer to accept a heartbeat. */
+        if (ch == CH_CTRL && n == 1 && *(const char*)d == 'K') break;
+        if (tries < 4) Sleep(5);
     }
+    if (ch == CH_GAME) g_sendDrops++;
+    return 0;
 }
 static int IsLobbyMember(uint64_t sid) {
     int n = SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby);
@@ -210,9 +220,15 @@ static Peer* AddPeer(uint64_t sid) {
     if (g_npeers >= MAXPEERS) return NULL;
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
-    bind(s, (struct sockaddr*)&a, sizeof(a));
-    a.sin_port = htons((u_short)g_gamePort); connect(s, (struct sockaddr*)&a, sizeof(a));
-    u_long nb = 1; ioctlsocket(s, FIONBIO, &nb);
+    if (s == INVALID_SOCKET) return NULL;
+    u_long nb = 1;
+    if (bind(s, (struct sockaddr*)&a, sizeof(a)) || ioctlsocket(s, FIONBIO, &nb)) {
+        closesocket(s); return NULL;
+    }
+    a.sin_port = htons((u_short)g_gamePort);
+    if (g_gamePort && connect(s, (struct sockaddr*)&a, sizeof(a))) {
+        closesocket(s); return NULL;
+    }
     Peer* p = &g_peers[g_npeers++]; memset(p, 0, sizeof(*p)); p->id = sid; p->s = s; p->seen = GetTickCount();
     printf("peer %llu (%s) connected, local socket -> 127.0.0.1:%d\n", sid, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, sid), g_gamePort);
     return p;
@@ -356,7 +372,8 @@ static void SvcCommand(const char* c) {
 }
 static void PumpSvc(void) {
     char buf[1500]; struct sockaddr_in from; int fl = sizeof(from), n;
-    while ((n = recvfrom(g_svc, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0) {
+    for (int i = 0; i < LOCAL_BATCH && (n = recvfrom(g_svc, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0; i++) {
+        if (i + 1 == LOCAL_BATCH) g_backlog = 1;
         fl = sizeof(from);
         int first = !g_haveDll; g_dllAddr = from; g_haveDll = 1;
         if (first) SvcEvent("hello %llu %s", g_me, SteamAPI_ISteamFriends_GetPersonaName(g_fr));
@@ -486,6 +503,7 @@ static void PumpSteam(void) {
     void* msgs[64];
     for (int ch = 0; ch < (g_isSvc ? 3 : 2); ch++) {
         int n = SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel(g_nm, ch, msgs, 64);
+        if (n == 64) g_backlog = 1;
         for (int i = 0; i < n; i++) {
             uint8_t* m = (uint8_t*)msgs[i];
             const char* data = *(const char**)m; int size = *(int*)(m + 4);
@@ -500,12 +518,18 @@ static void PumpSteam(void) {
                 if (!p && (g_isSvc || IsLobbyMember(sid))) p = AddPeer(sid);
                 if (p) {
                     p->seen = GetTickCount();
-                    if (ch == CH_GAME) { send(p->s, data, size, 0); p->rx += size; g_rx += size; }
+                    if (ch == CH_GAME) {
+                        if (send(p->s, data, size, 0) == size) { p->rx += size; g_rx += size; }
+                        else g_localDrops++;
+                    }
                     else if (size >= 1 && data[0] == 'B') { for (int k = 0; k < g_npeers; k++) if (&g_peers[k] == p) { DropPeer(k, "said goodbye"); break; } }
                 }
             } else if (sid == g_hostId) {
                 g_hostSeen = GetTickCount();
-                if (ch == CH_GAME && g_haveGame) { sendto(g_cs, data, size, 0, (struct sockaddr*)&g_gameAddr, sizeof(g_gameAddr)); g_rx += size; }
+                if (ch == CH_GAME) {
+                    if (g_haveGame && sendto(g_cs, data, size, 0, (struct sockaddr*)&g_gameAddr, sizeof(g_gameAddr)) == size) g_rx += size;
+                    else g_localDrops++;
+                }
             }
             SteamAPI_SteamNetworkingMessage_t_Release(m);
         }
@@ -516,14 +540,18 @@ static void PumpLocal(void) {
     if (g_isHost || g_isSvc) {
         for (int i = 0; i < g_npeers; i++) {
             int n;
-            while ((n = recv(g_peers[i].s, buf, sizeof(buf), 0)) > 0) { SendTo(g_peers[i].id, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME); g_peers[i].tx += n; g_tx += n; }
+            for (int j = 0; j < LOCAL_BATCH && (n = recv(g_peers[i].s, buf, sizeof(buf), 0)) > 0; j++) {
+                if (SendTo(g_peers[i].id, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME)) { g_peers[i].tx += n; g_tx += n; }
+                if (j + 1 == LOCAL_BATCH) g_backlog = 1;
+            }
         }
     }
     if ((!g_isHost || g_isSvc) && g_cs != INVALID_SOCKET) {
         struct sockaddr_in from; int fl = sizeof(from), n;
-        while ((n = recvfrom(g_cs, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0) {
+        for (int j = 0; j < LOCAL_BATCH && (n = recvfrom(g_cs, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0; j++) {
             if (!g_haveGame || from.sin_port != g_gameAddr.sin_port) { g_gameAddr = from; g_haveGame = 1; SetState("connected: game traffic flows through Steam"); }
-            if (g_hostId) { SendTo(g_hostId, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME); g_tx += n; }
+            if (g_hostId && SendTo(g_hostId, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME)) g_tx += n;
+            if (j + 1 == LOCAL_BATCH) g_backlog = 1;
             fl = sizeof(from);
         }
     }
@@ -656,7 +684,12 @@ int main(int argc, char** argv) {
         if (lobby) SteamAPI_ISteamMatchmaking_JoinLobby(g_mm, lobby);
     }
     DWORD lastStatus = 0, lastKeep = 0, lastSearch = 0, lastGame = GetTickCount();
+    /* Sleep(1) can cost a scheduler tick at each of the four relay hops.
+       Keep the high-resolution timer private to this process and game traffic. */
+    HANDLE timer = g_isList ? NULL : CreateWaitableTimerExW(NULL, NULL, 0x2 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_MODIFY_STATE | SYNCHRONIZE);
+    printf("relay timer: %s\n", timer ? "high resolution" : "standard");
     while (!g_quit) {
+        g_backlog = 0;
         Dispatch(); if (!g_isList) { PumpSteam(); PumpLocal(); }
         if (g_isSvc) PumpSvc();
         DWORD now = GetTickCount();
@@ -713,8 +746,16 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        if (g_backlog) { SwitchToThread(); continue; }
+        if (timer && (g_hostId || g_npeers || (g_isSvc && g_haveDll))) {
+            LARGE_INTEGER due;
+            due.QuadPart = -10000; /* one millisecond relative */
+            if (SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) &&
+                WaitForSingleObject(timer, 10) != WAIT_FAILED) continue;
+        }
         Sleep(1);
     }
+    if (timer) CloseHandle(timer);
     if (g_isHost) for (int i = 0; i < g_npeers; i++) SendTo(g_peers[i].id, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     else if (g_hostId) SendTo(g_hostId, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     if (g_isHost && !g_isSvc && g_lobby) { SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", ""); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "closed", "1"); }   /* a closed lobby: no stale start for a late joiner */

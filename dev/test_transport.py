@@ -43,6 +43,45 @@ def exchange(client, port, server, marker):
             pass
     raise TimeoutError('No UDP round trip')
 
+def two_guest_rtt(server, guests):
+    """Measure relay-only round trips. Both guests send before either gets its reply."""
+    samples = [[], []]
+    endpoints = {}
+    for frame in range(60):
+        start = time.perf_counter()
+        packets = [bytes([index,frame])+bytes(510) for index in range(2)]
+        for (sock,port),data in zip(guests,packets):
+            sock.sendto(data,(LOCAL,port))
+        seen = set()
+        for _ in guests:
+            data,addr = server.recvfrom(2048)
+            index = data[0]
+            assert index in (0,1) and index not in seen and data==packets[index]
+            assert endpoints.setdefault(index,addr)==addr
+            seen.add(index)
+            server.sendto(data,addr)
+        assert endpoints[0]!=endpoints[1]
+        for index in (frame%2,1-frame%2):
+            sock,port = guests[index]
+            assert sock.recvfrom(2048)==(packets[index],(LOCAL,port))
+            samples[index].append((time.perf_counter()-start)*1000)
+        time.sleep(max(0,1/60-(time.perf_counter()-start)))
+    for i,series in enumerate(samples):
+        values = sorted(series)
+        median = (values[29]+values[30])/2
+        print(f'Mock guest {i+1}, 60 round trips (ms): median={median:.2f} p95={values[56]:.2f} max={values[-1]:.2f}')
+    # More than one local batch on a single peer. Check eventual delivery and
+    # routing without assuming any particular order between UDP sockets.
+    burst = {bytes([i,frame]) for i,count in enumerate((40,1)) for frame in range(count)}
+    for data in sorted(burst):
+        server.sendto(data,endpoints[data[0]])
+    for i,(sock,port) in enumerate(guests):
+        expected = {data for data in burst if data[0]==i}
+        while expected:
+            data,addr = sock.recvfrom(2048)
+            assert addr==(LOCAL,port) and data in expected
+            expected.remove(data)
+
 def test(root, tmp):
     build = root/'relay/build'
     mock = build/'mock/steam_api.dll'
@@ -97,6 +136,7 @@ def test(root, tmp):
                 wait(host,lambda s:s.get('peers')=='2')
                 exchange(newcomer,lateport,second,b'late guest')
                 exchange(client,port,second,b'first guest')
+                two_guest_rtt(second,[(client,port),(newcomer,lateport)])
                 write(late,'relay.cmd','quit')
                 assert processes[2].wait(timeout=8)==0
                 wait(host,lambda s:s.get('peers')=='1')
@@ -105,6 +145,9 @@ def test(root, tmp):
             for p in processes:
                 assert p.wait(timeout=10)==0
             assert 'host left' in status(guest)['state']
+            for relay in (host,guest,late):
+                stats = status(relay)
+                assert stats['steamGameDrops']=='0' and stats['localGameDrops']=='0',stats
             print('PASS: mock lobby, rejection/retry, stale commands, two maps, UDP, late join, departures')
     finally:
         for p in processes:

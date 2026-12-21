@@ -4,7 +4,7 @@
 // connection's CurrentNetSpeed are raised to kNetSpeed (checked every 5 s).
 // texsync (ini, default 1): on the host the character texture loaders keep the textures of scripted characters fully
 // resident (Texture2D +0x7c bit 3, +0x88 = 0, NOTES "UpdateTransformer"); the guest has no such loaders for them. The
-// host sends the names of its forced textures (FOCT1 datagrams, every 10 s) and the guest forces the same ones.
+// host sends the names of forced textures in bounded passes with a 10 s pause between passes.
 // g_netSpeed, g_texSync are declared in dinput8.cpp
 static const int kNetSpeed = 100000;
 static MirrorProp g_mpMaxClient = {}, g_mpMaxInet = {}, g_mpNetSpeed = {};
@@ -42,72 +42,186 @@ static void TickNetSpeed(const TickObjs& t) {
 static const int kTexForcedBit = 8;   // Texture2D +0x7c bit 3
 static bool TexIsForced(BYTE* o) { return (*(unsigned*)(o + 0x7c) & kTexForcedBit) != 0; }
 static void TexForce(BYTE* o) { *(unsigned*)(o + 0x7c) |= kTexForcedBit; *(DWORD*)(o + 0x88) = 0; }
-// host: send the names ("Name_Number") of every forced Texture2D in datagrams of up to ~1000 bytes
-static void TickTexSyncHost(const TickObjs& t) {
-    static DWORD last = 0; static unsigned cTex = 0;
-    if (!g_texSync || t.ngame < 1 || t.npc < 2 || g_syncSock == INVALID_SOCKET || GetTickCount() - last < 60000) return;
-    last = GetTickCount();
-    if (!cTex) cTex = ClassIdByName("Texture2D"); if (!cTex) return;
+// Keep only names across ticks. GObjects can change during streaming and GC.
+static const int kTexScan = 24576, kTexPackets = 5, kTexQueue = 128;
+static const DWORD kTexPeriod = 10000, kTexLifetime = 30000;
+static SRWLOCK g_texLock = SRWLOCK_INIT;
+static char g_texRx[kTexQueue][1100];
+static unsigned g_texFirst, g_texCount, g_texDropped;
+static void TexSyncQueue(const char* buf, int len) {
+    if (!g_texSync || len <= 6 || len >= 1100) return;
+    AcquireSRWLockExclusive(&g_texLock);
+    if (g_texCount == kTexQueue) {
+        g_texDropped++;
+        g_texFirst = (g_texFirst + 1) % kTexQueue;
+        --g_texCount;
+    }
+    char* slot = g_texRx[(g_texFirst + g_texCount++) % kTexQueue];
+    memcpy(slot, buf, len); slot[len] = 0;
+    ReleaseSRWLockExclusive(&g_texLock);
+}
+static bool TexPop(char* line) {
+    AcquireSRWLockExclusive(&g_texLock);
+    bool ok = g_texCount != 0;
+    if (ok) {
+        memcpy(line, g_texRx[g_texFirst], 1100);
+        g_texFirst = (g_texFirst + 1) % kTexQueue;
+        --g_texCount;
+    }
+    unsigned dropped = g_texDropped; g_texDropped = 0;
+    ReleaseSRWLockExclusive(&g_texLock);
+    if (dropped) Log("texsync: dropped %u old packets during backlog", dropped);
+    return ok;
+}
+struct TexWanted { char name[96]; unsigned number; DWORD at; };
+static TexWanted g_texWanted[8192];
+static int g_texPending;
+static int TexFind(const char* name, unsigned number, bool insert, DWORD now) {
+    unsigned hash = 2166136261u ^ number;
+    for (const char* q = name; *q; ++q) hash = (hash ^ (unsigned char)*q) * 16777619u;
+    int slot = -1;
+    // Deletions can leave holes. Check the entire bucket before reusing one.
+    for (int i = 0; i < 32; ++i) {
+        int k = (hash + i) & 8191;
+        TexWanted& w = g_texWanted[k];
+        if (!w.name[0]) { if (slot < 0) slot = k; }
+        else if (w.number == number && !strcmp(w.name, name)) {
+            if (insert) w.at = now;
+            return k;
+        }
+    }
+    if (insert && slot >= 0) {
+        TexWanted& w = g_texWanted[slot];
+        strcpy_s(w.name, name); w.number = number; w.at = now; ++g_texPending;
+        return slot;
+    }
+    return -1;
+}
+static void TexForget(TexWanted& w) { w.name[0] = 0; --g_texPending; }
+
+static void TexHostBatch(const TickObjs& t, const char* map, unsigned cls, bool reset, DWORD now) {
+    static DWORD completed;
+    static int cursor, end, players, total;
     TArr* go = GObj();
-    char msg[1100]; int n = _snprintf_s(msg, _TRUNCATE, "FOCT1\n"); int total = 0, packets = 0;
+    if (reset || players != t.npc) { end = 0; completed = now - kTexPeriod; players = t.npc; }
+    if (g_syncSock == INVALID_SOCKET || !go || !go->Data) return;
+    if (!end) {
+        if (now - completed < kTexPeriod) return;
+        cursor = total = 0; end = go->Num;
+    }
+    SyncPeer peers[8]; int count = 0;
+    EnterCriticalSection(&g_syncCs);
+    for (int i = 0; i < g_syncNPeers && i < 8; ++i)
+        if (now - g_syncPeers[i].seen < 10000) peers[count++] = g_syncPeers[i];
+    LeaveCriticalSection(&g_syncCs);
+    if (!count) { cursor = total = end = 0; return; }
+    // Older guests ignore the non-numeric header. Current guests reject late packets from another map.
+    char msg[1100]; int header = _snprintf_s(msg, _TRUNCATE, "FOCT1\n@map %s\n", map);
+    if (header < 0) return;
+    int n = header, packets = 0;
     auto flush = [&]() {
-        if (n <= 6) return;
-        EnterCriticalSection(&g_syncCs);
-        for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
-        LeaveCriticalSection(&g_syncCs);
-        packets++; n = _snprintf_s(msg, _TRUNCATE, "FOCT1\n");
+        if (n == header) return;
+        for (int i = 0; i < count; ++i)
+            o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&peers[i].addr, sizeof(sockaddr_in));
+        ++packets; n = header;
     };
-    for (int i = 0; i < go->Num; i++) {
-        BYTE* o = (BYTE*)go->Data[i];
-        if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cTex || !Rd(o + 0x7c, 0x10) || !TexIsForced(o)) continue;
-        char nm[96]; unsigned num = 0; if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
-        char e[112]; int L = _snprintf_s(e, _TRUNCATE, "%s %u\n", nm, num);
-        if (n + L > 1000) flush();
-        memcpy(msg + n, e, L); n += L; total++;
+    int budget = kTexScan;
+    while (cursor < end && cursor < go->Num && budget-- > 0) {
+        BYTE* o = (BYTE*)go->Data[cursor++];
+        if (!o || !IsObjFast(o) || (*(unsigned*)(o + 0x14) & 0x1fff) != cls ||
+            !Rd(o + 0x7c, 0x10) || !TexIsForced(o)) continue;
+        char nm[96], entry[112]; unsigned num = 0;
+        if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
+        int len = _snprintf_s(entry, _TRUNCATE, "%s %u\n", nm, num);
+        if (len <= 0) continue;
+        if (n + len > 1000) {
+            flush();
+            if (packets == kTexPackets) { --cursor; return; }
+        }
+        memcpy(msg + n, entry, len); n += len; ++total;
     }
     flush();
-    static int lastTotal = -1; if (total != lastTotal) { lastTotal = total; Log("texsync: host has %d forced textures, sent in %d datagram(s)", total, packets); }
-}
-// guest: received names are queued by the network thread and applied on the game thread
-static char g_texRx[16][1100]; static volatile LONG g_texRxHead = 0, g_texRxTail = 0;
-static void TexSyncQueue(const char* buf, int len) {   // network thread (sync.inc SyncFilterIn)
-    LONG h = g_texRxHead; if (h - g_texRxTail >= 16) return;
-    int n = len < 1099 ? len : 1099; memcpy(g_texRx[h % 16], buf, n); g_texRx[h % 16][n] = 0;
-    InterlockedIncrement(&g_texRxHead);
-}
-static void TickTexSyncGuest(const TickObjs& t) {
-    static unsigned cTex = 0; static int forcedTotal = 0;
-    if (!g_texSync || t.ngame > 0 || g_texRxTail == g_texRxHead) return;
-    if (!cTex) cTex = ClassIdByName("Texture2D"); if (!cTex) return;
-    // name -> textures: one pass over GObjects per batch of datagrams
-    static char names[4096][72]; static unsigned nums[4096]; int nn = 0;
-    while (g_texRxTail != g_texRxHead && nn < 4000) {
-        char* p = g_texRx[g_texRxTail % 16] + 6;
-        while (*p && nn < 4096) {
-            char* e = strchr(p, '\n'); if (!e) break; *e = 0;
-            if (sscanf_s(p, "%71s %u", names[nn], (unsigned)sizeof(names[nn]), &nums[nn]) == 2) nn++;
-            p = e + 1;
-        }
-        InterlockedIncrement(&g_texRxTail);
+    if (cursor >= end || cursor >= go->Num) {
+        static int previous = -1;
+        if (previous != total) { Log("texsync: host %d forced textures", total); previous = total; }
+        completed = now; end = 0;
     }
-    if (!nn) return;
-    TArr* go = GObj(); int newly = 0, missing = nn;
-    for (int i = 0; i < go->Num; i++) {
-        BYTE* o = (BYTE*)go->Data[i];
-        if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cTex || !Rd(o + 0x7c, 0x10)) continue;
-        char nm[96]; unsigned num = 0; if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
-        for (int k = 0; k < nn; k++) {
-            if (nums[k] != num || strcmp(names[k], nm)) continue;
-            missing--;
-            if (!TexIsForced(o)) { TexForce(o); newly++; }
-            break;
+}
+static void TexGuestBatch(const char* map, unsigned cls, bool reset, DWORD now) {
+    static int cursor, end;
+    static DWORD completed;
+    if (reset) { cursor = end = 0; completed = now - 1000; }
+    char line[1100]; int overflow = 0;
+    for (int j = 0; j < 8 && TexPop(line); ++j) {
+        char* q = line + 6;
+        if (!strncmp(q, "@map ", 5)) {
+            char* next = strchr(q, '\n'); if (!next) continue;
+            *next = 0; if (strcmp(q + 5, map)) continue;
+            q = next + 1;
+        }
+        while (*q) {
+            char* next = strchr(q, '\n'); if (!next) break;
+            *next = 0;
+            char name[96]; unsigned num;
+            if (sscanf_s(q, "%95s %u", name, (unsigned)sizeof(name), &num) == 2 &&
+                TexFind(name, num, true, now) < 0) ++overflow;
+            q = next + 1;
         }
     }
-    forcedTotal += newly;
-    if (newly || missing) Log("texsync: guest got %d names, forced %d more (total %d), %d not loaded here", nn, newly, forcedTotal, missing);
+    if (overflow) Log("texsync: %d names over cache limit", overflow);
+    if (!g_texPending) { cursor = end = 0; return; }
+    TArr* go = GObj(); if (!go || !go->Data) return;
+    if (!end) {
+        if (now - completed < 1000) return;
+        cursor = 0; end = go->Num;
+        for (auto& w : g_texWanted) if (w.name[0] && now - w.at >= kTexLifetime) TexForget(w);
+    }
+    int budget = kTexScan;
+    while (g_texPending && cursor < end && cursor < go->Num && budget-- > 0) {
+        BYTE* o = (BYTE*)go->Data[cursor++];
+        if (!o || !IsObjFast(o) || (*(unsigned*)(o + 0x14) & 0x1fff) != cls || !Rd(o + 0x7c, 0x10)) continue;
+        char nm[96]; unsigned num = 0;
+        if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
+        int k = TexFind(nm, num, false, now);
+        if (k < 0) continue;
+        if (now - g_texWanted[k].at < kTexLifetime && !TexIsForced(o)) TexForce(o);
+        TexForget(g_texWanted[k]);
+    }
+    if (!g_texPending || cursor >= end || cursor >= go->Num) { completed = now; end = 0; }
 }
 static void TickGfxSync(const TickObjs& t) {
     TickNetSpeed(t);
-    TickTexSyncHost(t);
-    TickTexSyncGuest(t);
+    if (!g_texSync || !g_syncOn) return;
+    static char lastMap[96] = "";
+    static int lastRole = -1;
+    static unsigned cls;
+    char map[96] = ""; if (t.npc) MapName(t, map, sizeof(map));
+    int role = !map[0] ? 0 : t.ngame ? (t.npc >= 2 ? 1 : 0) : 2;
+    bool reset = role != lastRole || strcmp(map, lastMap);
+    if (reset) {
+        if (lastRole >= 0) {
+            AcquireSRWLockExclusive(&g_texLock);
+            // The network can see the new map before the game thread. Keep
+            // tagged packets during travel, discard legacy packets at the boundary.
+            unsigned keep = 0;
+            for (unsigned i=0; role!=1 && i<g_texCount; ++i) {
+                char* packet = g_texRx[(g_texFirst+i)%kTexQueue];
+                if (strncmp(packet+6, "@map ", 5)) continue;
+                const char* tag = packet+11;
+                size_t len = strcspn(tag,"\n");
+                if (role==2 && (strlen(map)!=len || memcmp(tag,map,len))) continue;
+                if (keep!=i) memcpy(g_texRx[(g_texFirst+keep)%kTexQueue],packet,1100);
+                ++keep;
+            }
+            g_texCount = keep;
+            ReleaseSRWLockExclusive(&g_texLock);
+        }
+        if (g_texPending) { memset(g_texWanted, 0, sizeof(g_texWanted)); g_texPending = 0; }
+        cls = 0;
+    }
+    if (role && !cls) { cls = ClassIdByName("Texture2D"); if (!cls) return; }
+    lastRole = role; strcpy_s(lastMap, map);
+    DWORD now = GetTickCount();
+    if (role == 1) TexHostBatch(t, map, cls, reset, now);
+    if (role == 2) TexGuestBatch(map, cls, reset, now);
 }

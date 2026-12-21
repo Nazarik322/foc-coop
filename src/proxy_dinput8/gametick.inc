@@ -217,8 +217,10 @@ static void TickHostFirst(const TickObjs& t) {
 // A player pawn (host or guest) that has been falling for kRescueFallSec seconds (every one-second sample dropped more
 // than kRescueDropPerSec uu) is teleported next to a player that is not falling (its streamed-out area no longer
 // exists, B15/B27). Walking down a level is not a fall (2b goes down 6000 uu in steps). No absolute height limit:
-// chapter 8b lies around z = -64000 (the old z > -20000 check switched rescue off there). Actor.Location is at +0xe4,
-// with a copy at +0x134.
+// chapter 8b lies around z = -64000. Never write a position if the engine rejects the move.
+#include "movement.h"
+static void TpSample(const TickObjs& t);
+static bool TpStable(BYTE* p);
 static const int kRescueFallSec = 7;
 static const float kRescueDropPerSec = 400.0f;
 static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* why);   // tp.inc
@@ -233,12 +235,13 @@ static void TickGfxSync(const TickObjs& t);   // gfxsync.inc
 static void TickKMirror(const TickObjs& t);   // kmirror.inc
 static void TickLobby(const TickObjs& t);     // lobby.inc (overlay.inc)                                          // tp.inc
 static void TickRescue(const TickObjs& t) {
-    if (!g_rescue || t.npc < 2) return;
+    if (!g_rescue || !g_tpSync || t.npc < 2 || TpAnyCinematic()) return;
     BYTE* pawns[16]; int np = 0;
-    for (int a = 0; a < t.npc && np < 16; a++) { BYTE* pw = PawnOf(t.pc[a]); if (pw) pawns[np++] = pw; }
+    for (int a = 0; a < t.npc && np < 16; a++) { BYTE* pw = PawnOf(t.pc[a]); if (IsObjFast(pw) && Movement::Valid(LocOf(pw))) pawns[np++] = pw; }
     if (np < 2) return;
     static BYTE* fp[16]; static float fz[16]; static int fticks[16]; static DWORD lastSample = 0;
     if (GetTickCount() - lastSample < 1000) return;
+    if (GetTickCount()-lastSample>2000) memset(fp,0,sizeof(fp));
     lastSample = GetTickCount();
     int kOf[16];
     for (int a = 0; a < np; a++) {
@@ -250,7 +253,7 @@ static void TickRescue(const TickObjs& t) {
     }
     // anchor: the highest pawn that is not falling
     int anc = -1;
-    for (int a = 0; a < np; a++) if (kOf[a] >= 0 && fticks[kOf[a]] == 0 && (anc < 0 || LocOf(pawns[a])[2] > LocOf(pawns[anc])[2])) anc = a;
+    for (int a = 0; a < np; a++) if (kOf[a] >= 0 && fticks[kOf[a]] == 0 && TpStable(pawns[a]) && (anc < 0 || LocOf(pawns[a])[2] > LocOf(pawns[anc])[2])) anc = a;
     if (anc < 0) return;   // everybody falls: death and the checkpoint restart handle it
     float* ref = LocOf(pawns[anc]);
     for (int a = 0; a < np; a++) {
@@ -259,14 +262,9 @@ static void TickRescue(const TickObjs& t) {
         float* loc = LocOf(pawns[a]);
         if (ref[2] - loc[2] < 1500.0f) continue;
         static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 20) Log("rescue: pawn %p fell %d s to z=%.0f, moving next to %p (%.0f,%.0f,%.0f)", pawns[a], fticks[k], loc[2], pawns[anc], ref[0], ref[1], ref[2]);
-        if (g_tpSync) {
-            if (TpGuestNear(pawns[anc], pawns[a], nullptr, "rescue")) { fticks[k] = 0; fz[k] = LocOf(pawns[a])[2]; continue; }   // tp.inc: native SetLocation
-            if (TpAnyCinematic()) continue;   // retry after the cutscene; the pawn keeps its fall count
+        if (TpGuestNear(pawns[anc], pawns[a], nullptr, "rescue")) {
+            fticks[k] = 0; fz[k] = LocOf(pawns[a])[2];
         }
-        float nx = ref[0] + 400.0f, ny = ref[1], nz = ref[2] + 120.0f;
-        loc[0] = nx; loc[1] = ny; loc[2] = nz;
-        float* loc2 = (float*)(pawns[a] + 0x134); loc2[0] = nx; loc2[1] = ny; loc2[2] = nz;
-        fticks[k] = 0; fz[k] = nz;
     }
 }
 
@@ -1163,6 +1161,7 @@ static void GameTick() {
     TickObjs t = {};
     TickCollect(go, t);
     g_to = t;
+    TpSample(t);
     g_playerCount = t.npc;
     TickForceChar(t);
     TickMaxPlayers(t);

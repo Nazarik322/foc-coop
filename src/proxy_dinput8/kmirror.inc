@@ -49,19 +49,20 @@ static bool KpImpulse(BYTE* op, int idx, const char* why) {
     if (!Rd(in, 12) || in->Num < 1 || in->Num > 16 || idx < 0 || idx >= in->Num) { Log("kmirror: %s input %d of %d invalid", why, idx, in->Num); return false; }
     int s = in->Num >= 2 ? KpStride(in) : (g_kpStride ? g_kpStride : 0);
     char desc[64] = "?";
-    if (s) KpFStr((BYTE*)in->Data + idx * s, desc, sizeof(desc));
-    else if (!KpFStr((BYTE*)in->Data, desc, sizeof(desc))) { Log("kmirror: %s no input stride yet", why); return false; }
+    if ((!s && idx != 0) || !in->Data || !KpFStr((BYTE*)in->Data + idx * s, desc, sizeof(desc))) return false;
     BYTE* link = (BYTE*)in->Data + idx * (s ? s : 0);
     BYTE* parent = *(BYTE**)(op + g_kpParent.off);
     if (!IsObjFast(parent)) { Log("kmirror: %s has no parent sequence", why); return false; }
     TArr* act = (TArr*)(parent + g_kpActive.off);
-    if (!Rd(act, 12) || act->Num < 0 || act->Num > 4096) { Log("kmirror: %s parent active list invalid", why); return false; }
-    *(DWORD*)(link + 0x0c) |= 1;   // bHasImpulse: first bit after the 12-byte LinkDesc
+    if (!Rd(act, 12) || act->Num < 0 || act->Num > 4096 || act->Max < act->Num ||
+        (act->Max && !act->Data) || (act->Num && !Rd(act->Data, act->Num * sizeof(void*))) ||
+        !Rd(link, 16)) return false;
     bool queued = false; for (int i = 0; i < act->Num; i++) if (act->Data[i] == op) queued = true;
     if (!queued) {
         if (act->Num >= act->Max) { void* d = GameRealloc(act->Data, (act->Max + 8) * 4); if (!d) return false; act->Data = (void**)d; act->Max += 8; }
         act->Data[act->Num++] = op;
     }
+    *(DWORD*)(link + 0x0c) |= 1;   // Publish only after queue insertion succeeds.
     char on[96]; ObjLabel(op, on, sizeof(on));
     Log("kmirror: %s impulse %s input %d '%s' (count %d, %s)", why, on, idx, desc, *(int*)(op + 0x70), queued ? "already queued" : "queued");
     return true;
@@ -88,7 +89,7 @@ static void TickKMirror(const TickObjs& t) {
 
 // ---------------------------------------------------------------- the mirror (ini kmirror, default 1)
 // Host: every op activation the Kismet tracker sees (trace.inc) is offered to KMirrorHostOp; ops of a whitelisted class
-// with a known input are sent to the guests at once ("FOCK1\n<OpLabel> <input>\n"). The input that fired is not kept by
+// with a known input are sent to the guests at once ("FOCK1\n<OpLabel> <input> <map>\n"). The input that fired is not kept by
 // the engine, so it is inferred: ToggleHidden from the first target's bHidden after the op (hidden = "Hide" 0, else
 // "Show" 1); single-input classes use 0. Guest: queued by the network thread, run on the game thread with KpImpulse
 // on the op of the same name in its own copy of the level (map label -> op built once per map).
@@ -119,42 +120,132 @@ static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismet
         return;
     }
     char lab[96]; ObjLabel(op, lab, sizeof(lab));
-    char msg[160]; int n = _snprintf_s(msg, _TRUNCATE, "FOCK1\n%s %d\n", lab, in);
+    char map[96]; MapName(g_to, map, sizeof(map));
+    if (!lab[0] || map[0] != 'L' || map[1] < '0' || map[1] > '9') return;
+    char msg[208]; int n = _snprintf_s(msg, _TRUNCATE, "FOCK1\n%s %d %s\n", lab, in, map);
+    if (n <= 0) return;
     EnterCriticalSection(&g_syncCs);
     for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
     LeaveCriticalSection(&g_syncCs);
     Log("kmirror: host sent %s input %d", lab, in);
 }
-static char g_kmRx[256][128]; static volatile LONG g_kmHead = 0, g_kmTail = 0;
-static void KMirrorQueue(const char* buf, int len) {   // network thread
-    LONG h = g_kmHead; if (h - g_kmTail >= 256) return;
-    int n = len < 127 ? len : 127; memcpy(g_kmRx[h % 256], buf, n); g_kmRx[h % 256][n] = 0;
-    InterlockedIncrement(&g_kmHead);
+// Network thread copies only text. Game thread owns the pending set and index.
+// Never retain a UObject pointer while streamed levels can be unloaded.
+struct KmPacket { DWORD at; char text[208]; };
+struct KmPending { DWORD at; char label[96], map[96]; int input; };
+static KmPacket g_kmRx[256];
+static unsigned g_kmHead, g_kmTail;
+static void KMirrorQueue(const char* buf, int len) {
+    if (!g_kMirror || len <= 6 || len >= (int)sizeof(g_kmRx[0].text)) return;
+    EnterCriticalSection(&g_syncCs);
+    if (g_kmHead - g_kmTail == 256) ++g_kmTail;
+    KmPacket& pkt = g_kmRx[g_kmHead++ % 256];
+    pkt.at = GetTickCount();
+    memcpy(pkt.text, buf, len); pkt.text[len] = 0;
+    LeaveCriticalSection(&g_syncCs);
+}
+static bool KmMatches(BYTE* obj, const KmPending& p) {
+    if (!IsObjFast(obj) || !TraceIsSeqOp(obj)) return false;
+    char actual[96] = "";
+    ObjLabel(obj, actual, sizeof(actual));
+    return !strcmp(actual, p.label);
+}
+static bool KmAllowed(BYTE* obj, const KmPending& p, DWORD now) {
+    char cls[96] = "";
+    if (!ClassNameOf(obj, cls, sizeof(cls))) return false;
+    if (!strcmp(cls, "SeqAct_ToggleHidden")) return p.input == 0 || p.input == 1;
+    return p.input == 0 && (!strcmp(cls, "SeqAct_SetMaterial") || !strcmp(cls, "SeqAct_ForceActorMipsResident") ||
+        (!strcmp(cls, "SeqAct_CameraShake") && now - p.at <= 1000));
 }
 static void TickKMirrorGuest(const TickObjs& t) {
-    static std::unordered_map<std::string, BYTE*> ops; static char opsMap[96] = ""; static DWORD indexedAt = 0;
-    if (!g_kMirror || t.ngame > 0 || g_kmTail == g_kmHead) return;
+    static std::unordered_map<std::string, int> ops;
+    static char indexedMap[96] = "";
+    static KmPending pending[256];
+    static int count, cursor, end;
+    static DWORD scannedAt, lastTry;
+    KmPacket batch[16]; int received = 0;
+    if (!g_syncOn) return;
+    EnterCriticalSection(&g_syncCs);
+    if (!g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
+    while (g_kmTail != g_kmHead && received < 16) batch[received++] = g_kmRx[g_kmTail++ % 256];
+    LeaveCriticalSection(&g_syncCs);
+    if (!g_kMirror || t.ngame > 0) {
+        count = end = 0; indexedMap[0] = 0;
+        return;
+    }
+    if (!received && !count) return;
+    DWORD now = GetTickCount();
+    if (!received && !end && now - lastTry < 250) return;
     char map[96]; MapName(t, map, sizeof(map));
-    // only in the story map with our own pawn: ops that arrive while the guest is still loading wait in the queue
-    // (running them during the join hung the guest, 2026-10-20)
-    BYTE* own = nullptr; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) own = PawnOf(t.pc[a]);
-    if (!own || !StoryMapNow(t)) { return; }
-    // (re)index on a new map, and again (at most every 5 s) when an op is missing: streamed sublevels bring their own
-    // Kismet later (2026-10-20: "guest has no op SeqAct_ToggleHidden_3081")
-    bool missing = false;
-    for (LONG q = g_kmTail; q != g_kmHead && !missing; q++) { char lab[96] = ""; sscanf_s(g_kmRx[q % 256] + 6, "%95s", lab, (unsigned)sizeof(lab)); missing = ops.find(lab) == ops.end(); }
-    if (strcmp(map, opsMap) || ops.empty() || (missing && GetTickCount() - indexedAt > 5000)) {
-        ops.clear(); strncpy_s(opsMap, map, _TRUNCATE); indexedAt = GetTickCount();
-        TArr* go = GObj();
-        for (int i = 0; i < go->Num; i++) { BYTE* o = (BYTE*)go->Data[i]; if (!o || !TraceIsSeqOp(o)) continue; char lab[96]; ObjLabel(o, lab, sizeof(lab)); if (lab[0]) ops[lab] = o; }
-        Log("kmirror: guest indexed %d Kismet ops on %s", (int)ops.size(), map);
+    bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
+    if (strcmp(map, indexedMap)) {
+        // Retire requests from the departed chapter. Tagged requests for a new
+        // map may already have arrived before the guest left the loading screen.
+        int keep = 0;
+        for (int i = 0; i < count; ++i)
+            if (strcmp(pending[i].map, indexedMap)) pending[keep++] = pending[i];
+        count = keep; ops.clear(); end = 0; scannedAt = now - 1500;
+        strncpy_s(indexedMap, map, _TRUNCATE);
     }
-    while (g_kmTail != g_kmHead) {
-        char lab[96] = ""; int in = 0;
-        sscanf_s(g_kmRx[g_kmTail % 256] + 6, "%95s %d", lab, (unsigned)sizeof(lab), &in);
-        InterlockedIncrement(&g_kmTail);
-        auto it = ops.find(lab);
-        if (it == ops.end() || !IsObjFast(it->second)) { Log("kmirror: guest has no op %s", lab); continue; }
-        KpImpulse(it->second, in, "guest mirror");
+    bool ready = false;
+    for (int i = 0; story && i < t.npc; ++i)
+        if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i]) && PawnOf(t.pc[i])) { ready = true; break; }
+    for (int i = 0; i < received; ++i) {
+        KmPending p = {}; p.at = batch[i].at;
+        int n = sscanf_s(batch[i].text + 6, "%95s %d %95s", p.label, (unsigned)sizeof(p.label),
+                         &p.input, p.map, (unsigned)sizeof(p.map));
+        if (n == 2 && ready) strncpy_s(p.map, map, _TRUNCATE); // legacy, only when already in play
+        if (n < 2 || p.input < 0 || p.input > 1 || p.map[0] != 'L' || p.map[1] < '0' || p.map[1] > '9') continue;
+        // Only the most recent visibility/material state matters while loading.
+        int j = 0;
+        while (j < count && (strcmp(pending[j].map, p.map) || strcmp(pending[j].label, p.label))) ++j;
+        if (j == 256) {
+            memmove(pending, pending + 1, 255 * sizeof(*pending)); j = 255;
+        } else if (j == count) ++count;
+        pending[j] = p;
     }
+    // Scan in slices, including while a retry is waiting. Do not retain an
+    // old object's address when the engine reuses its slot between frames.
+    TArr* go = GObj();
+    if (!go || !go->Data) return;
+    if (ready && !end && now - scannedAt >= 1500) {
+        for (int i = 0; i < count; ++i) {
+            if (strcmp(pending[i].map, map) || ops.count(pending[i].label)) continue;
+            ops.clear(); cursor = 0; end = go->Num; break;
+        }
+    }
+    if (ready && end) {
+        int budget = 8192;
+        while (cursor < end && cursor < go->Num && budget-- > 0) {
+            int idx = cursor++;
+            BYTE* o = (BYTE*)go->Data[idx];
+            if (!o || !TraceIsSeqOp(o)) continue;
+            char lab[96] = ""; ObjLabel(o, lab, sizeof(lab));
+            if (lab[0]) ops[lab] = idx;
+        }
+        if (cursor >= end || cursor >= go->Num) { end = 0; scannedAt = now; }
+        else if (!received && now - lastTry < 250) return;
+    }
+    lastTry = now;
+    int keep = 0, budget = 16;
+    for (int i = 0; i < count; ++i) {
+        KmPending& p = pending[i];
+        if (now - p.at >= 30000) { Log("kmirror: expired %s on %s", p.label, p.map); continue; }
+        if (ready && budget && !strcmp(map, p.map)) {
+            auto it = ops.find(p.label);
+            if (it != ops.end()) {
+                int slot = it->second;
+                BYTE* o = slot >= 0 && slot < go->Num ? (BYTE*)go->Data[slot] : nullptr;
+                if (!KmMatches(o, p)) ops.erase(it);
+                else if (!KmAllowed(o, p, now)) continue;
+                else {
+                    --budget;
+                    if (KpImpulse(o, p.input, "guest mirror")) continue;
+                }
+            }
+        }
+        pending[keep++] = p;
+    }
+    count = keep;
+    if (!count) end = 0;
 }

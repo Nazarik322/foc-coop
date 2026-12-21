@@ -65,7 +65,10 @@ static void SceneNoteOp(const TickObjs& t, BYTE* op, const char* cls) {
 // a guest's pawn was moved on the server: move its own copy too (ClientSetLocation RPC), else the guest's next move
 // undid it and reconcile put the server copy back (4 copies, 2026-10-24); no reconcile for 6 s meanwhile
 static void SceneClientMove(BYTE* pc, BYTE* p) {
-    g_reconcileHold = GetTickCount() + 6000;
+    if (TpTrack* track=TpFind(p)) {
+        track->trail.resetAfterMove(GetTickCount());
+        track->drift={};
+    }
     if (IsLocalPC(pc)) return;
     DWORD parms[16] = {0}; memcpy(parms, LocOf(p), 12); memcpy(parms + 3, p + 0xf0, 12);   // NewLocation, NewRotation
     bool ok = CallScript(pc, "ClientSetLocation", parms, sizeof(parms));
@@ -88,7 +91,6 @@ static void SceneGather(const TickObjs& t, BYTE* actPc, const char* why) {
         if (TpDist(LocOf(p), LocOf(ap)) < 1200.0f && TpDist(v, at) < 1200.0f) { nearby++; continue; }
         if (!TpGuestNear(ap, p, nullptr, IsLocalPC(pc) ? "scene host" : "scene guest")) continue;
         moved++;
-        SceneClientMove(pc, p);
     }
     char an[64]; ObjLabel(actPc, an, sizeof(an));
     Log("scene: %s - gathered at %s: %d moved, %d already near", why, an, moved, nearby);
