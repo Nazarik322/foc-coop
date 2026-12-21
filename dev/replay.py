@@ -66,6 +66,15 @@ def replay(raw,sha,movie):
     s.click()
     results['confirmed_at_1300ms']=dict(caption=label,actions=s.log[3:])
     if movie!=MOVIE:assert label=='FRIENDS' and s.log[3:]==['check','friends']
+    s=create();live(s,[0,1]);s.frame();s.answers=[True,True]
+    s.choose(2)
+    if movie==MOVIE:assert not s.sent_maps and s.log==['check','check','lobby']
+    else:
+        assert s.sent_maps==[int(s.map_ids[2])]
+        s.states['<CurrentGame:SelectedMapID>']=s.map_ids[2]
+        s.frame()
+        assert '[FOCQA] map_ack' in s.traces
+    results['host_chapter']={'sent':len(s.sent_maps),'ack':'[FOCQA] map_ack' in s.traces}
     return dict(source='simulation',movie_sha256=movie,results=results)
 
 def compare(installed,local=LOCAL):

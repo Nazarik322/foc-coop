@@ -71,7 +71,7 @@ def stage(target):
     require(Package(unpack(result)).obj(317)[228:-752]==new,'movie did not match tests')
     check_logs()
     rows=list(simulate())
-    require(len(rows)>=344 and sum(tested.values())>=320,'missing scenarios')
+    require(len(rows)>=610 and sum(tested.values())>=320,'missing scenarios')
     from replay import replay
     replay(result,digest(result),digest(new))
     atomic(OUT/'simulated.jsonl',''.join(json.dumps(row)+'\n' for row in rows).encode())

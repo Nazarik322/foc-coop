@@ -357,9 +357,29 @@ def trace(a,phase):
     bridge=a.member(a.member(a.var('flash'),'external'),'ExternalInterface')
     return a.call(bridge,'call',a.p('Debug.Trace'),a.p('[FOCQA] '+phase))+op(23)
 
+def chapter_dispatch(a):
+    return a.call(a.var('fcRoster'),'selectChapter')+op(23)
+
+def chapter_actions(m):
+    # Redirect the unlocked itemClick only. Preserve the stock solo branch and
+    # relocate the two forward branches that span the old fcPick call.
+    a=Asm(m,89929)
+    dispatch=chapter_dispatch(a)
+    delta=len(dispatch)-27
+    start=89932+h(m,89930)
+    body=bytearray(m[start:100049])
+    require(m[100049:100076].hex()=='960500070000000096020008e31c9608000066635069636b005217','chapter callback')
+    for pos,dest in ((99939,100081),(100002,100076)):
+        require(m[pos]==157 and pos+5+h(m,pos+3)==dest,'chapter branch')
+        body[pos+3-start:pos+5-start]=short(dest-pos-5+delta)
+    require(h(m,99743)==100108-99745,'launchMap length')
+    body[99743-start:99745-start]=short(100108-99745+delta)
+    return bytes(body)+dispatch+m[100076:100311]
+
 def panel_code(m):
     # Reuse the loader's short pool in a new self-contained DoAction.
     a=Asm(m,89929)
+    chapter_dispatch(a)  # allocate the same two constant slots as chapter_actions
     p=a.p
     get=a.member
     setv=a.set
@@ -518,18 +538,70 @@ def panel_code(m):
           setv(r(1),'_visible',p(False))+setv(r(2),'LaunchURL',mapfile)+
           trace(a,'solo_start')+call(r(2),'initiateLoadCampaignWaitForLogin')+op(23))
     setup+=setv(own,'onRelease',fn(solo))
+    # MapId is a datastore value, not the list index or mapDataStoreRow.
+    # Only an explicit validated launchMap event can send a host selection.
+    def integer(x,low,high):
+        return (typed(x,'number')+x+p(low-1)+op(103)+op(16)+
+                x+p(high)+op(103)+op(18)+op(16)+x+p(1)+op(63)+p(0)+op(102)+op(16))
+    def map_column(key,index):
+        return call(ds,'ReadCollectionValue',p('<TnMenuItems:Maps>'),p(key),index)
+    selected_id=call(ds,'ReadValue',p('<CurrentGame:SelectedMapID>'))
+    pending_id=get(panel,'pendingId')
+    clear_map=setv(panel,'pendingId',p(None))+setv(panel,'mapDeadline',p(0))
+    def canonical(raw):
+        return (typed(raw,'number')+typed(raw,'string')+op(17)+
+                eq(add(p(''),raw),add(p(''),raw+op(74)))+op(16)+integer(raw+op(74),1,2147483647)+op(16))
+    request=(reject(guard)+reject(get(panel,'_visible'))+
+             iff(online+op(18),call(global_,'fcPick')+op(23)+void)+
+             reject(active)+reject(get(panel,'rosterVerified'))+
+             reject(typed(container,'movieclip')+op(18))+
+             reject(get(panel,'mapDeadline')+now+op(103)+op(18))+
+             get(panel,'_parent')+store(2)+ix+store(4)+reject(integer(r(4),0,12))+
+             reject(eq(available,p('unlocked')))+reject(eq(get(global_,'fcRow'),pick))+
+             reject(integer(pick,0,65535))+reject(valid(mapfile))+
+             reject(eq(map_column('MapFilename',pick),mapfile))+
+             map_column('MapId',pick)+store(5)+reject(canonical(r(5)))+
+             r(5)+op(74)+store(6)+reject(checked)+reject(active)+
+             reject(eq(get(panel,'verifiedOwner'),call(ds,'ReadValue',p('<PlayerOwner:PlayerName>'))))+
+             reject(eq(map_column('MapId',pick),r(5)))+
+             selected_id+store(7)+iff(canonical(r(7))+eq(r(7)+op(74),r(6))+op(16),trace(a,'map_current')+void)+
+             reject(active)+
+             setv(panel,'pendingId',r(6))+setv(panel,'mapDeadline',add(now,p(8000)))+
+             setv(panel,'nextPoll',p(0))+trace(a,'map_request')+
+             call(get(a.var('HmExternalInterface'),'Online'),'SetSelectedMapID',r(6))+op(23))
+    setup+=setv(panel,'selectChapter',fn(request))+clear_map
+    # Observe the engine's value independently on each client. Never infer a
+    # successful selection from the return value of SetSelectedMapID.
+    txt=lambda name,ru,en:field(r(1),name,loc(r(1),ru,en))
+    # Resolve the shared ID against this client's own chapter table. Multiple
+    # chapters can use a single map; never guess a chapter in that case.
+    chapter_row=get(get(panel,'_parent'),'DLC_Data')+r(4)+op(78)+p('mapDataStoreRow')+op(78)
+    resolve=(setv(panel,'seenChapter',p(None))+p(0)+store(4)+p(0)+store(5)+
+             loop(r(4)+p(13)+op(72),chapter_row+store(6)+
+                  iff(integer(r(6),0,65535),map_column('MapId',r(6))+store(7)+
+                      iff(canonical(r(7))+eq(r(7)+op(74),r(3))+op(16),inc(5)+r(4)+op(80)+store(8)))+inc(4))+
+             iff(eq(r(5),p(1)),setv(panel,'seenChapter',r(8))))
+    observed=(selected_id+store(3)+
+              iff(canonical(r(3)),r(3)+op(74)+store(3),p(None)+store(3))+
+              iff(ne(get(panel,'seenId'),r(3)),setv(panel,'seenId',r(3))+
+                  setv(panel,'seenChapter',p(None))+iff(typed(r(3),'number'),trace(a,'map_seen')+resolve))+
+              iff(typed(get(panel,'seenChapter'),'number'),
+                  field(panel,'hint',add(loc(panel,'ГЛАВА ЛОББИ  ','LOBBY CHAPTER  '),get(panel,'seenChapter'))))+
+              iff(typed(pending_id,'number'),
+                  iff(get(panel,'mapDeadline')+now+op(103),
+                      iff(eq(pending_id,r(3)),clear_map+trace(a,'map_ack'),txt('hint','ОЖИДАНИЕ КАРТЫ','WAITING FOR MAP')),
+                      clear_map+trace(a,'map_timeout')+txt('hint','КАРТА НЕ ПОДТВЕРЖДЕНА','MAP NOT CONFIRMED'))))
     # Keep numerical IDs private. Only use an already available display alias.
     bridge=get(get(a.var('flash'),'external'),'ExternalInterface')
     alias=lambda name:call(bridge,'call',p('Online.SteamPersonaName'),name)
     cut=lambda name:call(name,'substr',p(0),p(15))
-    txt=lambda name,ru,en:field(r(1),name,loc(r(1),ru,en))
     defaults=(setv(r(1),'allow',p(True))+setv(get(r(1),'enter'),'_alpha',p(100))+field(r(1),'count',p('1 / 4'))+
               txt('who0','ВЫ','YOU')+txt('role0','ВЕДУЩИЙ','HOST')+
               txt('status','ЛОКАЛЬНАЯ ГРУППА','LOCAL GROUP')+
               p(1)+store(5)+loop(p(reg(5),4)+op(72),
                row(r(1),'who',r(5),loc(r(1),'СВОБОДНО','OPEN SLOT'))+
                row(r(1),'role',r(5),loc(r(1),'ДРУГ','FRIEND'))+inc(5)))
-    hold=setv(r(1),'allow',p(False))+setv(get(r(1),'enter'),'_alpha',p(45))+txt('role0','УЧАСТНИК','PLAYER')+txt('status','ВЫБИРАЕТ ВЕДУЩИЙ','HOST SELECTS')+void
+    hold=setv(r(1),'allow',p(False))+setv(get(r(1),'enter'),'_alpha',p(45))+txt('role0','УЧАСТНИК','PLAYER')+txt('status','ВЫБИРАЕТ ВЕДУЩИЙ','HOST SELECTS')
     # Keep connecting players separate. Placeholders never occupy a connected slot.
     # De-duplicate records by the roster key, never by the display alias.
     def unseen(array,count,body):
@@ -572,9 +644,11 @@ def panel_code(m):
         iff(elapsed+p(8000)+op(72),wait,failed)))
     poll=(reject(get(r(1),'nextPoll')+now+op(103)+op(18))+
           setv(r(1),'nextPoll',add(now,p(1200)))+
-          defaults+ds+store(2)+iff(campaign+op(18),feedback+void)+
-          txt('hint','Список игроков','Player list')+iff(host+op(18),transition('guest')+caption(panel,'ВЕДУЩИЙ','HOST ONLY')+hold)+
-          caption(panel,'ПРОВЕРКА','CHECKING ROSTER')+
+          defaults+setv(panel,'rosterVerified',p(False))+ds+store(2)+
+          iff(campaign+op(18),clear_map+setv(panel,'seenId',p(None))+setv(panel,'seenChapter',p(None))+feedback+void)+
+          txt('hint','Список игроков','Player list')+setv(panel,'localHost',host)+
+          iff(get(panel,'localHost'),caption(panel,'ПРОВЕРКА','CHECKING ROSTER'),
+              clear_map+transition('guest')+caption(panel,'ВЕДУЩИЙ','HOST ONLY')+hold)+
           owners+store(3)+reject(valid(r(3)))+count+store(4)+
           reject(typed(r(4),'number')+p(reg(4),0)+op(103)+op(16)+p(reg(4),16)+op(103)+op(18)+op(16)
                  +p(reg(4),1)+op(63)+p(0)+op(102)+op(16))+
@@ -582,19 +656,22 @@ def panel_code(m):
           p(0)+op(66)+store(12)+p(0)+store(13)+
           loop(p(reg(5),reg(4))+op(72),collect)+
           reject(eq(r(7),p(1))+p(reg(8),4)+op(72)+op(16))+
-          reject(campaign+host+op(16)+eq(owners,r(3))+op(16)+eq(count,r(4))+op(16))+
-          txt('status','ЛОББИ КАМПАНИИ','CAMPAIGN LOBBY')+
-          txt('hint','Выбор друга в меню игры','Select a friend in game')+
-          caption(panel,'ДРУЗЬЯ','FRIENDS')+
+          reject(campaign+eq(host,get(panel,'localHost'))+op(16)+eq(owners,r(3))+op(16)+eq(count,r(4))+op(16))+
+          iff(get(panel,'localHost'),
+              setv(panel,'rosterVerified',p(True))+setv(panel,'verifiedOwner',r(3))+
+              txt('status','ЛОББИ КАМПАНИИ','CAMPAIGN LOBBY')+
+              txt('hint','Выбор друга в меню игры','Select a friend in game')+
+              caption(panel,'ДРУЗЬЯ','FRIENDS'))+
           field(r(1),'count',add(r(8)+op(80),p(' / 4')))+
           alias(r(3))+store(11)+iff(valid(r(11))+ne(r(11),r(3))+op(16),field(r(1),'who0',cut(r(11))))+
           p(0)+store(5)+loop(p(reg(5),reg(8))+op(72),display)+
           r(8)+op(80)+store(10)+p(0)+store(5)+
           loop(p(reg(5),reg(13))+op(72)+p(reg(10),4)+op(72)+op(16),pending)+
+          iff(get(panel,'localHost')+op(18),observed+void)+
           b''.join(setv(get(panel,'slot'+str(i)),'_visible',r(10)+p(i)+op(103)+op(18)) for i in range(1,4))+
           iff(r(10)+p(4)+op(72),setv(panel,'canInvite',p(True))+transition('host'),
               transition('full')+caption(panel,'ОТРЯД ПОЛОН','SQUAD FULL')+txt('hint','Нет свободных мест','No open slots'))+
-          iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable')))
+          observed+iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable')))
     init=setup+setv(panel,'prepared',p(True))
     tick=iff(guard+op(18),setv(panel,'_visible',p(False))+void)+iff(get(panel,'prepared')+op(18),init)+poll
     mount=(setv(attached,'_visible',p(True))+setv(attached,'onEnterFrame',fn(tick))+
@@ -644,7 +721,7 @@ def add_roster(m):
     pc=panel_code(m)
     split=3+h(pc,1)
     require(m[100311:100313]==bytes([7,0]),'chapter stop')
-    original=m[89932+h(m,89930):100311]
+    original=chapter_actions(m)
     action=pc[:split]+original+pc[split:-1]+m[100311:100313]
     chapter=swf_tag(39,m[87095:89923]+place(636,175,563,-183,'fcRoster')+swf_tag(12,action)+STOP)
     badge=edit(637,228,26,15,0x98ecfa).replace(bytes([13,49])+short(93),bytes([141,49])+short(93))

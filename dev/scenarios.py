@@ -12,6 +12,64 @@ def simulate():
         cases[name]+=1
         return dict(source='simulation',scenario=name,actions=s.log,events=s.traces)
     for ru in (False,True):
+        for idx in range(13):
+            for case in ('ack','guest','locked','stale','denied','host_change','wrong_reply','offline','solo'):
+                s=State(ru,case!='solo')
+                if case not in ('offline','solo'):live(s,[0,1])
+                if case=='guest':s.states['<CurrentGame:IsHost>']=False
+                if case=='locked':s.screen['mapAvailabilityArr'][idx]='locked'
+                s.load()
+                if case=='host_change':s.states['<CurrentGame:IsHost>']=False
+                s.answers=[case!='denied',True]
+                s.choose(idx,stale=case=='stale')
+                if case in ('ack','wrong_reply'):
+                    expect=int(s.map_ids[idx])
+                    assert s.sent_maps==[expect] and s.log==['check','map']
+                    s.choose(idx)
+                    assert s.sent_maps==[expect]
+                    assert '[FOCQA] map_ack' not in s.traces
+                    if case=='ack':
+                        guest=State(ru);live(guest,[1,0])
+                        guest.states['<CurrentGame:IsHost>']=False
+                        guest.load()
+                        for client in (s,guest):
+                            client.states['<CurrentGame:SelectedMapID>']=str(expect)
+                            client.frame();client.frame()
+                            assert client.panel['seenId']==expect
+                            assert client.panel['seenChapter']==idx+1
+                            assert client.traces.count('[FOCQA] map_seen')==1
+                        assert s.traces.count('[FOCQA] map_ack')==1
+                        assert not guest.sent_maps and '[FOCQA] map_ack' not in guest.traces
+                        assert guest.values()['count']==s.values()['count']=='2 / 4'
+                        assert not guest.panel['canInvite'] and not guest.panel['rosterVerified']
+                    else:
+                        s.states['<CurrentGame:SelectedMapID>']=expect+1
+                        s.frame(8200)
+                        assert '[FOCQA] map_timeout' in s.traces and '[FOCQA] map_ack' not in s.traces
+                else:
+                    assert not s.sent_maps
+                    assert s.log=={'solo':['solo'],'offline':['check','check','lobby'],'denied':['check']}.get(case,[])
+                yield record(s,'map_'+case)
+        for case in ('late','current','duplicate','unknown','leave'):
+            s=State(ru);live(s,[0]);key='<CurrentGame:SelectedMapID>'
+            if case=='duplicate':s.map_ids[1]=s.map_ids[0]
+            if case!='late':s.states[key]=s.map_ids[0] if case!='unknown' else '99999'
+            s.load();s.answers=[True]
+            if case=='late':
+                s.choose(0);s.states[key]=s.map_ids[0];s.frame(8500)
+                assert '[FOCQA] map_timeout' in s.traces and '[FOCQA] map_ack' not in s.traces
+            elif case=='current':
+                s.choose(0)
+                assert not s.sent_maps and '[FOCQA] map_current' in s.traces
+            else:
+                if case=='leave':s.states.clear();s.frame()
+                assert s.panel.get('seenChapter') is None
+            yield record(s,'map_'+case)
+        for invalid in (None,True,False,-1,0,1.2,'','015','15x','1e4',2147483648):
+            s=State(ru);live(s,[0]);s.load();s.map_ids[0]=invalid
+            s.choose(0)
+            assert not s.sent_maps and not s.log
+            yield record(s,'map_invalid_id')
         for delay in (1201,2100,7999,8000):
             s=State(ru);s.load();s.answers=[True,True,True];s.click()
             live(s,[0]);s.frame(delay)

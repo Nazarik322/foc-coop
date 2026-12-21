@@ -116,6 +116,7 @@ calls=Counter()
 class State:
     def __init__(self,ru,enable,main,chapter,panel):
         self.program=panel
+        self.launch=single_fn(chapter,'launchMap')[1]
         self.timer=20000
         self.states={}
         self.players=[]
@@ -125,6 +126,8 @@ class State:
         self.root=Clip(inputHandler={})
         self.login_pending=False
         self.maps=['TestMap'+str(i) for i in range(13)]
+        self.map_ids=[str(1500+i*7) for i in range(13)]
+        self.sent_maps=[]
         self.answers=[]
         self.attach=True
         self.main=Clip(fcBrowse=enable)
@@ -138,10 +141,16 @@ class State:
                        flash={'external':{'ExternalInterface':'bridge'}},openCoop=single_fn(main,'openCoop'))
         self.me['this']=self.screen
         self.me['HmExternalInterface']['Game']='game'
+        self.me['HmExternalInterface']['Sound']='sound'
+        self.me['chapterInfo']={'bigLock':'lock'}
         self.g['invokeLoadCampaign']=single_fn(chapter,'invokeLoadCampaign')
         self.screen['initiateLoadCampaignWaitForLogin']=single_fn(chapter,'initiateLoadCampaignWaitForLogin')
         self.screen['mapList_mc']['dataProvider']=[dict(mapfilename=x) for x in self.maps]
     def invoke(self,obj,method,args):
+        if obj=='sound' and method=='PlaySound':return None
+        if obj=='lock' and method=='gotoAndPlay':return None
+        if obj is None and method=='initiateLoadCampaignWaitForLogin':
+            return self.invoke(self.screen,method,[])
         if method=='giveInput':
             assert obj is self.root['inputHandler'] and args[0] is self.screen
             self.log.append('focus_restored')
@@ -185,6 +194,9 @@ class State:
             if args[:2]==['<TnMenuItems:Maps>','MapFilename']:
                 assert method=='ReadCollectionValue'
                 return self.maps[args[2]-15]
+            if args[:2]==['<TnMenuItems:Maps>','MapId']:
+                assert method=='ReadCollectionValue'
+                return self.map_ids[args[2]-15]
             assert args[0]=='<CurrentGame:Players>'
             if method=='GetCollectionRowCount':return len(self.players)
             assert method in ('ReadCollectionValue','ReadCollectionBoolValue')
@@ -210,6 +222,11 @@ class State:
             self.log.append('solo')
             return None
         if obj=='online':
+            if method=='SetSelectedMapID':
+                assert len(args)==1
+                self.sent_maps.append(args[0])
+                self.log.append('map')
+                return None
             if method=='CheckCanPlayOnlineModes':
                 assert not args
                 self.log.append('check')
@@ -233,6 +250,11 @@ class State:
         self.invoke(self.panel,'onEnterFrame',[])
     def click(self):
         self.invoke(self.panel['enter'],'onRelease',[])
+    def choose(self,index,stale=False):
+        menu=self.screen['mapList_mc']
+        menu['selectedIndex']=index
+        event={'target':menu,'item':menu['dataProvider'][(index+int(stale))%13]}
+        self.run(self.launch,{2:event})
     def values(self):
         v={k:d['text'] for k,d in self.panel.items() if isinstance(d,dict) and 'text' in d}
         v['caption']=self.panel['enter']['caption']['text']
@@ -254,11 +276,16 @@ class State:
             elif k==23:pop()
             elif k==28:
                 key=pop();push(self.me.get(key,self.screen.get(key)))
+            elif k==29:
+                val=pop();key=pop()
+                assert key=='LaunchURL'
+                self.screen[key]=val
             elif k==52:push(self.timer)
             elif k==64:
                 assert pop()=='MovieClipLoader' and pop()==0
                 push({})
             elif k==68:push(typeof(pop()))
+            elif k==74:push(num(pop()))
             elif k==78:
                 key=pop();push(mem(pop(),key))
             elif k==79:

@@ -25,7 +25,7 @@ def inspect_panel(m,new):
                 assert tags[-4][0]==26 and h(new,tags[-4][1]+3)==636 and h(new,tags[-4][1]+1)==175
                 code=decode(new,*tags[-3][1:])
                 pc=panel_code(m);split=3+h(pc,1)
-                assert new[tags[-3][1]:tags[-3][2]]==pc[:split]+m[89932+h(m,89930):100311]+pc[split:-1]+m[100311:100313]
+                assert new[tags[-3][1]:tags[-3][2]]==pc[:split]+chapter_actions(m)+pc[split:-1]+m[100311:100313]
                 del orig[-3];del tags[-4:-2]
             elif sid==381:
                 orig_rows=decode(m,*orig[0][1:])
@@ -136,7 +136,8 @@ m2=main_guard(m)
 main=decode(m2,16,16+u(m2,12))
 pc=panel_code(m)
 panel=decode(pc,0,len(pc))
-chapter=decode(m,89929,100313)
+combined=pc[:3+h(pc,1)]+chapter_actions(m)+m[100311:100313]
+chapter=decode(combined,0,len(combined))
 
 from menu_vm import State as MenuState
 class State(MenuState):
