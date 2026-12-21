@@ -182,6 +182,11 @@ __declspec(dllexport) void API SteamAPI_ISteamMatchmaking_LeaveLobby(void* s, ui
     if (n >= 0) WriteLines(p, lines, m);
 }
 __declspec(dllexport) bool8 API SteamAPI_ISteamMatchmaking_SetLobbyData(void* s, uint64_t lobby, const char* k, const char* v) {
+    static int rejected = 0;
+    if (!rejected && !strcmp(k, "go") && v[0] && getenv("FOC_MOCK_REJECT_FIRST_GO")) {
+        rejected = 1;
+        return 0;
+    }
     (void)s; char p[MAX_PATH]; LobbyPath(lobby, p); char lines[64][160]; int n = ReadLines(p, lines, 63), found = 0; if (n < 0) return 0;
     char key[80]; sprintf(key, "%s=", k);
     for (int i = 0; i < n; i++) if (!strncmp(lines[i], key, strlen(key)) && strncmp(lines[i], "member=", 7) && strncmp(lines[i], "owner=", 6)) { sprintf(lines[i], "%s=%s", k, v); found = 1; }

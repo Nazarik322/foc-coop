@@ -3,11 +3,25 @@
 //  host:  F10 > Host > "Create lobby": FoCRelay host 0 ... (Steam lobby: public / friends / private, password hash).
 //         The game's own mission start is caught in the engine's console Exec (vtable slot hook): an `open <story map>`
 //         without ?listen gets ?listen?MaxPlayers=N. If the menu loads the map another way, the host reopens the loaded
-//         map with ?listen (fallback, one extra load). Once the listen port is bound: relay "port N", then "go <map>".
+//         map with ?listen (fallback, one extra load). Publish port and map together and await relay acknowledgement.
 //  guest: F10 > Join > "Join lobby" (password asked when the lobby has one): FoCRelay join <lobby> 7790 while the game
 //         stays in the main menu. When the relay reports go=<seq>|<map> the game opens 127.0.0.1:7790 (also on a late
 //         join: the newcomer arrives with a fresh character, as on any join). waitguest holds the host's intro until the
 //         guests are in, so the cutscenes start for everybody.
+static bool WriteMission(unsigned long long lobby, int seq, int port, const char* map) {
+    wchar_t dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH];
+    RelayDir(dir);
+    if (_snwprintf_s(path, _TRUNCATE, L"%s\\mission.cmd", dir) < 0 ||
+        _snwprintf_s(tmp, _TRUNCATE, L"%s.tmp", path) < 0) return false;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tmp, L"w")) return false;
+    bool ok = fprintf(f, "%llu %d %d %s\n", lobby, seq, port, map) > 0;
+    if (fclose(f) || !ok || !MoveFileExW(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(tmp);
+        return false;
+    }
+    return true;
+}
 static int g_lobbyRole = 0;            // 0 none, 1 host, 2 guest
 static int g_lobbyType = 1;            // 0 public, 1 friends only, 2 private (invite only)
 static char g_lobbyPw[32] = "";
@@ -57,13 +71,29 @@ static bool LobbyJoin(const char* id, const char* hash, const char* pw) {
 }
 // The game's disconnect goes first and the relay quits 3 s later: the close message to the host travels through the
 // relay; with both at once the host only noticed the guest's leave by timeout and kept its controller (B24, 2026-10-21).
-static DWORD WINAPI LobbyRelayQuitLater(LPVOID) { Sleep(3000); RelayCommand("quit"); return 0; }
+static DWORD WINAPI LobbyRelayQuitLater(LPVOID target) {
+    DWORD pid = (DWORD)(ULONG_PTR)target;
+    Sleep(3000);
+    if (pid && StoryRelayLive() && GetProcessId(g_storyRelayProc) == pid) {
+        char command[32]; sprintf_s(command, "stop %lu", pid);
+        RelayCommand(command);
+    }
+    return 0;
+}
 static void LobbyLeave() {
     Log("lobby: left (role %d)", g_lobbyRole);
     g_lobbyRole = 0; g_lobbyStatus[0] = 0;
     char map[96]; MapName(g_to, map, sizeof(map));
     if ((map[0] == 'L' && map[1] >= '0' && map[1] <= '9') || !_strnicmp(map, "ESC_", 4)) QueueCommand("disconnect");
-    CreateThread(nullptr, 0, LobbyRelayQuitLater, nullptr, 0, nullptr);
+    DWORD pid = g_storyRelayProc ? GetProcessId(g_storyRelayProc) : 0;
+    if (pid) {
+        HANDLE worker = CreateThread(nullptr, 0, LobbyRelayQuitLater, (LPVOID)(ULONG_PTR)pid, 0, nullptr);
+        if (worker) CloseHandle(worker);
+        else {
+            char command[32]; sprintf_s(command, "stop %lu", pid);
+            RelayCommand(command);
+        }
+    }
 }
 
 // ---------------------------------------------------------------- engine console Exec hook (host: mission start)
@@ -139,10 +169,15 @@ static void TickLobby(const TickObjs& t) {
     if (g_lobbyRole == 1) {
         // keyed on the GameInfo object (a new one per load), not on the map name: the map name was not reliable after a
         // travel inside the running game (B29). Solo game (the menu's CHAPTER / CONTINUE) -> reopen as a session; the
-        // session game with its listen port -> "port", then "go".
+        // A new lobby, listen port or map invalidates the previous acknowledgement.
+        static unsigned long long lobby = 0;
+        static int seq = 0, port = 0, attempts = 0;
+        static char sentMap[96] = "";
         static BYTE* game = nullptr; static DWORD since = 0; static int stage = 0; static DWORD stageAt = 0; static bool reopened = false;
         BYTE* g = t.ngame ? t.game[0] : nullptr;
-        if (g != game) { game = g; since = now; stage = 0; reopened = false; }
+        if (g != game || lobby != g_relayLobby) {
+            game = g; since = now; stage = 0; reopened = false; lobby = g_relayLobby;
+        }
         if (!g || !story) return;
         char gcls[80] = ""; ClassNameOf(g, gcls, sizeof(gcls));
         bool solo = strstr(gcls, "Solo") != nullptr;
@@ -157,8 +192,29 @@ static void TickLobby(const TickObjs& t) {
             QueueCommand(cmd); return;
         }
         if (solo || !g_hostBoundPort) return;
-        if (stage == 0) { char c[32]; _snprintf_s(c, _TRUNCATE, "port %ld", g_hostBoundPort); RelayCommand(c); stage = 1; stageAt = now; Log("lobby: relay port %ld", g_hostBoundPort); }
-        else if (stage == 1 && now - stageAt > 1600) { char c[128]; _snprintf_s(c, _TRUNCATE, "go %s", map); RelayCommand(c); stage = 2; strcpy_s(g_lobbyStatus, "mission started: friends are joining"); Log("lobby: go %s", map); }
+        if (!lobby || strcmp(g_relayRole, "host")) return;
+        if (!stage || port != g_hostBoundPort || strcmp(sentMap, map)) {
+            port = g_hostBoundPort; strcpy_s(sentMap, map);
+            ++seq; stage = 1; attempts = 0;
+        }
+        if (stage != 1) return;
+        char expected[128]; sprintf_s(expected, "%d|%s", seq, sentMap);
+        if (!strcmp(g_relayGo, expected)) {
+            stage = 2;
+            strcpy_s(g_lobbyStatus, Tr("Mission published", u8"Миссия опубликована"));
+            Log("lobby: mission acknowledged %s", expected);
+        } else if (!attempts || now - stageAt >= 2500) {
+            if (attempts >= 5) {
+                stage = 3;
+                strcpy_s(g_lobbyStatus, Tr("No relay confirmation", u8"Нет ответа от ретранслятора"));
+                Log("lobby: mission timeout %s", expected);
+                return;
+            }
+            ++attempts; stageAt = now;
+            bool written = WriteMission(lobby, seq, port, sentMap);
+            strcpy_s(g_lobbyStatus, Tr("Publishing mission", u8"Публикация миссии"));
+            Log("lobby: mission %s port %d attempt %d written %d", expected, port, attempts, written);
+        }
     } else if (g_lobbyRole == 2) {
         // a guest that started a mission itself (single player, it owns a GameInfo) also goes to the host; a guest that
         // is already a client of the host stays (2026-10-21: the guest window got clicks during a test and loaded L01 solo)

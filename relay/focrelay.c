@@ -555,6 +555,48 @@ static uint64_t FindHostingFriend(void) {
     return 0;
 }
 
+/* A mission is one operation. Retry with the same sequence if metadata publication
+ * fails or relay.status is delayed. Never announce a map before the local port. */
+static void ReadMission(void) {
+    if (!g_isHost || g_isSvc || !g_lobby || !g_inLobby) return;
+    FILE* f = fopen("mission.cmd", "r");
+    if (!f) return;
+    char line[192] = "", map[96], extra;
+    fgets(line, sizeof(line), f);
+    fclose(f);
+    if (!DeleteFileA("mission.cmd")) return;
+    unsigned long long lobby;
+    int seq, port;
+    if (sscanf(line, "%20llu %9d %5d %95[A-Za-z0-9_] %c", &lobby, &seq, &port, map, &extra) != 4 ||
+        lobby != g_lobby || seq <= g_goSeq || port <= 0 || port > 65535 ||
+        map[0] != 'L' || map[1] < '0' || map[1] > '9') return;
+    struct sockaddr_in a = {0};
+    a.sin_family = AF_INET;
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    a.sin_port = htons((u_short)port);
+    for (int i = 0; i < g_npeers; i++) {
+        if (connect(g_peers[i].s, (struct sockaddr*)&a, sizeof(a))) {
+            printf("mission: peer socket error %d\n", WSAGetLastError());
+            return;
+        }
+    }
+    char portText[16], go[128];
+    sprintf(portText, "%d", port);
+    sprintf(go, "%d|%s", seq, map);
+    if (!SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "port", portText) ||
+        !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "map", map) ||
+        !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", go)) {
+        printf("mission: metadata rejected\n");
+        return;
+    }
+    g_gamePort = port;
+    g_goSeq = seq;
+    strcpy(g_map, map);
+    strcpy(g_go, go);
+    printf("mission published: %s port %d\n", go, port);
+    Status();
+}
+
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     GetModuleFileNameA(NULL, g_dir, MAX_PATH); { char* s = strrchr(g_dir, '\\'); if (s) *s = 0; }
@@ -648,13 +690,14 @@ int main(int argc, char** argv) {
             }
         }
         if (now - lastStatus > 1000) {
-            lastStatus = now; Status();
+            lastStatus = now; ReadMission(); Status();
             if (GameRunning()) lastGame = now; else if (now - lastGame > 60000) { printf("no game running for 60 s, exiting\n"); break; }
             char cp[MAX_PATH]; sprintf(cp, "%s\\%s", g_dir, g_isList ? "list.cmd" : g_isSvc ? "relay_svc.cmd" : "relay.cmd"); FILE* f = fopen(cp, "r");
             if (f) {
                 char c[160] = ""; fgets(c, sizeof(c), f); fclose(f); DeleteFileA(cp);
                 c[strcspn(c, "\r\n")] = 0;
-                if (!strncmp(c, "quit", 4)) break;
+                if (!strcmp(c, "quit")) break;
+                if (!strncmp(c, "stop ", 5) && strtoul(c + 5, NULL, 10) == GetCurrentProcessId()) break;
                 if (!strncmp(c, "invite", 6) && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
                 if (!strncmp(c, "port ", 5) && g_isHost) {   /* the hosting game opened its listen socket */
                     g_gamePort = atoi(c + 5);
