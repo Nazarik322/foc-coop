@@ -342,6 +342,7 @@ def geometry():
         body+=place(631 if i else 630,row+3,79,y+34,'role'+str(i))
         body+=place(638,33+i,17,y,'slot'+str(i))
     body+=place(638,37,17,78,'launch')
+    body+=place(635,38,17,7,'join')
     body+=place(634,29,17,374,'status')
     body+=place(635,30,17,405,'enter')
     body+=place(633,31,16,463,'hint')
@@ -446,30 +447,39 @@ def panel_code(m):
     owner=get(r(1),'owner')
     current=get(owner,'_parent')
     active=eq(get(global_,'fcBrowse'),p(True))+online+op(16)+host+op(16)
-    mount_ok=active+eq(container,r(1))+op(16)+eq(get(current,'fcRoster'),owner)+op(16)+eq(get(owner,'canInvite'),p(True))+op(16)
+    offline=(eq(call(ds,'GetCollectionRowCount',p('<CurrentGame:Players>')),p(0))+
+             call(ds,'ReadValue',p('<CurrentGame:GameTeamStatus>'))+op(18)+op(16))
+    joining=get(r(1),'joining')
+    mounted=guard+eq(container,r(1))+op(16)+eq(get(current,'fcRoster'),owner)+op(16)
+    mount_ok=mounted+choice(joining,offline,active+eq(get(owner,'canInvite'),p(True))+op(16))+op(16)
     drop=(reject(eq(container,r(1)))+setv(owner,'nextPoll',p(0))+setv(owner,'friendError',add(now,p(5000)))+
           iff(get(r(1),'ready')+guard+op(16),call(get(root,'inputHandler'),'giveInput',current)+op(23))+
           setv(current,'_alpha',p(100))+trace(a,'friends_error')+
           call(r(1),'removeMovieClip')+op(23)+void)
     loaded=(iff(mount_ok+op(18),drop)+setv(clip,'parentMenu',current)+
-            setv(clip,'hideContainer',owner)+setv(clip,'allowInvites',p(True))+
+            setv(clip,'hideContainer',owner)+setv(clip,'allowInvites',joining+op(18))+
             setv(r(1),'ready',p(True))+trace(a,'friends_ready')+setv(current,'_alpha',p(0)))
-    watchdog=(iff(mount_ok+op(18),drop)+
+    watchdog=(iff(mounted+joining+op(16)+online+op(16),
+                  setv(owner,'nextPoll',p(0))+setv(current,'_alpha',p(100))+
+                  iff(get(r(1),'ready'),call(get(root,'inputHandler'),'giveInput',current)+op(23))+
+                  trace(a,'campaign_seen')+call(r(1),'removeMovieClip')+op(23)+void)+
+              iff(mount_ok+op(18),drop)+
               iff(get(r(1),'ready')+op(18)+now+get(r(1),'deadline')+op(103)+op(16),drop))
     # Recheck the roster synchronously. An occupied row cannot become an invitation
     # target between polls, and a guest cannot open a host-only picker.
     def disarm(obj):
         return setv(obj,'confirmUntil',p(0))+setv(obj,'confirmKeys',p(None))
-    open_friends=(reject(active)+reject(typed(container,'movieclip')+op(18))+disarm(par)+
+    def picker(guest):
+        return (reject(typed(container,'movieclip')+op(18))+
           reject(get(par,'friendsUntil')+now+op(103)+op(18))+
-          reject(eq(get(par,'canInvite'),p(True)))+
-          setv(par,'nextPoll',p(0))+call(par,'onEnterFrame')+op(23)+
-          iff(get(par,'clickedSlot'),reject(get(get(par,'clickedSlot'),'_visible'))) +
-          reject(eq(get(par,'canInvite'),p(True)))+iff(checked+op(18),trace(a,'denied')+void)+
+          iff(checked+op(18),setv(par,'deniedUntil',add(now,p(5000)))+
+              setv(par,'nextPoll',p(0))+trace(a,'denied')+void)+reject(guard)+reject(offline if guest else active)+
           reject(typed(get(root,'inputHandler'),'object')+typed(get(root,'inputHandler'),'movieclip')+op(17))+
-          setv(par,'friendsUntil',add(now,p(2000)))+trace(a,'friends_open')+
+          setv(par,'deniedUntil',p(0))+setv(par,'friendError',p(0))+
+          setv(par,'friendsUntil',add(now,p(2000)))+trace(a,'join_picker' if guest else 'friends_open')+
           call(root,'createEmptyMovieClip',p('fcFriendsHost'),call(root,'getNextHighestDepth'))+op(23)+
           container+store(6)+reject(typed(r(6),'movieclip'))+
+          setv(r(6),'joining',p(guest))+
           setv(r(6),'owner',par)+setv(r(6),'deadline',add(now,p(8000)))+
           setv(r(6),'onLoadComplete',fn(loaded))+setv(r(6),'onLoadError',fn(drop))+
           setv(r(6),'onEnterFrame',fn(watchdog))+
@@ -477,7 +487,19 @@ def panel_code(m):
           setv(r(6),'loader',p(0,'MovieClipLoader')+op(64))+
           call(get(r(6),'loader'),'addListener',r(6))+op(23)+
           call(get(r(6),'loader'),'loadClip',p('../OnlineFriends/OnlineFriendsMenu.swf'),get(r(6),'onlineFriendsMenu_mc'))+op(23)+void)
+    open_friends=(reject(active)+disarm(par)+reject(eq(get(par,'canInvite'),p(True)))+
+          setv(par,'nextPoll',p(0))+call(par,'onEnterFrame')+op(23)+
+          iff(get(par,'clickedSlot'),reject(get(get(par,'clickedSlot'),'_visible')))+
+          reject(eq(get(par,'canInvite'),p(True)))+picker(False))
+    join=get(panel,'join')
+    setup+=field(join,'caption',loc(panel,'К ДРУГУ','JOIN FRIEND'))+setv(get(join,'glow'),'_alpha',p(0))
+    for key in ('onRollOver','onRollOut','onReleaseOutside'):
+        setup+=setv(join,key,get(button,key))
+    setup+=setv(join,'onRelease',fn(glow(0)+reject(guard)+reject(get(r(1),'_visible'))+
+          reject(offline)+reject(get(par,'until')+now+op(103)+op(18))+
+          setv(par,'armedUntil',p(0))+picker(True)))
     click=(glow(0)+reject(eq(get(global_,'fcBrowse'),p(True)))+
+          reject(typed(container,'movieclip')+op(18))+
           reject(eq(get(par,'allow'),p(True)))+
           reject(typed(get(global_,'fcPick'),'function'))+
           reject(online+op(18)+host+op(17))+
@@ -520,8 +542,6 @@ def panel_code(m):
     # Optional one-copy smoke test. Never fall back to a solo start from an
     # online action. Require two intentional clicks on the explicitly named row.
     own=get(panel,'slot0')
-    offline=(eq(call(ds,'GetCollectionRowCount',p(tab)),p(0))+
-             call(ds,'ReadValue',p('<CurrentGame:GameTeamStatus>'))+op(18)+op(16))
     picked=get(get(r(2),'mapList_mc'),'dataProvider')+r(4)+op(78)
     mapfile=get(picked,'mapfilename')
     same=eq(get(par,'armedChapter'),r(4))+eq(get(par,'armedFile'),mapfile)+op(16)
@@ -529,6 +549,7 @@ def panel_code(m):
          setv(par,'armedUntil',add(now,p(6000)))+setv(par,'confirmAfter',add(now,p(900)))+
          field(par,'role0',loc(par,'ПОДТВЕРДИТЬ СОЛО','CONFIRM SOLO'))+trace(a,'selected')+void)
     solo=(reject(get(r(1),'_visible'))+reject(guard)+reject(offline)+
+          reject(typed(container,'movieclip')+op(18))+
           reject(get(par,'until')+now+op(103)+op(18))+screen+store(2)+
           ix+store(4)+reject(typed(r(4),'number')+p(reg(4),-1)+op(103)+op(16)+
               p(reg(4),13)+op(72)+op(16)+p(reg(4),1)+op(63)+p(0)+op(102)+op(16))+
@@ -561,9 +582,9 @@ def panel_code(m):
     def busy(obj):
         return eq(counting,p(True))+get(obj,'startDeadline')+now+op(103)+op(17)
     request=(reject(guard)+reject(get(panel,'_visible'))+reject(busy(panel)+op(18))+disarm(panel)+
+             reject(typed(container,'movieclip')+op(18))+
              iff(online+op(18),call(global_,'fcPick')+op(23)+void)+
              reject(active)+reject(get(panel,'rosterVerified'))+
-             reject(typed(container,'movieclip')+op(18))+
              reject(get(panel,'mapDeadline')+now+op(103)+op(18))+
              get(panel,'_parent')+store(2)+ix+store(4)+reject(integer(r(4),0,12))+
              reject(eq(available,p('unlocked')))+reject(eq(get(global_,'fcRow'),pick))+
@@ -701,8 +722,11 @@ def panel_code(m):
         setv(own,'_visible',p(True))+
         iff(get(panel,'armedUntil')+now+op(103),txt('role0','ПОДТВЕРДИТЬ СОЛО','CONFIRM SOLO'),
             txt('role0','ТЕСТ СОЛО','SOLO TEST')))
-    feedback=slots(p(True))+iff(typed(last,'number'),iff(elapsed+p(0)+op(72)+op(18),
+    picker_feedback=(iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable'))+
+                     iff(get(panel,'deniedUntil')+now+op(103),txt('hint','Сеть недоступна','Online play unavailable')))
+    feedback=setv(join,'_visible',offline+get(panel,'until')+now+op(103)+op(18)+op(16))+slots(p(True))+iff(typed(last,'number'),iff(elapsed+p(0)+op(72)+op(18),
         iff(elapsed+p(8000)+op(72),wait,failed)))
+    feedback+=picker_feedback
     freeze=(slots(p(False))+setv(panel,'canInvite',p(False))+setv(panel,'allow',p(False))+
             disarm(panel)+setv(get(panel,'enter'),'_alpha',p(45)))
     countdown_role=choice(get(panel,'localHost'),p('host_countdown'),p('guest_countdown'))
@@ -724,6 +748,7 @@ def panel_code(m):
           # An early return on an incomplete roster must invalidate confirmation.
           setv(panel,'previousUntil',get(panel,'confirmUntil'))+setv(panel,'confirmUntil',p(0))+
           setv(launch,'_visible',p(False))+
+          setv(join,'_visible',p(False))+
           defaults+setv(panel,'rosterVerified',p(False))+ds+store(2)+
           iff(campaign+op(18),disarm(panel)+setv(panel,'countdownRole',p(None))+setv(panel,'startDeadline',p(0))+clear_map+setv(panel,'seenId',p(None))+setv(panel,'seenChapter',p(None))+feedback+void)+
           txt('hint','Список игроков','Player list')+setv(panel,'localHost',host)+
@@ -754,7 +779,7 @@ def panel_code(m):
           iff(r(10)+p(4)+op(72),setv(panel,'canInvite',p(True))+transition('host'),
               transition('full')+caption(panel,'ОТРЯД ПОЛОН','SQUAD FULL')+txt('hint','Нет свободных мест','No open slots'))+
           setv(panel,'confirmUntil',get(panel,'previousUntil'))+call(panel,'checkStart')+op(23)+
-          iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable')))
+          picker_feedback)
     init=setup+setv(panel,'prepared',p(True))
     tick=(iff(guard+op(18),disarm(panel)+setv(panel,'_visible',p(False))+void)+
           iff(get(panel,'prepared')+op(18),init)+poll+

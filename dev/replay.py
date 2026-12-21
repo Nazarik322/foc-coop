@@ -92,6 +92,22 @@ def replay(raw,sha,movie):
         s.frame()
         assert '[FOCQA] countdown' in s.traces
         results['host_start']=dict(actions=s.log,events=s.traces)
+        s=create()
+        s.answers=[True]
+        s.invoke(s.panel['join'],'onRelease',[])
+        picker=s.root['fcFriendsHost']
+        s.invoke(picker,'onLoadComplete',[])
+        assert picker['onlineFriendsMenu_mc']['allowInvites'] is False
+        live(s,[1,0])
+        s.states.update({'<CurrentGame:IsHost>':False,'<CurrentGame:SelectedMapID>':s.map_ids[0]})
+        s.invoke(picker,'onEnterFrame',[])
+        s.frame()
+        assert '[FOCQA] guest' in s.traces and not s.panel['join']['_visible']
+        s.states['<CurrentGame:IsCountingDown>']=True
+        s.frame()
+        assert '[FOCQA] guest_countdown' in s.traces
+        assert s.log==['check','friends','focus_restored']
+        results['guest_picker']=dict(actions=s.log,events=s.traces)
     return dict(source='simulation',movie_sha256=movie,results=results)
 
 def compare(installed,local=LOCAL):

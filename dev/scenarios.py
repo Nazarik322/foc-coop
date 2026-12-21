@@ -26,6 +26,51 @@ def simulate():
         cases[name]+=1
         return dict(source='simulation',scenario=name,actions=s.log,events=s.traces)
     for ru in (False,True):
+        for case in ('guest','cancel','denied','error','timeout','busy','stale','other','unmounted','late'):
+            s=State(ru);s.load()
+            button=s.panel['join']
+            assert button['_visible'] and button['caption']['text']==('К ДРУГУ' if ru else 'JOIN FRIEND')
+            s.answers=[case!='denied']
+            if case=='busy':s.panel['until']=s.timer+5000
+            if case=='stale':live(s,[0,1])
+            if case=='other':s.states['<CurrentGame:GameTeamStatus>']='GTS_TeamGame'
+            if case=='unmounted':s.g['fcBrowse']=False
+            s.invoke(button,'onRelease',[])
+            if case in ('busy','stale','other','unmounted','denied'):
+                assert s.log==(['check'] if case=='denied' else [])
+                assert 'fcFriendsHost' not in s.root
+                if case=='denied':
+                    s.frame()
+                    assert s.values()['hint']==('Сеть недоступна' if ru else 'Online play unavailable')
+            else:
+                picker=s.root['fcFriendsHost']
+                assert picker['joining'] and '[FOCQA] join_picker' in s.traces
+                s.invoke(button,'onRelease',[]);s.click();s.choose(0)
+                assert s.log==['check','friends']
+                if case=='error':s.invoke(picker,'onLoadError',[])
+                elif case=='timeout':
+                    s.timer+=8100;s.invoke(picker,'onEnterFrame',[])
+                else:
+                    if case=='late':
+                        live(s,[1,0]);s.states['<CurrentGame:IsHost>']=False
+                        s.invoke(picker,'onEnterFrame',[])
+                    s.invoke(picker,'onLoadComplete',[])
+                    if case!='late':
+                        assert picker['onlineFriendsMenu_mc']['allowInvites'] is False
+                        assert s.screen['_alpha']==0
+                        if case=='guest':
+                            live(s,[1,0]);s.states['<CurrentGame:IsHost>']=False
+                            s.invoke(picker,'onEnterFrame',[])
+                            assert s.log[-1]=='focus_restored'
+                        else:
+                            s.screen['_alpha']=100;s.invoke(picker,'removeMovieClip',[])
+                    if case in ('guest','late'):
+                        s.frame()
+                        assert '[FOCQA] campaign_seen' in s.traces and '[FOCQA] guest' in s.traces
+                        assert not button['_visible'] and not s.panel['allow']
+                assert 'fcFriendsHost' not in s.root and s.screen['_alpha']==100
+                assert s.log==['check','friends']+(['focus_restored'] if case=='guest' else [])
+            yield record(s,'join_'+case)
         counting='<CurrentGame:IsCountingDown>'
         permission='<CurrentGame:CanHostRequestGameStart>'
         for size in (2,3,4):

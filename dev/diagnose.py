@@ -9,6 +9,7 @@ PHASES = frozenset('panel slot click party login campaign waiting timeout host g
 PHASES |= {'map_request','map_seen','map_ack','map_timeout','map_current'}
 PHASES |= {'start_armed','start_request','start_timeout','countdown'}
 PHASES |= {'host_countdown','guest_countdown'}
+PHASES |= {'join_picker','campaign_seen'}
 MARKER = re.compile(rb'\[FOCQA\] ([a-z_]+)(?:\s|$)')
 STEAM = re.compile(rb'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] AppID 213120 (?:adding PID (\d+) as a tracked process|no longer tracking PID (\d+), exit code (-?\d+)\b)')
 

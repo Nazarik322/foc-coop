@@ -188,6 +188,7 @@ class State:
             self.panel['enter']=Clip(_parent=self.panel,glow=Clip(),caption={})
             for i in range(4):self.panel['slot'+str(i)]=Clip(_parent=self.panel)
             self.panel['launch']=Clip(_parent=self.panel)
+            self.panel['join']=Clip(_parent=self.panel,glow=Clip(),caption={})
             return self.panel
         if obj=='ds':
             calls['data reads']+=1
