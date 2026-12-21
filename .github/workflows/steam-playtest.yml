@@ -1,0 +1,54 @@
+name: Steam co-op 1.0.2 playtest
+on:
+  push:
+    branches: [dev/lobby-diagnostics]
+    paths:
+      - .github/workflows/steam-playtest.yml
+      - dev/ci_playtest.py
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency: steam-playtest-1-0-2
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python dev/ci_playtest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-playtest
+          path: dist/FoCCoopSetup-1.0.2.exe*
+          if-no-files-found: error
+  release:
+    if: github.ref == 'refs/heads/dev/lobby-diagnostics' && github.repository == 'Nazarik322/foc-coop'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-playtest
+      - name: Publish verified Windows playtest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check FoCCoopSetup-1.0.2.exe.sha256
+          cat > notes.md <<'END'
+          Тестовая сборка для Steam 12831, Windows, 2–4 игрока. Скачайте FoCCoopSetup-1.0.2.exe и установите одну версию у всех игроков.
+
+          1. Запустите игру через Steam. Нажмите **CO-OP / STEAM** внизу слева в главном меню.
+          2. Гости выбирают **Получить приглашение Steam**.
+          3. Ведущий создаёт закрытое лобби, выбирает друга и отправляет приглашение. После подключения выбирает главу и запускает кампанию.
+
+          Ретранслятор использует AppID 480. В Steam может отображаться Spacewar. Автотесты работают на имитации Steam. Доставка приглашений и прохождение на разных ПК пока не подтверждены.
+          END
+          gh release create coop-v1.0.2-playtest FoCCoopSetup-1.0.2.exe FoCCoopSetup-1.0.2.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.2 Playtest • Steam" --notes-file notes.md
