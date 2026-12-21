@@ -104,6 +104,20 @@ __declspec(dllexport) void API SteamAPI_ManualDispatch_Init(void) {}
  * a LobbyInvite callback (503: user, lobby, game id) */
 static void PollInvite(void) {
     static DWORD last; DWORD now = GetTickCount(); if (now - last < 300) return; last = now;
+    /* A fixture injects a callback directly. No invite API, recipient or network. */
+    if (getenv("FOC_MOCK_CALLBACKS")) {
+        FILE* fixture = fopen("callback.mock", "r");
+        if (fixture) {
+            unsigned long long sender = 0, target = 0, app = 0;
+            int cb = 0;
+            int n = fscanf(fixture, "%d %llu %llu %llu", &cb, &sender, &target, &app);
+            fclose(fixture);
+            if (n == 4 && DeleteFileA("callback.mock")) {
+                if (cb == 503) { uint64_t v[3] = {sender, target, app}; PushCb(cb, v, sizeof(v)); }
+                if (cb == 333) { uint64_t v[2] = {target, sender}; PushCb(cb, v, sizeof(v)); }
+            }
+        }
+    }
     char p[MAX_PATH]; sprintf(p, "%s\\users\\%llu.invite", g_root, g_me);
     FILE* f = fopen(p, "r"); if (!f) return;
     unsigned long long from = 0, lobby = 0; int got = fscanf(f, "%llu %llu", &from, &lobby); fclose(f);

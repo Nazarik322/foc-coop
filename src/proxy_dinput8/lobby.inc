@@ -23,6 +23,8 @@ static bool WriteMission(unsigned long long lobby, int seq, int port, const char
     return true;
 }
 static int g_lobbyRole = 0;            // 0 none, 1 host, 2 guest
+static volatile LONG g_storyStarting = 0;
+static volatile LONG g_storyFront = 0;
 static int g_lobbyType = 1;            // 0 public, 1 friends only, 2 private (invite only)
 static char g_lobbyPw[32] = "";
 static int g_lobbyMax = 4;
@@ -155,6 +157,7 @@ static void TickLobby(const TickObjs& t) {
     LobbyHookExec();
     char map[96]; MapName(t, map, sizeof(map));
     bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
+    InterlockedExchange(&g_storyFront, !_strnicmp(map,"UI_FrontEnd",11));
     g_lobbyInMenu = !story && _strnicmp(map, "ESC_", 4) != 0;
     // the lobby's relay ended (the host left - Steam would hand its lobby to a guest -, or it stopped): out of the lobby
     if (g_lobbyRole && !StoryRelayLive()) {

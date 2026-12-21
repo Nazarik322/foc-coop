@@ -15,7 +15,28 @@ struct SyncPeer { sockaddr_in addr; DWORD seen; };
 static SyncPeer g_syncPeers[8]; static int g_syncNPeers = 0;
 static char g_syncRx[1200]; static volatile LONG g_syncRxSeq = 0;   // last snapshot received (guest)
 static volatile LONG g_syncTx = 0, g_syncRxCount = 0;
-static volatile DWORD g_guestReadyAt = 0;   // host: last "ready" datagram from a guest
+// Network thread writes under g_syncCs. A ready report is scoped to one
+// controller and one load of one map, including reloads of the same chapter.
+struct GuestReady { int pid, epoch; DWORD at; char map[96]; };
+static GuestReady g_ready[8];
+static int g_readyEpoch;
+static void RecordReady(const char* buf, int len) {
+    if (len <= 6 || len >= 144) return; // consume legacy anonymous ready packets without counting them
+    char text[144], extra;
+    memcpy(text,buf,len); text[len]=0;
+    GuestReady r={};
+    if (sscanf_s(text+6,"%d %d %95s %c",&r.pid,&r.epoch,r.map,(unsigned)sizeof(r.map),&extra,1u)!=3 ||
+        r.pid<0 || r.epoch<=0 || r.map[0]!='L' || r.map[1]<'0' || r.map[1]>'9') return;
+    r.at=GetTickCount();
+    EnterCriticalSection(&g_syncCs);
+    int slot=0;
+    for (int i=0;i<8;i++) {
+        if (g_ready[i].epoch==r.epoch && g_ready[i].pid==r.pid) { slot=i; break; }
+        if (!g_ready[i].epoch || (g_ready[slot].epoch && r.at-g_ready[i].at>r.at-g_ready[slot].at)) slot=i;
+    }
+    g_ready[slot]=r;
+    LeaveCriticalSection(&g_syncCs);
+}
 static void TexSyncQueue(const char* buf, int len);   // gfxsync.inc
 static void KMirrorQueue(const char* buf, int len);   // kmirror.inc
 // host: where the guest sees its own pawn (FOCP1 datagram, 4 per second): owner 2026-10-20, the guest's pawn on the
@@ -34,7 +55,7 @@ static void SyncNoteOut(SOCKET s) { if (g_syncOn) g_syncSock = s; }
 // peer (on the host these are the guests).
 static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
     if (!g_syncOn) return false;
-    if (len >= 6 && !memcmp(buf, "FOCR1\n", 6)) { g_guestReadyAt = GetTickCount(); return true; }   // guest -> host "ready"
+    if (len >= 6 && !memcmp(buf, "FOCR1\n", 6)) { RecordReady(buf,len); return true; }
     if (len >= 6 && !memcmp(buf, "FOCT1\n", 6)) { TexSyncQueue(buf, len); return true; }   // host -> guest: forced texture names (gfxsync.inc)
     if (len >= 6 && !memcmp(buf, "FOCK1\n", 6)) { KMirrorQueue(buf, len); return true; }   // host -> guest: Kismet op to run (kmirror.inc)
     if (len >= 6 && len < 200 && !memcmp(buf, "FOCP1\n", 6)) {   // guest -> host: its own pawn position
@@ -274,16 +295,7 @@ static void SyncInstallBink() {
 }
 
 // ---------------------------------------------------------------- guest -> host "ready"
-// The guest is ready when it is in the story map and no movie has played for 2 s. It sends "FOCR1\n" datagrams to the host
-// (every address the game talks to) four times a second; the host notes the time of the last one.
-static const char kReadyMagic[] = "FOCR1\n";
-// (not "has a pawn": the paused host spawns nobody, so that would wait forever)
-static bool GuestReadyNow(const TickObjs& t) {
-    bool pc = false; for (int a = 0; a < t.npc; a++) if (IsLocalPC(t.pc[a])) pc = true;
-    char map[96]; MapName(t, map, sizeof(map));
-    bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
-    return pc && story && !MoviePlaying() && GetTickCount() - g_movieEnd > 2000;
-}
+// SendReady echoes the current host load identifier only on a matching story map.
 // guest -> host: "FOCP1\nx y z controllerState cine" four times a second while the guest has a pawn (host: reconcile)
 static void SendPos(const TickObjs& t) {
     static DWORD last = 0; if (t.ngame > 0 || GetTickCount() - last < 250 || g_syncSock == INVALID_SOCKET) return;
@@ -297,11 +309,22 @@ static void SendPos(const TickObjs& t) {
     for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
     LeaveCriticalSection(&g_syncCs);
 }
-static void SendReady(const TickObjs& t) {
-    static DWORD last = 0; if (GetTickCount() - last < 250 || g_syncSock == INVALID_SOCKET || !GuestReadyNow(t)) return;
+static void SendReady(const TickObjs& t, const char* map, int epoch) {
+    static DWORD last = 0;
+    if (epoch<=0 || map[0]!='L' || map[1]<'0' || map[1]>'9' || MoviePlaying() ||
+        GetTickCount()-g_movieEnd<=2000 || GetTickCount()-last<250 || g_syncSock==INVALID_SOCKET) return;
+    // A paused host may not create pawns until after the intro. Require a replicated ID, not a pawn.
+    int pid=-1;
+    for (int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        pid=PriPlayerId(t.pc[i]); if (pid>=0) break;
+    }
+    if (pid<0) return;
+    char msg[144];
+    int n=_snprintf_s(msg,_TRUNCATE,"FOCR1\n%d %d %s\n",pid,epoch,map);
+    if (n<=0) return;
     last = GetTickCount();
     EnterCriticalSection(&g_syncCs);
-    for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, kReadyMagic, sizeof(kReadyMagic) - 1, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
+    for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
     LeaveCriticalSection(&g_syncCs);
 }
 
@@ -348,39 +371,83 @@ static void TickEscalationRules(const TickObjs& t) {
 // ---------------------------------------------------------------- wait for the guest (host, ini waitguest seconds)
 // A story map starts its intro (Kismet, matinee) as soon as it is loaded, long before a guest has loaded it. The host
 // keeps its world paused (WorldInfo +0x394 Pauser = the host's PlayerReplicationInfo) after a story map loaded until a
-// guest controller exists (the guest has loaded the map and logged in) or waitguest seconds passed. Network keeps
+// fresh report arrives for every guest or waitguest seconds pass. Network keeps
 // running while paused.
 static volatile LONG g_waitingGuest = 0;   // shown by the overlay
 static volatile LONG g_lobbyGuest = 0;     // lobby.inc: we are a guest in an F10 lobby - never wait for guests ourselves
+static int ExpectedStoryGuests(); // overlay.inc: also count F10 peers that have not logged in to the map yet
 static void TickWaitGuest(const TickObjs& t) {
-    static BYTE* worldSeen = nullptr; static DWORD since = 0; static bool active = false;
-    if (g_waitGuestSec <= 0 || t.ngame < 1 || t.nuworld < 1) { g_waitingGuest = 0; return; }
+    static BYTE* worldSeen = nullptr; static DWORD since = 0, readySince = 0; static bool active = false;
+    static char previousMap[96];
+    static int previousIds[8], previousCount=0, previousReady=-1, previousExpected=-1;
+    if (g_waitGuestSec <= 0 || t.ngame < 1 || t.nuworld < 1) {
+        g_waitingGuest = 0; worldSeen=nullptr; active=false; return;
+    }
     char map[96]; MapName(t, map, sizeof(map));
     bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
-    BYTE* host = nullptr; for (int a = 0; a < t.npc; a++) if (IsLocalPC(t.pc[a])) host = t.pc[a];
+    BYTE* host = nullptr; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) host = t.pc[a];
     BYTE* pri = host ? *(BYTE**)(host + 0x1d4) : nullptr;
-    if (!story || !IsObjFast(pri)) { g_waitingGuest = 0; return; }
+    if (!story) { g_waitingGuest=0; worldSeen=nullptr; active=false; return; }
+    if (!IsObjFast(pri)) { g_waitingGuest = 0; return; }
     BYTE* w = t.uworld[0];
-    if (w != worldSeen) { worldSeen = w; since = GetTickCount(); active = true; Log("waitguest: %s loaded, pausing until a guest joins (max %d s)", map, g_waitGuestSec); }
+    if (w != worldSeen || strcmp(map,previousMap)) {
+        worldSeen=w; strcpy_s(previousMap,map); since=GetTickCount(); active=true;
+        readySince=0; previousCount=0; previousReady=previousExpected=-1;
+        g_readyEpoch=g_readyEpoch>0 && g_readyEpoch<2147483647 ? g_readyEpoch+1 : 1+(int)(since & 0x3fffffff);
+        EnterCriticalSection(&g_syncCs);
+        memset(g_ready,0,sizeof(g_ready));
+        LeaveCriticalSection(&g_syncCs);
+        Log("waitguest: %s load=%d waiting for all guests (max %d s)",map,g_readyEpoch,g_waitGuestSec);
+    }
     if (!active) return;
-    // the guest has logged in, reports ready (pawn, its movie over) and the host's own movie is over
-    bool guestPawns = t.npc >= 2;   // every guest controller already has its pawn on the host (the intro matinee binds pawns at its start)
-    for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && !IsLocalPC(t.pc[a]) && !PawnOf(t.pc[a])) guestPawns = false;
-    static DWORD readySince = 0;
-    bool ready = t.npc >= 2 && GetTickCount() - g_guestReadyAt < 2000 && !MoviePlaying() && GetTickCount() - g_movieEnd > 2000;
-    if (!ready) readySince = 0; else if (!readySince) readySince = GetTickCount();
-    if (ready && !guestPawns && GetTickCount() - readySince > 3000) { guestPawns = true; Log("waitguest: guest ready 3 s but its pawn is not on the host yet -> going on"); }
-    bool guest = ready && guestPawns;
+    GuestReady reports[8];
+    EnterCriticalSection(&g_syncCs); memcpy(reports,g_ready,sizeof(reports)); LeaveCriticalSection(&g_syncCs);
+    DWORD now=GetTickCount();
+    int ids[8]={}, count=0, confirmed=0;
+    int expected=ExpectedStoryGuests();
+    bool complete=true, guestPawns=true;
+    for (int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if (!IsObjFast(pc)) { complete=false; continue; }
+        if (IsLocalPC(pc)) continue;
+        if (!IsObjFast(PawnOf(pc))) guestPawns=false;
+        int id=PriPlayerId(pc);
+        if (id<0 || count==8) { complete=false; continue; }
+        bool duplicate=false;
+        for (int k=0;k<count;k++) if (ids[k]==id) duplicate=true;
+        if (duplicate) { complete=false; continue; }
+        int pos=count++;
+        while (pos && ids[pos-1]>id) { ids[pos]=ids[pos-1]; --pos; }
+        ids[pos]=id;
+        for (const GuestReady& report : reports) {
+            if (report.pid==id && report.epoch==g_readyEpoch && now-report.at<2000 &&
+                !_stricmp(report.map,map)) { ++confirmed; break; }
+        }
+    }
+    if (expected<t.npc-1) expected=t.npc-1;
+    if (expected<1) expected=1;
+    if (previousReady!=confirmed || previousExpected!=expected) {
+        Log("waitguest: %d/%d ready on %s",confirmed,expected,map);
+        previousReady=confirmed; previousExpected=expected;
+    }
+    if (previousCount!=count || memcmp(ids,previousIds,sizeof(ids))) {
+        previousCount=count; memcpy(previousIds,ids,sizeof(ids)); readySince=0;
+    }
+    bool ready=complete && count>=expected && confirmed==count && !MoviePlaying() && now-g_movieEnd>2000;
+    if (!ready) readySince=0; else if (!readySince) readySince=now;
+    // Let late controllers settle. A paused world may itself prevent spawning;
+    // allow that exception only after everyone continuously reports readiness.
+    bool guest=ready && now-readySince >= (guestPawns ? 500u : 3000u);
     // 2026-10-24 real test: the friend (a lobby guest) pressed CONTINUE himself; his solo L01 paused "until a guest
     // joins" and showed the waiting screen forever. A lobby guest never waits; its mission goes to the host on "go".
-    bool timeout = g_lobbyGuest || GetTickCount() - since > (DWORD)g_waitGuestSec * 1000;
+    bool timeout = g_lobbyGuest || (now-since)/1000 >= (DWORD)g_waitGuestSec;
     for (int i = 0; i < t.nworld; i++) {
         BYTE** pauser = (BYTE**)(t.world[i] + 0x394);
         if (guest || timeout) { if (*pauser == pri) *pauser = nullptr; }
         else if (*pauser == nullptr) *pauser = pri;
     }
-    if (guest || timeout) { active = false; g_waitingGuest = 0; Log("waitguest: %s -> unpaused", guest ? "guest ready, no movie playing" : g_lobbyGuest ? "we are a lobby guest" : "timeout"); }
-    else g_waitingGuest = (LONG)(g_waitGuestSec - (GetTickCount() - since) / 1000);
+    if (guest || timeout) { active = false; g_waitingGuest = 0; Log("waitguest: %s -> unpaused", guest ? "all guests ready" : g_lobbyGuest ? "we are a lobby guest" : "timeout"); }
+    else g_waitingGuest = (LONG)(g_waitGuestSec - (now-since)/1000);
 }
 
 // ---------------------------------------------------------------- calling script functions (game thread only)
@@ -595,7 +662,7 @@ static void TickSync(const TickObjs& t) {
         BYTE* m = ObjectiveManager(t);
         char snap[1000]; int n = 0;
         static LONG seq = 0;
-        n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nobj=%d\n", kSyncMagic, ++seq, map, m ? *(int*)(m + 0x3c) : -2);
+        n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nload=%d\nobj=%d\n", kSyncMagic, ++seq, map, g_readyEpoch, m ? *(int*)(m + 0x3c) : -2);
         if (m) n += HostMarkers(m, snap + n, sizeof(snap) - n);
         n += ChapterSnap(t, snap + n, sizeof(snap) - n);
         n += MirrorSnap(t, snap + n, sizeof(snap) - n);
@@ -609,7 +676,6 @@ static void TickSync(const TickObjs& t) {
         return;
     }
     // guest: tell the host when ready, apply the latest snapshot
-    SendReady(t);
     SendPos(t);
     char snap[1200];
     EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); LeaveCriticalSection(&g_syncCs);
@@ -618,6 +684,7 @@ static void TickSync(const TickObjs& t) {
     if (hmap[0] && t.ngame == 0) { strncpy_s(g_hostMapHint, hmap, _TRUNCATE); g_hostMapAt = GetTickCount(); }   // client: the host's map is ours (MapName)
     if (_stricmp(hmap, map) != 0) return;   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
+    SendReady(t, map, SyncGetInt(body,"load",0));
     int obj = SyncGetInt(body, "obj", -2);
     BYTE* m = ObjectiveManager(t);
     if (m && obj >= -1) ApplyObjective(m, obj);

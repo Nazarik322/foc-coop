@@ -1,0 +1,95 @@
+"""Windows. Simulate 503/333 callbacks in isolated mock processes. No invitation calls."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+from test_transport import udp, wait, write, status
+
+
+def test(root, tmp):
+    build = root/'relay/build'
+    mock = build/'mock/steam_api.dll'
+    if b'FOC_MOCK_CALLBACKS' not in mock.read_bytes():
+        raise RuntimeError('Build the callback fixture DLL first')
+    processes = []
+    host_id = 76561198000003001
+    guest_id = host_id+1
+
+    def start(name, ident, *args):
+        d = tmp/name
+        d.mkdir()
+        exe = d/'FoCRelay.exe'
+        shutil.copyfile(build/exe.name, exe)
+        shutil.copyfile(mock, d/'steam_api.dll')
+        env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), FOC_MOCK_STEAMID=str(ident),
+                   FOC_MOCK_NAME=name+'|mock', FOC_MOCK_CALLBACKS='1')
+        processes.append(subprocess.Popen([exe,*args], cwd=d, env=env,
+                                          creationflags=subprocess.CREATE_NO_WINDOW))
+        return d
+
+    def listener(name, ident):
+        with udp() as s:
+            port = str(s.getsockname()[1])
+        d = start(name,ident,'join','wait',port)
+        wait(d,lambda s:s.get('state')=='waiting for invitation')
+        return d
+
+    def event(d, cb, lobby, app=480):
+        write(d,'callback.mock',f'{cb} {host_id} {lobby} {app}')
+        wait(d,lambda s:not (d/'callback.mock').exists())
+
+    try:
+        host = start('host',host_id,'host','0','4','Story','-','private')
+        lobby = wait(host,lambda s:int(s.get('lobby',0))>0)['lobby']
+        guest = listener('guest',guest_id)
+        roster = host/'friends.txt'
+        wait(host,lambda s:roster.is_file() and f'{guest_id}|guest mock' in roster.read_text('utf8').splitlines())
+        assert status(host)['inviteResult']==''
+        event(guest,503,lobby,999)
+        assert status(guest)['pendingLobby']=='0'
+        event(guest,503,lobby)
+        s = wait(guest,lambda s:s.get('pendingLobby')==lobby)
+        assert s['pendingName']=='host mock' and s['lobby']=='0'
+        write(guest,'relay.cmd',f'accept {int(lobby)+1}')
+        wait(guest,lambda s:not (guest/'relay.cmd').exists())
+        time.sleep(.2)
+        assert status(guest)['lobby']=='0' and status(guest)['pendingLobby']==lobby
+        write(guest,'relay.cmd','accept '+lobby)
+        wait(guest,lambda s:s.get('lobby')==lobby and s['pendingLobby']=='0')
+        wait(host,lambda s:s.get('peers')=='1' and str(guest_id) not in roster.read_text('utf8'))
+        overlay = listener('overlay',guest_id+1)
+        for i, (tag, mode) in enumerate([('1','Escalation'),('0','Story')]):
+            wrong = int(lobby)+100+i
+            fake = tmp/'foc_mock_steam'/'lobbies'/f'{wrong}.txt'
+            fake.write_text(f'owner={host_id}\nmember={host_id}\nfoccoop={tag}\nmode={mode}\n', 'ascii')
+            event(overlay,333,wrong)
+            wait(overlay,lambda s:s.get('state')=='incompatible lobby' and s.get('lobby')=='0')
+            assert f'member={guest_id+1}' not in fake.read_text()
+        event(overlay,333,lobby)
+        wait(overlay,lambda s:s.get('lobby')==lobby)
+        wait(host,lambda s:s.get('peers')=='2')
+        for chapter in ('1','13'):
+            write(host,'chapter.cmd',lobby+' '+chapter)
+            for peer in (host,guest,overlay):
+                wait(peer,lambda s:s.get('chapter')==chapter)
+        assert not list(tmp.rglob('*.invite'))
+        write(host,'relay.cmd','quit')
+        for process in processes:
+            assert process.wait(timeout=10)==0
+        assert not roster.exists()
+        print('PASS: private roster, pending-only 503, exact accept, overlay 333, incompatible lobby rejection')
+    finally:
+        for process in processes:
+            if process.poll() is None:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+if __name__=='__main__':
+    if not __debug__:raise RuntimeError('Enable assertions')
+    with tempfile.TemporaryDirectory() as d:
+        test(Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve(),Path(d))

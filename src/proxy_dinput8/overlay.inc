@@ -1,4 +1,4 @@
-﻿// In-game co-op menu: Direct3D9 overlay (Dear ImGui) + engine console command + LAN lobby beacon.
+// In-game co-op menu: Direct3D9 overlay (Dear ImGui) + engine console command + LAN lobby beacon.
 // Included at the end of dinput8.cpp (shares Log / Rd / PatchIat).
 #include <d3d9.h>
 #include <ws2tcpip.h>
@@ -730,6 +730,10 @@ static void RelayDir(wchar_t* out) { GetModuleFileNameW(nullptr, out, MAX_PATH);
 // the svc relay stops before a story relay starts and stays off while that relay runs (TickSteamChat).
 static HANDLE g_storyRelayProc = nullptr;
 static bool StoryRelayLive() { return g_storyRelayProc && WaitForSingleObject(g_storyRelayProc, 0) == WAIT_TIMEOUT; }
+static int ExpectedStoryGuests() {
+    if (!StoryRelayLive() || strcmp(g_relayRole,"host")) return 0;
+    return g_relayPeers;
+}
 static void SnStopSvc(const char* why);   // steamnet.inc
 static void ListRelayWaitGone();         // below: the lobby browser relay must be gone first
 static bool StartRelay(const char* args) {
@@ -752,10 +756,15 @@ static bool StartRelay(const char* args) {
 static char g_relayGo[128] = "";   // relay.status go= (lobby guest: the host started a mission, lobby.inc)
 static char g_relayMembers[8][64]; static int g_relayMemberN = 0;   // relay.status member= (Steam names, UTF-8)
 static unsigned long long g_relayHost = 0;
+static unsigned long long pendingLobby = 0;
+static char pendingName[128] = "", inviteResult[32] = "";
+static DWORD storyStatusAt = 0;
+static int storyChapter = 0;
 static void ReadRelayStatus() {   // relay.status: key=value lines
     wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t p[MAX_PATH]; _snwprintf_s(p, _TRUNCATE, L"%s\\relay.status", dir);
     FILE* f = nullptr; _wfopen_s(&f, p, L"r"); if (!f) return;
-    char line[200]; int nm = 0;
+    char line[512]; int nm = 0;
+    pendingLobby = 0; pendingName[0] = inviteResult[0] = 0;
     while (fgets(line, sizeof(line), f)) {
         size_t l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
         if (!strncmp(line, "member=", 7) && nm < 8) {   // "member=<steam id> <name>"; the host's name first
@@ -772,9 +781,14 @@ static void ReadRelayStatus() {   // relay.status: key=value lines
         else if (!strncmp(line, "role=", 5)) strncpy_s(g_relayRole, line + 5, _TRUNCATE);
         else if (!strncmp(line, "persona=", 8)) strncpy_s(g_relayPersona, line + 8, _TRUNCATE);
         else if (!strncmp(line, "go=", 3)) strncpy_s(g_relayGo, line + 3, _TRUNCATE);
+        else if (!strncmp(line,"pendingLobby=",13)) pendingLobby = _strtoui64(line+13,nullptr,10);
+        else if (!strncmp(line,"pendingName=",12)) strncpy_s(pendingName,line+12,_TRUNCATE);
+        else if (!strncmp(line,"inviteResult=",13)) strncpy_s(inviteResult,line+13,_TRUNCATE);
+        else if (!strncmp(line,"chapter=",8)) storyChapter=atoi(line+8);
     }
     fclose(f);
     g_relayMemberN = nm;
+    storyStatusAt = GetTickCount();
 }
 static void RelayCommand(const char* c) {
     wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t p[MAX_PATH]; _snwprintf_s(p, _TRUNCATE, L"%s\\relay.cmd", dir);
@@ -1122,6 +1136,7 @@ static void DrawAboutPage() {
     if (UiButton(Tr("Back", u8"Назад"))) g_page = 0;
 }
 
+#include "party.inc"
 static void DrawMenu(ImGuiIO& io) {
     float s = io.DisplaySize.y / 720.f; if (s < 1.f) s = 1.f; if (s > 3.f) s = 3.f;
     io.FontGlobalScale = s;
@@ -1130,8 +1145,10 @@ static void DrawMenu(ImGuiIO& io) {
     ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, io.DisplaySize.y * 0.96f));   // taller than the screen -> scroll
     ImGui::SetNextWindowBgAlpha(0.92f);
     ImGui::Begin("foc-coop", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings);
-    switch (g_page) { case 1: DrawHostPage(); break; case 2: DrawJoinPage(); break; case 3: DrawAboutPage(); break; case 4: DrawSettingsPage(); break; default: DrawMainPage(); }
-    ImGui::End();   // the engine status is on the About page (players took "engine not ready" for an error)
+    DrawSteamParty();
+    ImGui::Separator();
+    ImGui::TextDisabled("FoC Co-op  " FOC_VERSION);
+    ImGui::End();
 }
 
 // ---------------------------------------------------------------- Direct3D9 hook
@@ -1231,10 +1248,7 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
     ImGuiIO& io = ImGui::GetIO();
     { static DWORD lastRelay = 0; if (GetTickCount() - lastRelay > 1000) { lastRelay = GetTickCount(); ReadRelayStatus(); } }
     { LONG r = InterlockedExchange(&g_menuReq, -1); if (r == 99) g_menuOpen = 0; else if (r >= 0) { g_menuOpen = 1; g_page = r; } }   // `menu` test command
-    // toggle on F10 (edge)
-    static bool f10prev = false; bool f10 = KeyDown(VK_F10);
-    if (f10 && !f10prev) { g_menuOpen = !g_menuOpen; if (g_menuOpen) { g_page = 0; ClipCursor(nullptr); } }
-    f10prev = f10;
+    if (!g_storyFront) g_menuOpen = 0;
     if (g_menuOpen && KeyDown(VK_ESCAPE)) { g_menuOpen = 0; }
     { static DWORD bbAt = 0; if (GetTickCount() - bbAt > 1000) { bbAt = GetTickCount(); IDirect3DSurface9* bb = nullptr; if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) { D3DSURFACE_DESC d = {}; if (SUCCEEDED(bb->GetDesc(&d))) { g_bbW = d.Width; g_bbH = d.Height; } bb->Release(); }
         IDirect3DSwapChain9* sc = nullptr; if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) { D3DPRESENT_PARAMETERS pp = {}; if (SUCCEEDED(sc->GetPresentParameters(&pp))) g_d3dWindowed = pp.Windowed ? 1 : 0; sc->Release(); } } }
@@ -1248,12 +1262,8 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
         DrawMenu(io);
         // software cursor
         ImGui::GetForegroundDrawList()->AddTriangleFilled(io.MousePos, ImVec2(io.MousePos.x + 14 * io.FontGlobalScale, io.MousePos.y + 10 * io.FontGlobalScale), ImVec2(io.MousePos.x + 5 * io.FontGlobalScale, io.MousePos.y + 17 * io.FontGlobalScale), IM_COL32(255, 255, 255, 255));
-    } else if (GetTickCount() - g_menuT0 < 25000 || g_hosting) {
-        char t[160];
-        if (g_hosting && g_hostTitle[0]) _snprintf_s(t, _TRUNCATE, Tr("co-op: hosting %s - %s   [F10 menu]", u8"кооп: хост %s - %s   [меню F10]"), g_hostModeName, g_hostTitle);
-        else if (g_hosting) strcpy_s(t, Tr("co-op: you are the host   [F10 menu]", u8"кооп: вы хост   [меню F10]"));
-        else strcpy_s(t, Tr("Co-op menu: F10", u8"Меню кооператива: F10"));
-        ImGui::GetForegroundDrawList()->AddText(ImVec2(10, io.DisplaySize.y - 24 * (io.DisplaySize.y > 900 ? 1.5f : 1.f)), IM_COL32(255, 255, 255, 170), t);
+    } else if (g_storyFront) {
+        DrawSteamEntry(io);
     }
     // owner 2026-10-24: "some visual sign that we are in the lobby, top left, while in the menu" - who hosts, who is in
     // it, what happens next (lobby.inc g_lobbyRole/g_lobbyStatus, relay.status member= names)
@@ -1268,7 +1278,7 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
         ImGui::Separator();
         if (g_lobbyRole == 1) ImGui::TextUnformatted(g_relayMemberN > 1 ? Tr("Start the campaign from the game's menu: CONTINUE or CAMPAIGN", u8"Запускайте кампанию из меню игры: ПРОДОЛЖИТЬ или КАМПАНИЯ") : Tr("Waiting for a friend: F10 > Join a game > Join lobby", u8"Ждём друга: F10 > Присоединиться к игре > Войти в лобби"));
         else ImGui::TextUnformatted(Tr("Wait in the menu: the host starts the mission and you join by yourself", u8"Ждите в меню: хост запустит миссию, и вы зайдёте сами"));
-        ImGui::TextDisabled("Steam: %s   [F10]", StateText(g_relayState));
+        ImGui::TextDisabled("Steam: %s", StateText(g_relayState));
         ImGui::End();
     } else if (!g_menuOpen && !g_lobbyRole && g_lobbyInMenu && g_lobbyClosedAt && GetTickCount() - g_lobbyClosedAt < 20000) {   // after the lobby ended
         ImGui::GetForegroundDrawList()->AddText(ImVec2(14, 14), IM_COL32(255, 200, 80, 230), g_lobbyStatus);

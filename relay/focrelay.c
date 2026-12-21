@@ -8,6 +8,7 @@
  *   FoCRelay.exe list                            lobby browser for the Join page: every 3 s writes lobbies.txt
  *                                                (lobby|owner|name|mode|map|members|max|friend); stops on "quit" in
  *                                                list.cmd or when no game runs
+ *   FoCRelay.exe join wait <localPort>            wait for overlay acceptance or an explicit "accept <pendingLobby>"
  *   FoCRelay.exe join <lobbyId|auto> <localPort> join a lobby (auto = a friend who hosts foc-coop); the guest game
  *                                                connects to 127.0.0.1:<localPort>
  *
@@ -167,6 +168,27 @@ static volatile LONG g_quit; static char g_stopWhy[64];
 static int g_isSvc; static SOCKET g_svc = INVALID_SOCKET; static int g_svcPort;
 static struct sockaddr_in g_dllAddr; static int g_haveDll;
 static uint64_t g_members[16]; static int g_nmembers;
+static int g_waitInvite;
+static uint64_t g_pendingLobby, g_joining;
+static int g_storyChapter;
+static DWORD g_pendingSince, g_joiningSince;
+static char g_pendingName[64];
+static const char* g_inviteResult = "";
+static uint64_t g_listed[4096];
+static int g_listedCount;
+
+/* Preserve UTF-8 boundaries and keep each display name on exactly one line. */
+static void DisplayName(char out[64], const char* name) {
+    if (!name || !*name) name = "?";
+    size_t n = strlen(name);
+    if (n > 63) {
+        n = 63;
+        while (n && ((unsigned char)name[n] & 0xC0) == 0x80) n--;
+    }
+    memcpy(out, name, n); out[n] = 0;
+    for (size_t i = 0; i < n; ++i)
+        if ((unsigned char)out[i] < 32 || out[i] == 127 || out[i] == '|') out[i] = ' ';
+}
 
 static void Status(void) {
     if (g_isList) return;   /* the lobby browser must not overwrite the session relay's status */
@@ -176,17 +198,19 @@ static void Status(void) {
             g_isSvc ? "svc" : g_isHost ? "host" : "join", g_state, g_me, g_lobby, g_hostId, g_isHost ? g_npeers : (g_hostId ? 1 : 0), g_tx, g_rx,
             g_gamePort, g_localPort, GetCurrentProcessId());
     fprintf(f, "go=%s\nlobbytype=%d\n", g_go, g_lobbyType);
+    fprintf(f, "pendingLobby=%llu\npendingName=%s\ninviteResult=%s\n", g_pendingLobby, g_pendingName, g_inviteResult);
+    fprintf(f, "chapter=%d\n", g_storyChapter);
     fprintf(f, "steamGameDrops=%llu\nlocalGameDrops=%llu\n", g_sendDrops, g_localDrops);
     if (g_isSvc) fprintf(f, "svcport=%d\n", g_svcPort);
     for (int i = 0; i < g_npeers; i++) fprintf(f, "peer=%llu tx=%llu rx=%llu\n", g_peers[i].id, g_peers[i].tx, g_peers[i].rx);
-    if (g_fr) { const char* pn = SteamAPI_ISteamFriends_GetPersonaName(g_fr); fprintf(f, "persona=%s\n", pn ? pn : ""); }
+    if (g_fr) { char pn[64]; DisplayName(pn, SteamAPI_ISteamFriends_GetPersonaName(g_fr)); fprintf(f, "persona=%s\n", pn); }
     /* lobby members with their Steam names (UTF-8) for the in-game lobby banner (2026-10-24) */
     if (!g_isSvc && g_inLobby && g_mm && g_fr) {
         int n = SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby);
         for (int i = 0; i < n && i < 16; i++) {
             uint64_t m = SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(g_mm, g_lobby, i);
             const char* nm = SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, m);
-            char c[64]; strncpy(c, nm ? nm : "?", 63); c[63] = 0; for (char* q = c; *q; q++) if (*q == '\n' || *q == '\r') *q = ' ';
+            char c[64]; DisplayName(c, nm);
             fprintf(f, "member=%llu %s\n", m, c);
         }
     }
@@ -201,7 +225,7 @@ static int SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
     for (int tries = 0; tries < 5; tries++) {
         int r = SteamAPI_ISteamNetworkingMessages_SendMessageToUser(g_nm, &id, d, (uint32_t)n, flags, ch);
         if (r == 1 /* k_EResultOK */) return 1;
-        if (!(flags & 8)) break;
+        if (!(flags & 8) || ch == CH_GAME) break;
         /* Periodic keepalives already retry. Never stall the other players
            waiting for the offline peer to accept a heartbeat. */
         if (ch == CH_CTRL && n == 1 && *(const char*)d == 'K') break;
@@ -244,6 +268,66 @@ static int IsFriend(uint64_t id) {
     int n = SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4);
     for (int i = 0; i < n; i++) if (SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4) == id) return 1;
     return 0;
+}
+static int PrivateStory(void) {
+    return g_isHost && !g_isSvc && g_lobbyType == 0 && !strcmp(g_mode, "Story");
+}
+static uint64_t ParseId(const char* s) {
+    uint64_t id = 0;
+    if (*s == '0') return 0;
+    for (; *s; ++s) {
+        if (*s < '0' || *s > '9') return 0;
+        unsigned digit = *s - '0';
+        if (id > (UINT64_MAX - digit) / 10) return 0;
+        id = id * 10 + digit;
+    }
+    return id;
+}
+static void RefreshFriends(void) {
+    static DWORD last;
+    DWORD now = GetTickCount();
+    if (!PrivateStory() || !g_inLobby || (last && now-last < 3000)) return;
+    last = now;
+    g_listedCount = 0;
+    FILE* f = fopen("friends.txt.tmp", "wb");
+    if (!f) return;
+    int n = SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4 /* immediate */);
+    for (int i = 0; i < n && g_listedCount < (int)_countof(g_listed); ++i) {
+        uint64_t id = SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4);
+        if (!id || id == g_me || IsLobbyMember(id)) continue;
+        char name[64]; DisplayName(name, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, id));
+        if (fprintf(f, "%llu|%s\n", id, name) < 0) break;
+        g_listed[g_listedCount++] = id;
+    }
+    int failed = ferror(f);
+    if (fclose(f) || failed || !MoveFileExA("friends.txt.tmp", "friends.txt", MOVEFILE_REPLACE_EXISTING)) {
+        g_listedCount = 0; DeleteFileA("friends.txt.tmp");
+    }
+}
+static void SendSelectedInvite(uint64_t id) {
+    g_inviteResult = "failed";
+    if (id && PrivateStory() && g_inLobby && g_lobby && SteamAPI_ISteamMatchmaking_InviteUserToLobby &&
+        SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm, g_lobby) == g_me &&
+        SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby) < g_maxPlayers) {
+        for (int i=0; i<g_listedCount; ++i) if (g_listed[i] == id) {
+            if (IsFriend(id) && !IsLobbyMember(id) && SteamAPI_ISteamMatchmaking_InviteUserToLobby(g_mm, g_lobby, id))
+                g_inviteResult = "sent";
+            break;
+        }
+    }
+    Status();
+}
+static void ClearPending(void) {
+    g_pendingLobby = 0; g_pendingName[0] = 0;
+}
+static void AcceptStory(uint64_t id) {
+    if (!g_waitInvite || !id || g_inLobby || g_joining) return;
+    ClearPending();
+    if (!SteamAPI_ISteamMatchmaking_JoinLobby(g_mm, id)) {
+        SetState("joining the lobby failed"); return;
+    }
+    g_joining = id; g_joiningSince = GetTickCount();
+    SetState("joining lobby");
 }
 static void Clean(char* s) { for (; *s; s++) if (*s == '|' || *s == '\n' || *s == '\r') *s = ' '; }
 static void CopyData(char* out, int n, uint64_t l, const char* key) {
@@ -386,7 +470,26 @@ static void PumpSvc(void) {
 
 /* ------------------------------------------------------------------ callbacks */
 static void OnLobbyEntered(uint64_t lobby, uint32_t response) {
+    if (g_waitInvite) {
+        if (!g_joining || lobby != g_joining) {
+            if (response == 1 && lobby) SteamAPI_ISteamMatchmaking_LeaveLobby(g_mm, lobby);
+            return;
+        }
+        g_joining = 0;
+    }
     if (response != 1) { SetState("joining the lobby failed"); return; }
+    if (!g_isHost) {
+        const char* tag = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "foccoop");
+        int valid = tag && !strcmp(tag, "1");
+        if (g_waitInvite) {
+            const char* mode = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "mode");
+            valid = valid && mode && !strcmp(mode, "Story");
+        }
+        if (!valid) {
+            SteamAPI_ISteamMatchmaking_LeaveLobby(g_mm, lobby);
+            SetState("incompatible lobby"); return;
+        }
+    }
     g_lobby = lobby; g_inLobby = 1;
     if (g_isHost) {
         SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, lobby, "foccoop", "1");
@@ -404,8 +507,6 @@ static void OnLobbyEntered(uint64_t lobby, uint32_t response) {
         g_hostId = g_me;
         SetState("hosting: lobby open, waiting for friends");
     } else {
-        const char* tag = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "foccoop");
-        if (!tag || strcmp(tag, "1")) { SetState("that lobby is not a Fall of Cybertron co-op game"); return; }
         g_hostId = SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm, lobby);
         const char* own = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "owner");
         uint64_t creator = own ? _strtoui64(own, NULL, 10) : 0;
@@ -474,7 +575,7 @@ static void Dispatch(void) {
             else cb = 0;
         }
         if (g_isSvc) SvcDispatch(cb, data);
-        else if (cb == 513 && !g_inLobby) {                  /* LobbyCreated (arrives twice on real Steam) */
+        else if (cb == 513 && g_isHost && !g_inLobby) {      /* LobbyCreated (arrives twice on real Steam) */
             LobbyCreated_t* lc = (LobbyCreated_t*)data;
             if (lc->result != 1) { printf("CreateLobby failed: %d\n", lc->result); SetState("creating the lobby failed"); }
             else OnLobbyEntered(lc->lobby, 1);
@@ -490,8 +591,18 @@ static void Dispatch(void) {
         } else if (cb == 506 && g_isHost) {                  /* LobbyChatUpdate: someone left */
             LobbyChatUpdate_t* u = (LobbyChatUpdate_t*)data;
             if (u->state_change & (2 | 4 | 8 | 16)) for (int i = 0; i < g_npeers; i++) if (g_peers[i].id == u->user_changed) { DropPeer(i, "left the lobby"); break; }
-        } else if (cb == 333 && !g_isHost && !g_inLobby) {   /* invite accepted while running */
-            GameLobbyJoinRequested_t* j = (GameLobbyJoinRequested_t*)data; SteamAPI_ISteamMatchmaking_JoinLobby(g_mm, j->lobby);
+        } else if (cb == 503 && g_waitInvite && !g_inLobby && !g_joining) {
+            /* LobbyInvite is notification only, never consent. */
+            uint64_t* v = (uint64_t*)data;
+            if (v[0] && v[0] != g_me && v[1] && (v[2] & 0xffffff) == 480) {
+                g_pendingLobby = v[1]; g_pendingSince = GetTickCount();
+                DisplayName(g_pendingName, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, v[0]));
+                SetState("invitation pending"); Status();
+            }
+        } else if (cb == 333 && !g_isHost && !g_isList && !g_inLobby) {
+            GameLobbyJoinRequested_t* j = (GameLobbyJoinRequested_t*)data;
+            if (g_waitInvite) AcceptStory(j->lobby);
+            else SteamAPI_ISteamMatchmaking_JoinLobby(g_mm, j->lobby);
         }
         if (buf) free(buf);
         SteamAPI_ManualDispatch_FreeLastCallback(g_pipe);
@@ -541,7 +652,10 @@ static void PumpLocal(void) {
         for (int i = 0; i < g_npeers; i++) {
             int n;
             for (int j = 0; j < LOCAL_BATCH && (n = recv(g_peers[i].s, buf, sizeof(buf), 0)) > 0; j++) {
-                if (SendTo(g_peers[i].id, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME)) { g_peers[i].tx += n; g_tx += n; }
+                /* One-shot script changes must survive network loss. Leave
+                   transient position snapshots and normal game traffic alone. */
+                int mode = n >= 6 && !memcmp(buf, "FOCK1\n", 6) ? SEND_RELIABLE_NONAGLE : SEND_UNRELIABLE_NONAGLE;
+                if (SendTo(g_peers[i].id, buf, n, mode, CH_GAME)) { g_peers[i].tx += n; g_tx += n; }
                 if (j + 1 == LOCAL_BATCH) g_backlog = 1;
             }
         }
@@ -585,6 +699,26 @@ static uint64_t FindHostingFriend(void) {
 
 /* A mission is one operation. Retry with the same sequence if metadata publication
  * fails or relay.status is delayed. Never announce a map before the local port. */
+static void ChapterPreview(void) {
+    if (!g_inLobby || !g_lobby || g_isSvc) return;
+    if (PrivateStory()) {
+        FILE* file = fopen("chapter.cmd", "r");
+        if (!file) return;
+        unsigned long long lobby=0;
+        int chapter=0;
+        int fields=fscanf(file,"%20llu %2d",&lobby,&chapter);
+        fclose(file);
+        if (fields!=2 || lobby!=g_lobby || chapter<1 || chapter>13 || chapter==g_storyChapter) return;
+        char number[8]; sprintf(number,"%d",chapter);
+        if (SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"chapter",number)) g_storyChapter=chapter;
+    } else if (g_waitInvite && g_hostId) {
+        const char* number=SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm,g_lobby,"chapter");
+        if (number) {
+            int chapter=atoi(number);
+            g_storyChapter=(chapter>0 && chapter<=13) ? chapter : 0;
+        }
+    }
+}
 static void ReadMission(void) {
     if (!g_isHost || g_isSvc || !g_lobby || !g_inLobby) return;
     FILE* f = fopen("mission.cmd", "r");
@@ -652,6 +786,12 @@ int main(int argc, char** argv) {
     SetConsoleCtrlHandler(OnCtrl, TRUE);
     { char p[MAX_PATH]; sprintf(p, "%s\\steam_appid.txt", g_dir); FILE* f = fopen(p, "w"); if (f) { fputs("480", f); fclose(f); } }
     SetCurrentDirectoryA(g_dir);
+    g_waitInvite = !g_isHost && !g_isList && !g_isSvc && !strcmp(argv[2], "wait");
+    /* A command left over from an earlier process must never invite or join. */
+    if (PrivateStory() || g_waitInvite) {
+        if (!DeleteFileA("relay.cmd") && GetLastError() != ERROR_FILE_NOT_FOUND) return 6;
+        if (PrivateStory()) DeleteFileA("friends.txt");
+    }
     WSADATA wd; WSAStartup(MAKEWORD(2, 2), &wd);
     if (!LoadApi()) { SetState("steam_api.dll missing or too old (needs the flat API)"); return 3; }
     char err[1024] = "";
@@ -680,7 +820,7 @@ int main(int argc, char** argv) {
         if (bind(g_cs, (struct sockaddr*)&a, sizeof(a))) { SetState("local port busy"); return 5; }
         u_long nb = 1; ioctlsocket(g_cs, FIONBIO, &nb);
         uint64_t lobby = strcmp(argv[2], "auto") ? _strtoui64(argv[2], NULL, 10) : 0;
-        SetState(lobby ? "joining lobby" : "looking for a friend who hosts");
+        SetState(g_waitInvite ? "waiting for invitation" : lobby ? "joining lobby" : "looking for a friend who hosts");
         if (lobby) SteamAPI_ISteamMatchmaking_JoinLobby(g_mm, lobby);
     }
     DWORD lastStatus = 0, lastKeep = 0, lastSearch = 0, lastGame = GetTickCount();
@@ -723,14 +863,25 @@ int main(int argc, char** argv) {
             }
         }
         if (now - lastStatus > 1000) {
-            lastStatus = now; ReadMission(); Status();
+            lastStatus = now; ChapterPreview(); ReadMission(); RefreshFriends();
+            if (g_pendingLobby && now - g_pendingSince > 60000) {
+                ClearPending(); SetState("waiting for invitation");
+            }
+            if (g_joining && now - g_joiningSince > 20000) {
+                g_joining = 0; SetState("joining the lobby failed");
+            }
+            Status();
             if (GameRunning()) lastGame = now; else if (now - lastGame > 60000) { printf("no game running for 60 s, exiting\n"); break; }
             char cp[MAX_PATH]; sprintf(cp, "%s\\%s", g_dir, g_isList ? "list.cmd" : g_isSvc ? "relay_svc.cmd" : "relay.cmd"); FILE* f = fopen(cp, "r");
             if (f) {
-                char c[160] = ""; fgets(c, sizeof(c), f); fclose(f); DeleteFileA(cp);
+                char c[160] = ""; fgets(c, sizeof(c), f); fclose(f);
+                if (!DeleteFileA(cp)) continue;   /* consume once before acting */
                 c[strcspn(c, "\r\n")] = 0;
                 if (!strcmp(c, "quit")) break;
                 if (!strncmp(c, "stop ", 5) && strtoul(c + 5, NULL, 10) == GetCurrentProcessId()) break;
+                if (!strncmp(c, "send ", 5) && PrivateStory()) SendSelectedInvite(ParseId(c + 5));
+                if (!strncmp(c, "accept ", 7) && g_waitInvite && g_pendingLobby && ParseId(c + 7) == g_pendingLobby)
+                    AcceptStory(g_pendingLobby);
                 if (!strncmp(c, "invite", 6) && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
                 if (!strncmp(c, "port ", 5) && g_isHost) {   /* the hosting game opened its listen socket */
                     g_gamePort = atoi(c + 5);
@@ -762,6 +913,7 @@ int main(int argc, char** argv) {
     if (g_lobby) SteamAPI_ISteamMatchmaking_LeaveLobby(g_mm, g_lobby);
     SteamAPI_ISteamFriends_ClearRichPresence(g_fr);
     SetState(g_stopWhy[0] ? g_stopWhy : "stopped");
+    if (PrivateStory()) DeleteFileA("friends.txt");
     SteamAPI_Shutdown();
     return 0;
 }
