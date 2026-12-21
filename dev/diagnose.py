@@ -45,10 +45,10 @@ def inspect_game(root):
     raw=(cooked/FRONT).read_bytes()
     sha=digest(raw)
     if sha!=RELEASE:
-        manifest=Path(__file__).parent/'local'/'verified.json'
+        manifest=Path(__file__).parent/'local'/'installed.json'
         if manifest.is_file():
             saved=json.loads(manifest.read_text('utf8'))
-            if sha==saved['sha256']:
+            if sha==saved['sha256'] and digest(Package(unpack(raw)).obj(317)[228:-752])==saved['movie_sha256']:
                 return dict(event='install',status='verified',front_end='DEV',sha256=sha,movie_sha256=saved['movie_sha256'])
         return dict(event='install',status='unverified',sha256=sha)
     obj=Package(unpack(raw)).obj(317)
@@ -60,7 +60,11 @@ def collect(root,logs,native):
     yield inspect_game(root)
     process=logs/'gameprocess_log.txt'
     if process.is_file():
-        yield from list(process_events(tail(process)))[-4:]
+        active={}
+        events=list(process_events(tail(process),active))
+        yield from events[-4:]
+        if events:
+            yield dict(event='steam_tracking',active=bool(active))
     else:yield dict(event='process_history_unavailable')
     overlay=logs/'gameoverlay_renderer.txt'
     if overlay.is_file():

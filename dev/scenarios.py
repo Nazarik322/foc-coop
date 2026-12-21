@@ -12,6 +12,16 @@ def simulate():
         cases[name]+=1
         return dict(source='simulation',scenario=name,actions=s.log,events=s.traces)
     for ru in (False,True):
+        for delay in (1201,2100,7999,8000):
+            s=State(ru);s.load();s.answers=[True,True,True];s.click()
+            live(s,[0]);s.frame(delay)
+            assert s.panel['canInvite']
+            s.click();s.click()
+            assert s.log==['check','check','lobby','check','friends']
+            yield record(s,'friends_after_confirmation')
+        s=State(ru);live(s,[0]);s.load();s.states.clear();s.click()
+        assert not s.log
+        yield record(s,'lost_lobby_before_click')
         s=State(ru);live(s,[0]);s.load()
         live(s,[0,1]);press(s,1)
         assert not s.log and 'fcFriendsHost' not in s.root

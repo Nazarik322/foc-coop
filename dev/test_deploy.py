@@ -34,11 +34,12 @@ with tempfile.TemporaryDirectory() as tmp:
         if not ok:assert row['before']==row['after']
         return row
     log.write_text('[2026-01-01 01:00:00] AppID 213120 adding PID 22 as a tracked process\n')
-    assert run('install',False)['error']=='ValueError'
+    assert run('install',False)['error']=='GameRunning'
     log.write_text('')
     # This subprocess targets only the disposable test tree. Never start Steam.
     result=run('install',True)
     assert result['after']==result['sha256']!=RELEASE
+    assert run('install',True)['status']=='already_installed'
     dev=target.read_bytes()
     target.write_bytes(dev+b'test')
     assert run('restore',False)['error']=='ValueError'

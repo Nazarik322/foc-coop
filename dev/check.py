@@ -1,5 +1,5 @@
 """Verify, stage and optionally install an unreleased FoC UI for a single PC."""
-import argparse, datetime as dt, json, os, subprocess, sys, tempfile
+import argparse, datetime as dt, json, os, subprocess, sys, tempfile, time
 from pathlib import Path
 from diagnose import RELEASE, process_events, tail
 from foc_panel import BASE, FRONT, Package, build_panel, digest, require, unpack
@@ -25,18 +25,38 @@ def atomic(path,blob,expected=None):
         require(digest(path.read_bytes())==digest(blob),'write verification failed')
     finally:name.unlink(missing_ok=True)
 
+class GameRunning(ValueError):
+    pass
+
 def game_closed():
     log=Path(os.environ.get('FOC_STEAM_LOGS',BASE.parents[4]/'logs'))/'gameprocess_log.txt'
     if log.is_file():
         active={}
         list(process_events(tail(log),active))
-        require(not active,'Steam still tracks FoC. Close the game before deployment.')
+        if active:raise GameRunning('Steam still tracks FoC.')
     ps=Path(os.environ['SystemRoot'])/'System32/WindowsPowerShell/v1.0/powershell.exe'
     result=subprocess.run([str(ps),'-NoProfile','-NonInteractive','-Command',
                            "$ErrorActionPreference='Stop';[Diagnostics.Process]::GetProcessesByName('TFOC').Length"],
                           capture_output=True,timeout=10,check=True)
     require(not result.stderr and result.stdout.strip().isdigit(),'process check unavailable')
-    require(int(result.stdout)==0,'close FoC before deployment')
+    if int(result.stdout):raise GameRunning('FoC is still running.')
+
+def wait_closed(seconds,event):
+    deadline=time.monotonic()+seconds
+    while True:
+        try:
+            game_closed()
+            return
+        except GameRunning:
+            if not seconds:raise
+            left=deadline-time.monotonic()
+            if left<=0:raise TimeoutError('Timed out waiting for FoC to exit')
+            if not event.get('waited'):
+                event['waited']=True
+                print('Waiting for FoC to exit normally. Ctrl+C cancels.',flush=True)
+                with (OUT/'checks.jsonl').open('a',encoding='utf8') as f:
+                    print(json.dumps(dict(event,status='waiting')),file=f)
+            time.sleep(min(left,2))
 
 def baseline(target):
     raw=target.read_bytes()
@@ -51,7 +71,9 @@ def stage(target):
     require(Package(unpack(result)).obj(317)[228:-752]==new,'movie did not match tests')
     check_logs()
     rows=list(simulate())
-    require(len(rows)>=330 and sum(tested.values())>=320,'missing scenarios')
+    require(len(rows)>=344 and sum(tested.values())>=320,'missing scenarios')
+    from replay import replay
+    replay(result,digest(result),digest(new))
     atomic(OUT/'simulated.jsonl',''.join(json.dumps(row)+'\n' for row in rows).encode())
     # Exercise commit, mismatch detection and rollback without touching Steam.
     with tempfile.TemporaryDirectory(dir=OUT) as directory:
@@ -72,24 +94,40 @@ def stage(target):
 def main():
     parser=argparse.ArgumentParser()
     parser.add_argument('action',nargs='?',choices=['verify','install','restore'],default='verify')
+    parser.add_argument('--wait',type=int,default=0,metavar='SECONDS',
+                        help='wait for normal game exit, never force a shutdown')
     args=parser.parse_args()
+    if not 0<=args.wait<=86400:parser.error('wait must be 0..86400 seconds')
     OUT.mkdir(exist_ok=True)
     target=BASE/FRONT
     event=dict(time=dt.datetime.now(dt.timezone.utc).isoformat(),action=args.action)
+    lock=None
     try:
+        import msvcrt
+        lock=(OUT/'deployment.lock').open('a+b')
+        lock.seek(0)
+        try:msvcrt.locking(lock.fileno(),msvcrt.LK_NBLCK,1)
+        except OSError as err:raise RuntimeError('Another deployment is in progress') from err
         event['before']=digest(target.read_bytes())
         if args.action=='restore':
             info=json.loads((OUT/'installed.json').read_text('utf8'))
             require(info['sha256']==event['before'],'refusing to overwrite another installation')
             raw=baseline(target)
+            wait_closed(args.wait,event)
             game_closed()
             atomic(target,raw,event['before'])
         else:
             info=stage(target)
             event.update(info)
             if args.action=='install':
+                if event['before']==info['sha256']:
+                    require(digest(BACKUP.read_bytes())==RELEASE,'backup mismatch')
+                    atomic(OUT/'installed.json',json.dumps(info).encode())
+                    event['status']='already_installed'
+                    return 0
                 require(event['before']==RELEASE,'restore baseline before changing builds')
-                game_closed()
+                wait_closed(args.wait,event)
+                require(digest(target.read_bytes())==RELEASE,'menu changed while waiting')
                 raw=baseline(target)
                 if not BACKUP.exists():atomic(BACKUP,raw)
                 require(BACKUP.read_bytes()==raw,'backup mismatch')
@@ -103,13 +141,17 @@ def main():
                     raise
         event['status']='ok'
         return 0
-    except (OSError,ValueError,AssertionError,subprocess.SubprocessError,KeyError) as exc:
+    except KeyboardInterrupt:
+        event.update(status='cancelled')
+        return 130
+    except (OSError,ValueError,AssertionError,subprocess.SubprocessError,KeyError,RuntimeError) as exc:
         event.update(status='failed',error=type(exc).__name__)
         print(str(exc),file=sys.stderr)
         return 1
     finally:
         if target.is_file():event['after']=digest(target.read_bytes())
         with (OUT/'checks.jsonl').open('a',encoding='utf8') as f:print(json.dumps(event),file=f)
+        if lock:lock.close()
         print(json.dumps(event))
 
 if __name__=='__main__':sys.exit(main())

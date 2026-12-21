@@ -438,11 +438,13 @@ def panel_code(m):
     # Recheck the roster synchronously. An occupied row cannot become an invitation
     # target between polls, and a guest cannot open a host-only picker.
     open_friends=(reject(active)+reject(typed(container,'movieclip')+op(18))+
+          reject(get(par,'friendsUntil')+now+op(103)+op(18))+
+          reject(eq(get(par,'canInvite'),p(True)))+
           setv(par,'nextPoll',p(0))+call(par,'onEnterFrame')+op(23)+
           iff(get(par,'clickedSlot'),reject(get(get(par,'clickedSlot'),'_visible'))) +
           reject(eq(get(par,'canInvite'),p(True)))+iff(checked+op(18),trace(a,'denied')+void)+
           reject(typed(get(root,'inputHandler'),'object')+typed(get(root,'inputHandler'),'movieclip')+op(17))+
-          setv(par,'until',add(now,p(2000)))+trace(a,'friends_open')+
+          setv(par,'friendsUntil',add(now,p(2000)))+trace(a,'friends_open')+
           call(root,'createEmptyMovieClip',p('fcFriendsHost'),call(root,'getNextHighestDepth'))+op(23)+
           container+store(6)+reject(typed(r(6),'movieclip'))+
           setv(r(6),'owner',par)+setv(r(6),'deadline',add(now,p(8000)))+
@@ -454,10 +456,11 @@ def panel_code(m):
           call(get(r(6),'loader'),'loadClip',p('../OnlineFriends/OnlineFriendsMenu.swf'),get(r(6),'onlineFriendsMenu_mc'))+op(23)+void)
     click=(glow(0)+reject(eq(get(global_,'fcBrowse'),p(True)))+
           reject(eq(get(par,'allow'),p(True)))+
-          reject(get(par,'until')+now+op(103)+op(18))+
           reject(typed(get(global_,'fcPick'),'function'))+
           reject(online+op(18)+host+op(17))+
           trace(a,'click')+iff(online,open_friends)+
+          reject(get(par,'canInvite')+op(18))+
+          reject(get(par,'until')+now+op(103)+op(18))+
           screen+store(2)+reject(typed(r(2),'movieclip'))+
           setv(global_,'fcRow',p(None))+ix+store(4)+
           iff(typed(r(4),'number')+p(reg(4),-1)+op(103)+op(16)+
@@ -479,7 +482,7 @@ def panel_code(m):
         setup+=setv(slot,'onRelease',fn(setv(r(1),'_alpha',p(0))+
               reject(get(r(1),'_visible'))+trace(a,'slot')+setv(par,'clickedSlot',r(1))+
               call(get(par,'enter'),'onRelease')+op(23)+setv(par,'clickedSlot',p(None))))
-    setup+=setv(panel,'until',p(0))+setv(panel,'nextPoll',p(0))
+    setup+=setv(panel,'until',p(0))+setv(panel,'friendsUntil',p(0))+setv(panel,'nextPoll',p(0))
     # Read only actual bindings also used by the stock PlayerList movie.
     ds=get(a.var('HmExternalInterface'),'DataStores')
     read=lambda kind,*xs:p(*reversed(xs),len(xs),reg(2),kind)+op(82)

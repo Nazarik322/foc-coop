@@ -1,15 +1,14 @@
 @echo off
 setlocal
 pushd "%~dp0" || exit /b 1
-python check.py install
-if errorlevel 1 goto failed
-echo FoC DEV installed. Launching the Steam copy with diagnostic logging.
-start "" "steam://rungameid/213120"
-python diagnose.py --watch 900
+python check.py install --wait 3600
+if not "%errorlevel%"=="0" goto failed
+echo FoC DEV verified. The game will not be launched.
+python diagnose.py
+set "result=%errorlevel%"
 popd
-exit /b 0
+exit /b %result%
 :failed
 echo Installation stopped. Check local\checks.jsonl.
-pause
 popd
 exit /b 1
