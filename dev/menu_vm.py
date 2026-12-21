@@ -187,6 +187,7 @@ class State:
                 self.panel[key]={}
             self.panel['enter']=Clip(_parent=self.panel,glow=Clip(),caption={})
             for i in range(4):self.panel['slot'+str(i)]=Clip(_parent=self.panel)
+            self.panel['launch']=Clip(_parent=self.panel)
             return self.panel
         if obj=='ds':
             calls['data reads']+=1
@@ -222,6 +223,10 @@ class State:
             self.log.append('solo')
             return None
         if obj=='online':
+            if method=='BeginLobbyExitCountdown':
+                assert not args
+                self.log.append('countdown_request')
+                return None
             if method=='SetSelectedMapID':
                 assert len(args)==1
                 self.sent_maps.append(args[0])

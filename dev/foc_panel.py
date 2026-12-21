@@ -341,6 +341,7 @@ def geometry():
         body+=place(629,row+2,79,y+5,'who'+str(i))
         body+=place(631 if i else 630,row+3,79,y+34,'role'+str(i))
         body+=place(638,33+i,17,y,'slot'+str(i))
+    body+=place(638,37,17,78,'launch')
     body+=place(634,29,17,374,'status')
     body+=place(635,30,17,405,'enter')
     body+=place(633,31,16,463,'hint')
@@ -457,7 +458,9 @@ def panel_code(m):
               iff(get(r(1),'ready')+op(18)+now+get(r(1),'deadline')+op(103)+op(16),drop))
     # Recheck the roster synchronously. An occupied row cannot become an invitation
     # target between polls, and a guest cannot open a host-only picker.
-    open_friends=(reject(active)+reject(typed(container,'movieclip')+op(18))+
+    def disarm(obj):
+        return setv(obj,'confirmUntil',p(0))+setv(obj,'confirmKeys',p(None))
+    open_friends=(reject(active)+reject(typed(container,'movieclip')+op(18))+disarm(par)+
           reject(get(par,'friendsUntil')+now+op(103)+op(18))+
           reject(eq(get(par,'canInvite'),p(True)))+
           setv(par,'nextPoll',p(0))+call(par,'onEnterFrame')+op(23)+
@@ -551,7 +554,13 @@ def panel_code(m):
     def canonical(raw):
         return (typed(raw,'number')+typed(raw,'string')+op(17)+
                 eq(add(p(''),raw),add(p(''),raw+op(74)))+op(16)+integer(raw+op(74),1,2147483647)+op(16))
-    request=(reject(guard)+reject(get(panel,'_visible'))+
+    def game_flag(key):
+        return call(ds,'ReadBoolValue',p('<CurrentGame:'+key+'>'))
+    counting=game_flag('IsCountingDown')
+    permission=game_flag('CanHostRequestGameStart')
+    def busy(obj):
+        return eq(counting,p(True))+get(obj,'startDeadline')+now+op(103)+op(17)
+    request=(reject(guard)+reject(get(panel,'_visible'))+reject(busy(panel)+op(18))+disarm(panel)+
              iff(online+op(18),call(global_,'fcPick')+op(23)+void)+
              reject(active)+reject(get(panel,'rosterVerified'))+
              reject(typed(container,'movieclip')+op(18))+
@@ -570,6 +579,58 @@ def panel_code(m):
              setv(panel,'nextPoll',p(0))+trace(a,'map_request')+
              call(get(a.var('HmExternalInterface'),'Online'),'SetSelectedMapID',r(6))+op(23))
     setup+=setv(panel,'selectChapter',fn(request))+clear_map
+
+    # Stock Lobby's startGame_mc requests a countdown. This is separate from
+    # StartChapter: it must never fall back to solo or manufacture ready flags.
+    launch=get(panel,'launch')
+    def chain(*conditions):
+        return conditions[0]+b''.join(x+op(16) for x in conditions[1:])
+    def can_start():
+        return chain(active,eq(permission,p(True)),eq(counting,p(False)),
+                     typed(container,'movieclip')+op(18))
+    def match_party(obj):
+        current=get(obj,'partyKeys')
+        saved=get(obj,'confirmKeys')
+        return chain(eq(get(obj,'confirmMap'),get(obj,'seenId')),
+                     eq(get(obj,'confirmOwner'),get(obj,'verifiedOwner')),
+                     *(eq(current+p(j)+op(78),saved+p(j)+op(78)) for j in range(3)))
+    ready=(reject(can_start())+reject(get(panel,'rosterVerified'))+
+           reject(get(panel,'partyComplete'))+reject(typed(pending_id,'number')+op(18))+
+           reject(typed(get(panel,'seenChapter'),'number'))+
+           get(panel,'_parent')+store(2)+ix+store(4)+reject(integer(r(4),0,12))+
+           reject(eq(r(4)+op(80),get(panel,'seenChapter')))+
+           reject(eq(available,p('unlocked')))+reject(integer(pick,0,65535))+
+           reject(valid(mapfile))+reject(eq(map_column('MapFilename',pick),mapfile))+
+           map_column('MapId',pick)+store(5)+reject(canonical(r(5)))+
+           reject(eq(r(5)+op(74),get(panel,'seenId')))+
+           setv(launch,'_visible',p(True))+
+           iff(chain(get(panel,'confirmUntil')+now+op(103),match_party(panel)),
+               field(panel,'role0',loc(panel,'ПОДТВЕРДИТЬ СТАРТ','CONFIRM START')),
+               disarm(panel)+field(panel,'role0',loc(panel,'СТАРТ ГРУППЫ','START PARTY'))))
+    setup+=setv(panel,'checkStart',fn(ready))
+    arm_group=(setv(par,'confirmKeys',get(par,'partyKeys'))+
+               setv(par,'confirmMap',get(par,'seenId'))+
+               setv(par,'confirmOwner',get(par,'verifiedOwner'))+
+               setv(par,'confirmUntil',add(now,p(6000)))+
+               setv(par,'startAfter',add(now,p(900)))+
+               field(par,'role0',loc(par,'ПОДТВЕРДИТЬ СТАРТ','CONFIRM START'))+
+               trace(a,'start_armed')+void)
+    refresh=setv(par,'nextPoll',p(0))+call(par,'onEnterFrame')+op(23)
+    start=(reject(get(r(1),'_visible'))+reject(guard)+refresh+
+           reject(get(r(1),'_visible'))+
+           iff(get(par,'confirmUntil')+now+op(103)+op(18),arm_group)+
+           reject(get(par,'startAfter')+now+op(103)+op(18))+
+           iff(checked+op(18),disarm(par)+trace(a,'denied')+void)+
+           refresh+reject(get(r(1),'_visible'))+reject(match_party(par))+
+           reject(get(par,'confirmUntil')+now+op(103))+reject(can_start())+
+           disarm(par)+setv(par,'startDeadline',add(now,p(10000)))+
+           setv(r(1),'_visible',p(False))+setv(par,'nextPoll',p(0))+
+           trace(a,'start_request')+
+           call(get(a.var('HmExternalInterface'),'Online'),'BeginLobbyExitCountdown')+op(23))
+    setup+=setv(launch,'_alpha',p(0))+setv(launch,'_visible',p(False))
+    for key in ('onRollOver','onRollOut','onReleaseOutside'):
+        setup+=setv(launch,key,get(own,key))
+    setup+=setv(launch,'onRelease',fn(start))+setv(panel,'startDeadline',p(0))+disarm(panel)
     # Observe the engine's value independently on each client. Never infer a
     # successful selection from the return value of SetSelectedMapID.
     txt=lambda name,ru,en:field(r(1),name,loc(r(1),ru,en))
@@ -642,13 +703,32 @@ def panel_code(m):
             txt('role0','ТЕСТ СОЛО','SOLO TEST')))
     feedback=slots(p(True))+iff(typed(last,'number'),iff(elapsed+p(0)+op(72)+op(18),
         iff(elapsed+p(8000)+op(72),wait,failed)))
+    freeze=(slots(p(False))+setv(panel,'canInvite',p(False))+setv(panel,'allow',p(False))+
+            disarm(panel)+setv(get(panel,'enter'),'_alpha',p(45)))
+    countdown_role=choice(get(panel,'localHost'),p('host_countdown'),p('guest_countdown'))
+    monitor=(iff(eq(counting,p(True)),freeze+setv(panel,'startDeadline',p(0))+
+                 iff(ne(get(panel,'countdownRole'),countdown_role),
+                     setv(panel,'countdownRole',countdown_role)+
+                     iff(get(panel,'localHost'),trace(a,'host_countdown'),trace(a,'guest_countdown')))+
+                 transition('countdown')+txt('status','ИДЁТ ОТСЧЁТ','COUNTDOWN')+
+                 caption(panel,'ПОДГОТОВКА','STARTING')+void)+
+             setv(panel,'countdownRole',p(None))+
+             iff(get(panel,'startDeadline')+now+op(103),freeze+
+                 txt('status','ОЖИДАНИЕ ОТСЧЁТА','WAITING FOR COUNTDOWN')+
+                 caption(panel,'ЗАПРОС СТАРТА','START REQUESTED')+void)+
+             iff(get(panel,'startDeadline')+p(0)+op(103),
+                 setv(panel,'startDeadline',p(0))+trace(a,'start_timeout')+
+                 txt('hint','НЕТ ОТВЕТА','NO COUNTDOWN RESPONSE')))
     poll=(reject(get(r(1),'nextPoll')+now+op(103)+op(18))+
           setv(r(1),'nextPoll',add(now,p(1200)))+
+          # An early return on an incomplete roster must invalidate confirmation.
+          setv(panel,'previousUntil',get(panel,'confirmUntil'))+setv(panel,'confirmUntil',p(0))+
+          setv(launch,'_visible',p(False))+
           defaults+setv(panel,'rosterVerified',p(False))+ds+store(2)+
-          iff(campaign+op(18),clear_map+setv(panel,'seenId',p(None))+setv(panel,'seenChapter',p(None))+feedback+void)+
+          iff(campaign+op(18),disarm(panel)+setv(panel,'countdownRole',p(None))+setv(panel,'startDeadline',p(0))+clear_map+setv(panel,'seenId',p(None))+setv(panel,'seenChapter',p(None))+feedback+void)+
           txt('hint','Список игроков','Player list')+setv(panel,'localHost',host)+
           iff(get(panel,'localHost'),caption(panel,'ПРОВЕРКА','CHECKING ROSTER'),
-              clear_map+transition('guest')+caption(panel,'ВЕДУЩИЙ','HOST ONLY')+hold)+
+              disarm(panel)+clear_map+caption(panel,'ВЕДУЩИЙ','HOST ONLY')+hold)+
           owners+store(3)+reject(valid(r(3)))+count+store(4)+
           reject(typed(r(4),'number')+p(reg(4),0)+op(103)+op(16)+p(reg(4),16)+op(103)+op(18)+op(16)
                  +p(reg(4),1)+op(63)+p(0)+op(102)+op(16))+
@@ -658,6 +738,8 @@ def panel_code(m):
           reject(eq(r(7),p(1))+p(reg(8),4)+op(72)+op(16))+
           reject(campaign+eq(host,get(panel,'localHost'))+op(16)+eq(owners,r(3))+op(16)+eq(count,r(4))+op(16))+
           iff(get(panel,'localHost'),
+              setv(panel,'partyKeys',r(9))+
+              setv(panel,'partyComplete',chain(r(8)+p(0)+op(103),eq(r(13),p(0)),eq(r(4),r(8)+op(80))))+
               setv(panel,'rosterVerified',p(True))+setv(panel,'verifiedOwner',r(3))+
               txt('status','ЛОББИ КАМПАНИИ','CAMPAIGN LOBBY')+
               txt('hint','Выбор друга в меню игры','Select a friend in game')+
@@ -667,13 +749,16 @@ def panel_code(m):
           p(0)+store(5)+loop(p(reg(5),reg(8))+op(72),display)+
           r(8)+op(80)+store(10)+p(0)+store(5)+
           loop(p(reg(5),reg(13))+op(72)+p(reg(10),4)+op(72)+op(16),pending)+
-          iff(get(panel,'localHost')+op(18),observed+void)+
+          observed+monitor+iff(get(panel,'localHost')+op(18),transition('guest')+void)+
           b''.join(setv(get(panel,'slot'+str(i)),'_visible',r(10)+p(i)+op(103)+op(18)) for i in range(1,4))+
           iff(r(10)+p(4)+op(72),setv(panel,'canInvite',p(True))+transition('host'),
               transition('full')+caption(panel,'ОТРЯД ПОЛОН','SQUAD FULL')+txt('hint','Нет свободных мест','No open slots'))+
-          observed+iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable')))
+          setv(panel,'confirmUntil',get(panel,'previousUntil'))+call(panel,'checkStart')+op(23)+
+          iff(get(panel,'friendError')+now+op(103),txt('hint','Список друзей недоступен','Friends menu unavailable')))
     init=setup+setv(panel,'prepared',p(True))
-    tick=iff(guard+op(18),setv(panel,'_visible',p(False))+void)+iff(get(panel,'prepared')+op(18),init)+poll
+    tick=(iff(guard+op(18),disarm(panel)+setv(panel,'_visible',p(False))+void)+
+          iff(get(panel,'prepared')+op(18),init)+poll+
+          iff(get(launch,'_visible')+op(18),disarm(panel)))
     mount=(setv(attached,'_visible',p(True))+setv(attached,'onEnterFrame',fn(tick))+
            call(attached,'onEnterFrame')+op(23))
     code=iff(guard,transform+iff(ne(attached,p(None)),mount),setv(attached,'_visible',p(False)))+op(0)

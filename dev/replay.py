@@ -75,6 +75,23 @@ def replay(raw,sha,movie):
         s.frame()
         assert '[FOCQA] map_ack' in s.traces
     results['host_chapter']={'sent':len(s.sent_maps),'ack':'[FOCQA] map_ack' in s.traces}
+    if movie!=MOVIE:
+        s=create()
+        live(s,[0,1])
+        s.states.update({'<CurrentGame:SelectedMapID>':s.map_ids[0],
+                         '<CurrentGame:CanHostRequestGameStart>':True,
+                         '<CurrentGame:IsCountingDown>':False})
+        s.answers=[True]
+        for _ in range(2):
+            s.frame()
+            s.invoke(s.panel['launch'],'onRelease',[])
+        assert s.log==['check','countdown_request']
+        s.frame()
+        assert '[FOCQA] countdown' not in s.traces
+        s.states['<CurrentGame:IsCountingDown>']=True
+        s.frame()
+        assert '[FOCQA] countdown' in s.traces
+        results['host_start']=dict(actions=s.log,events=s.traces)
     return dict(source='simulation',movie_sha256=movie,results=results)
 
 def compare(installed,local=LOCAL):

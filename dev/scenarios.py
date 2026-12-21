@@ -5,6 +5,20 @@ from diagnose import phases, process_events
 def press(s,n):
     s.invoke(s.panel['slot'+str(n)],'onRelease',[])
 
+def launch(s):
+    s.invoke(s.panel['launch'],'onRelease',[])
+
+def party(ru,idx=0,size=2):
+    s=State(ru)
+    live(s,range(size))
+    s.screen['mapList_mc']['selectedIndex']=idx
+    s.states.update({'<CurrentGame:CanHostRequestGameStart>':True,
+                     '<CurrentGame:IsCountingDown>':False,
+                     '<CurrentGame:SelectedMapID>':s.map_ids[idx]})
+    s.load()
+    s.answers=[True]
+    return s
+
 def simulate():
     cases=Counter()
     def record(s,name):
@@ -12,6 +26,70 @@ def simulate():
         cases[name]+=1
         return dict(source='simulation',scenario=name,actions=s.log,events=s.traces)
     for ru in (False,True):
+        counting='<CurrentGame:IsCountingDown>'
+        permission='<CurrentGame:CanHostRequestGameStart>'
+        for size in (2,3,4):
+            for idx in range(13):
+                s=party(ru,idx,size)
+                assert s.panel['launch']['_visible']
+                launch(s);launch(s)
+                assert not s.log and '[FOCQA] start_armed' in s.traces
+                s.frame();launch(s);launch(s)
+                assert s.log==['check','countdown_request']
+                s.frame();s.choose(idx);launch(s)
+                assert not s.sent_maps and '[FOCQA] countdown' not in s.traces
+                s.states[counting]=True
+                s.frame();s.frame();launch(s)
+                assert s.traces.count('[FOCQA] countdown')==1
+                assert s.traces.count('[FOCQA] host_countdown')==1
+                assert s.log==['check','countdown_request']
+                s.states[counting]=False;s.frame()
+                assert s.panel['launch']['_visible'] and not s.panel['confirmUntil']
+                yield record(s,'countdown_'+str(size))
+        for idx in range(13):
+            s=State(ru)
+            live(s,[1,0])
+            s.states.update({'<CurrentGame:IsHost>':False,permission:True,counting:False,
+                             '<CurrentGame:SelectedMapID>':s.map_ids[idx]})
+            s.load()
+            assert s.panel['seenChapter']==idx+1
+            launch(s)
+            s.states[counting]=True
+            s.frame();launch(s);s.choose(idx);s.frame()
+            assert not s.log and not s.sent_maps
+            assert s.traces.count('[FOCQA] guest_countdown')==1
+            assert '[FOCQA] host_countdown' not in s.traces
+            s.states[counting]=False;s.frame()
+            assert not s.panel['launch']['_visible'] and not s.panel['allow']
+            yield record(s,'guest_countdown')
+        for event in ('alone','missing','denied','unknown','busy','guest','map','locked',
+                      'swap','connecting','invalid','expired','offline','timeout','duplicate'):
+            s=party(ru)
+            launch(s)
+            if event=='alone':s.players.pop()
+            if event=='missing':del s.states[permission]
+            if event=='denied':s.states[permission]=False
+            if event=='unknown':del s.states[counting]
+            if event=='busy':s.states[counting]=True
+            if event=='guest':s.states['<CurrentGame:IsHost>']=False
+            if event=='map':s.states['<CurrentGame:SelectedMapID>']=s.map_ids[1]
+            if event=='locked':s.screen['mapAvailabilityArr'][0]='locked'
+            if event=='swap':s.players[1]=connected('p3')
+            if event=='duplicate':s.players.append(connected('p1'))
+            if event=='connecting':s.players[1]['IsConnecting']=True
+            if event=='invalid':
+                old=s.players;s.players=[];s.frame();s.players=old
+            if event=='offline':s.answers=[False]
+            s.frame(6100 if event=='expired' else 1201)
+            launch(s)
+            if event=='timeout':
+                s.frame(10001);s.frame()
+                assert s.log==['check','countdown_request']
+                assert s.traces.count('[FOCQA] start_timeout')==1
+                assert '[FOCQA] countdown' not in s.traces
+            elif event=='offline':assert s.log==['check']
+            else:assert not s.log,event
+            yield record(s,'start_'+event)
         for idx in range(13):
             for case in ('ack','guest','locked','stale','denied','host_change','wrong_reply','offline','solo'):
                 s=State(ru,case!='solo')

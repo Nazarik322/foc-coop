@@ -7,6 +7,8 @@ RELEASE = '3e19a89077565e6098d35694e85c057dcb5272f3a502a9d5502075c16266db72'
 MOVIE = 'bc18e68bc59fefa4a5aa8abb6ef06acc629a32fcf7992ecd2afe0841fc9bc590'
 PHASES = frozenset('panel slot click party login campaign waiting timeout host guest full denied selected solo_start online friends_open friends_error friends_ready'.split())
 PHASES |= {'map_request','map_seen','map_ack','map_timeout','map_current'}
+PHASES |= {'start_armed','start_request','start_timeout','countdown'}
+PHASES |= {'host_countdown','guest_countdown'}
 MARKER = re.compile(rb'\[FOCQA\] ([a-z_]+)(?:\s|$)')
 STEAM = re.compile(rb'^\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\] AppID 213120 (?:adding PID (\d+) as a tracked process|no longer tracking PID (\d+), exit code (-?\d+)\b)')
 
