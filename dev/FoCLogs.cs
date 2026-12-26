@@ -39,7 +39,7 @@ sealed class FoCLogs : Form {
     }
 
     static readonly Regex gameLine=new Regex(@"^\[\s*(\d+) ms t\d+\] (.+)$",RegexOptions.Compiled);
-    static readonly Regex keep=new Regex(@"^(?:slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
+    static readonly Regex keep=new Regex(@"^(?:partyui|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
     static readonly Regex sensitive=new Regex(@"(?i)(?:[a-z]:[\\/]|\\\\|[?&](?:name|password)=|https?://|cmdline|steamid|[^\s]+@|(?:\d{1,3}\.){3}\d{1,3})",RegexOptions.Compiled);
     static readonly Regex ids=new Regex(@"\d{15,}",RegexOptions.Compiled);
     static readonly Regex state=new Regex(@"^(?:waiting for invitation|invitation pending|incompatible lobby|creating lobby|creating the lobby failed|joining lobby|joining the lobby failed|wrong Steam AppID|Steam offline|Steam license unavailable|Steam interface unavailable|unexpected steam_appid.txt|local port busy|host left the lobby|host silent for 20 s|starting)$");
@@ -133,7 +133,7 @@ sealed class FoCLogs : Form {
                     w.WriteLine("Capture: "+end);
                     if(since.Year>2000)w.WriteLine("Start UTC (estimated for export): "+since.ToString("o"));
                     w.WriteLine("Game events: "+count+" / elapsed ms: "+maxMs);
-                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
+                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
                     w.WriteLine("Network samples: "+(samples.Length>0?"yes":"none"));
                     if(count==0)w.WriteLine("No current game trace. Check mod installation.");
                 }

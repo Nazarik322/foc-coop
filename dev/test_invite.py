@@ -87,16 +87,66 @@ def test(root, tmp):
         event(fourth,333,lobby)
         wait(fourth,lambda s:s.get('lobby')==lobby)
         wait(host,lambda s:s.get('peers')=='3')
-        for chapter in ('1','13'):
+        for chapter in ('1','0','13'):
             write(host,'chapter.cmd',lobby+' '+chapter)
+            for slot,peer in enumerate((host,guest,overlay,fourth)):
+                observed=wait(peer,lambda s:s.get('chapter')==chapter)
+                assert observed['selfSlot']==str(slot)
+                assert observed['readyMask']==('0' if chapter=='0' else '1')
+            if chapter=='0':
+                write(guest,'relay.cmd','ready 1')
+                wait(guest,lambda s:not (guest/'relay.cmd').exists())
+                continue
+            for peer in (guest,overlay,fourth):
+                write(peer,'relay.cmd','ready 1')
             for peer in (host,guest,overlay,fourth):
-                wait(peer,lambda s:s.get('chapter')==chapter)
+                wait(peer,lambda s:s.get('readyMask')=='15' and all(int(s['ping'+str(i)])>=0 for i in range(1,4)))
+        # Same chapter but different difficulty invalidates previous votes.
+        for difficulty in (1,3):
+            write(host,'chapter.cmd',lobby+' 13 '+str(difficulty))
+            for peer in (host,guest,overlay,fourth):
+                observed=wait(peer,lambda s:s.get('difficulty')==str(difficulty))
+                assert observed['readyMask']=='1' and observed['chapter']=='13'
+            for peer in (guest,overlay,fourth):
+                write(peer,'relay.cmd','ready 1')
+            wait(host,lambda s:s.get('readyMask')=='15')
+        write(guest,'relay.cmd','ready 0')
+        wait(host,lambda s:s.get('readyMask')=='13')
+        # No diagnostic data before opt-in. The host can receive only
+        # structured counters from the particular guest that consented.
+        assert not list(host.glob('FoC-*.log'))
+        write(host,'relay.cmd','metrics on')
+        wait(host,lambda s:s.get('metrics')=='1')
+        wait(host,lambda s:bool(list(host.glob('FoC-*-slot1-*.log'))))
+        assert not list(host.glob('FoC-*-slot2-*.log'))
+        write(guest,'relay.cmd','metrics on')
+        wait(guest,lambda s:s.get('metrics')=='1')
+        wait(host,lambda s:bool(list(host.glob('FoC-*-slot2-*.log'))))
+        log=next(host.glob('FoC-*-slot2-*.log'))
+        assert not list(host.glob('FoC-*-slot3-*.log'))
+        assert not list(host.glob('FoC-*-slot4-*.log'))
+        write(guest,'relay.cmd','metrics off')
+        wait(guest,lambda s:s.get('metrics')=='0')
+        time.sleep(1.2)
+        data=log.read_text()
+        assert 'player=2' in data and 'chapter=13' in data and 'guest' not in data and str(guest_id) not in data
+        time.sleep(1.4)
+        assert data==log.read_text() and next(guest.glob('FoC-*-local*.log')).stat().st_size>0
+        # A stale roster must not remove a different player. Guest cannot kick.
+        write(host,'relay.cmd',f'kick 3 {guest_id}')
+        write(guest,'relay.cmd',f'kick 3 {guest_id+2}')
+        for peer in (host,guest):
+            wait(peer,lambda s:not (peer/'relay.cmd').exists())
+        assert status(host)['peers']=='3'
+        write(host,'relay.cmd',f'kick 3 {guest_id+2}')
+        wait(host,lambda s:s.get('peers')=='2' and s.get('readyMask')=='5')
+        wait(fourth,lambda s:'removed by host' in s.get('state',''))
         assert not list(tmp.rglob('*.invite'))
         write(host,'relay.cmd','quit')
         for process in processes:
             assert process.wait(timeout=10)==0
         assert not roster.exists()
-        print('PASS: app/login/license checks, dialog request, four mock members, private roster, pending-only 503, exact accept, overlay 333, incompatible lobby rejection')
+        print('PASS: app/login/license checks, dialog request, four mock members, RTT, opt-in telemetry/revocation, ready/reset/cancel, slot-safe removal, private roster, pending-only 503, exact accept, overlay 333, incompatible lobby rejection')
     finally:
         for process in processes:
             if process.poll() is None:

@@ -454,7 +454,6 @@ static void InputStart();                     // input.inc
 static void JoinViaSteam();
 static volatile LONG g_shotReq = 0;      // set by `shot`, served by the next final EndScene (SaveBackBuffer)
 static volatile LONG g_shotUiReq = 0;    // `shotui`: the same, but taken after the co-op menu was drawn
-static volatile LONG g_menuReq = -1;     // `menu <page>` / `menu off`: open the F10 menu on a page (tests)
 static wchar_t g_shotPath[MAX_PATH];
 static bool HandleLocalCommand(const std::string& c) {   // test commands that do not need the game thread
     bool ui = c.rfind("shotui", 0) == 0;
@@ -467,7 +466,6 @@ static bool HandleLocalCommand(const std::string& c) {   // test commands that d
         if (ui) g_shotUiReq = 1; else g_shotReq = 1;
         return true;
     }
-    if (c.rfind("menu ", 0) == 0) { g_menuReq = c.substr(5) == "off" ? 99 : atoi(c.c_str() + 5); return true; }
     if (c.rfind("input ", 0) == 0) { InputCommand(c.c_str() + 6); return true; }
     if (c == "steamjoin") { JoinViaSteam(); return true; }   // same as the Join page's "Join a friend through Steam"
     return false;
@@ -738,16 +736,21 @@ static unsigned long long pendingLobby = 0;
 static char pendingName[128] = "", inviteResult[32] = "";
 static DWORD storyStatusAt = 0;
 static int storyChapter = 0;
+static int readyMask=0, selfSlot=-1, partyPing[4]={-1,-1,-1,-1}, partyMetrics=0, loadedMask=0, partyDifficulty=-1;
+static unsigned long long partyIds[8];
 static void ReadRelayStatus() {   // relay.status: key=value lines
     wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t p[MAX_PATH]; _snwprintf_s(p, _TRUNCATE, L"%s\\relay.status", dir);
     FILE* f = nullptr; _wfopen_s(&f, p, L"r"); if (!f) return;
     char line[512]; int nm = 0;
+    readyMask=loadedMask=partyMetrics=0; selfSlot=partyDifficulty=-1;
+    memset(partyIds,0,sizeof(partyIds)); memset(partyPing,0xff,sizeof(partyPing));
     pendingLobby = 0; pendingName[0] = inviteResult[0] = 0;
     while (fgets(line, sizeof(line), f)) {
         size_t l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
         if (!strncmp(line, "member=", 7) && nm < 8) {   // "member=<steam id> <name>"; the host's name first
             char* sp = strchr(line + 7, ' '); unsigned long long id = _strtoui64(line + 7, nullptr, 10);
             const char* name = sp ? sp + 1 : "?";
+            partyIds[nm]=id;
             if (id && id == g_relayHost && nm) { memmove(g_relayMembers[1], g_relayMembers[0], 64 * nm); strncpy_s(g_relayMembers[0], name, _TRUNCATE); }
             else strncpy_s(g_relayMembers[nm], name, _TRUNCATE);
             nm++;
@@ -762,6 +765,12 @@ static void ReadRelayStatus() {   // relay.status: key=value lines
         else if (!strncmp(line,"pendingLobby=",13)) pendingLobby = _strtoui64(line+13,nullptr,10);
         else if (!strncmp(line,"pendingName=",12)) strncpy_s(pendingName,line+12,_TRUNCATE);
         else if (!strncmp(line,"inviteResult=",13)) strncpy_s(inviteResult,line+13,_TRUNCATE);
+        else if (!strncmp(line,"readyMask=",10)) readyMask=atoi(line+10);
+        else if (!strncmp(line,"selfSlot=",9)) selfSlot=atoi(line+9);
+        else if (!strncmp(line,"loadedMask=",11)) loadedMask=atoi(line+11);
+        else if (!strncmp(line,"metrics=",8)) partyMetrics=atoi(line+8);
+        else if (!strncmp(line,"difficulty=",11)) partyDifficulty=atoi(line+11);
+        else if (!strncmp(line,"ping",4) && line[4]>='0' && line[4]<='3' && line[5]=='=') partyPing[line[4]-'0']=atoi(line+6);
         else if (!strncmp(line,"chapter=",8)) storyChapter=atoi(line+8);
     }
     fclose(f);
@@ -1122,20 +1131,6 @@ static void DrawAboutPage() {
 }
 
 #include "party.inc"
-static void DrawMenu(ImGuiIO& io) {
-    float s = io.DisplaySize.y / 720.f; if (s < 1.f) s = 1.f; if (s > 3.f) s = 3.f;
-    io.FontGlobalScale = s;
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(720 * s, 0), ImGuiCond_Always);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, io.DisplaySize.y * 0.96f));   // taller than the screen -> scroll
-    ImGui::SetNextWindowBgAlpha(0.92f);
-    ImGui::Begin("foc-coop", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings);
-    DrawSteamParty();
-    ImGui::Separator();
-    ImGui::TextDisabled("FoC Co-op  " FOC_VERSION);
-    ImGui::End();
-}
-
 // ---------------------------------------------------------------- Direct3D9 hook
 typedef HRESULT(WINAPI* PFN_EndScene)(IDirect3DDevice9*);
 typedef HRESULT(WINAPI* PFN_Reset)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
@@ -1199,92 +1194,15 @@ static void ApplyBorderless() {
     }
 }
 
-static void RenderOverlay(IDirect3DDevice9* dev) {
-    if (g_imDev != dev) {
-        if (g_imDev) { ImGui_ImplDX9_Shutdown(); }
-        else {
-            ImGui::CreateContext();
-            ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr; io.MouseDrawCursor = false;
-            ImGui::StyleColorsDark();
-            ImGuiStyle& st = ImGui::GetStyle(); st.WindowRounding = 6; st.FrameRounding = 4; st.WindowPadding = ImVec2(14, 12); st.ItemSpacing = ImVec2(8, 7);
-            // owner 2026-10-24: Russian Steam names (the friend's) showed as "?" - the built-in font has Latin only.
-            // A Windows font with the Cyrillic range (UTF-8 strings: Steam names from the relay, u8"" texts).
-            {
-                char wd[MAX_PATH] = ""; GetWindowsDirectoryA(wd, MAX_PATH);
-                static const char* files[] = { "segoeui.ttf", "arial.ttf", "tahoma.ttf" };
-                bool ok = false;
-                for (const char* fn : files) {
-                    char path[MAX_PATH]; _snprintf_s(path, _TRUNCATE, "%s\\Fonts\\%s", wd, fn);
-                    if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) continue;
-                    static const ImWchar ranges[]={0x20,0xff,0x400,0x52f,0x2010,0x2026,0};
-                    ok = io.Fonts->AddFontFromFileTTF(path, 16.0f, nullptr, ranges) != nullptr;
-                    if (ok) { Log("menu: font %s (Cyrillic)", path); break; }
-                }
-                if (!ok) Log("menu: no Windows font found, built-in font (no Cyrillic)");
-            }
-            g_menuT0 = GetTickCount();
-            DWORD n = sizeof(g_playerName); GetUserNameA(g_playerName, &n);
-            if (g_suffix[0]) { size_t l = strlen(g_playerName); _snprintf_s(g_playerName + l, sizeof(g_playerName) - l, _TRUNCATE, "_%s", g_suffix); }   // second copy on one PC gets its own name
-        }
-        D3DDEVICE_CREATION_PARAMETERS cp; if (SUCCEEDED(dev->GetCreationParameters(&cp))) g_gameWnd = cp.hFocusWindow;
-        ImGui_ImplDX9_Init(dev);
-        g_imDev = dev;
-        Log("menu: overlay initialised on device %p window %p", dev, g_gameWnd);
+// Keep frame metrics and the existing window handling. All UI is rendered by Scaleform.
+static void SampleGameFrame(IDirect3DDevice9* dev) {
+    if (!g_gameWnd) {
+        D3DDEVICE_CREATION_PARAMETERS cp;
+        if (SUCCEEDED(dev->GetCreationParameters(&cp))) g_gameWnd=cp.hFocusWindow;
     }
-    ImGuiIO& io = ImGui::GetIO();
-    { static DWORD lastRelay = 0; if (GetTickCount() - lastRelay > 1000) { lastRelay = GetTickCount(); ReadRelayStatus(); } }
-    { LONG r = InterlockedExchange(&g_menuReq, -1); if (r == 99) g_menuOpen = 0; else if (r >= 0) { g_menuOpen = 1; g_page = r; } }   // `menu` test command
-    static bool escapeHeld=false;
-    const bool escape=KeyDown(VK_ESCAPE);
-    const bool hostPlaying=!g_storyFront && !g_lobbyInMenu && g_lobbyRole==1 && g_relayLobby && StoryRelayLive();
-    if (!g_storyFront && !hostPlaying) g_menuOpen=0;
-    if (escape && !escapeHeld && (hostPlaying || g_menuOpen)) {
-        g_menuOpen=!g_menuOpen;
-        if (g_menuOpen) ClipCursor(nullptr);
-    }
-    escapeHeld=escape;
     { static DWORD bbAt = 0; if (GetTickCount() - bbAt > 1000) { bbAt = GetTickCount(); IDirect3DSurface9* bb = nullptr; if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) { D3DSURFACE_DESC d = {}; if (SUCCEEDED(bb->GetDesc(&d))) { g_bbW = d.Width; g_bbH = d.Height; } bb->Release(); }
         IDirect3DSwapChain9* sc = nullptr; if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) { D3DPRESENT_PARAMETERS pp = {}; if (SUCCEEDED(sc->GetPresentParameters(&pp))) g_d3dWindowed = pp.Windowed ? 1 : 0; sc->Release(); } } }
     TickBorderless();
-    FeedInput(io);
-    ImGui_ImplDX9_NewFrame();
-    ImGui::NewFrame();
-    if (g_menuOpen) {
-        // dark backdrop over the whole game while the menu is open (the game gets no input then, see GetMsgProc)
-        ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
-        DrawMenu(io);
-        // software cursor
-        ImGui::GetForegroundDrawList()->AddTriangleFilled(io.MousePos, ImVec2(io.MousePos.x + 14 * io.FontGlobalScale, io.MousePos.y + 10 * io.FontGlobalScale), ImVec2(io.MousePos.x + 5 * io.FontGlobalScale, io.MousePos.y + 17 * io.FontGlobalScale), IM_COL32(255, 255, 255, 255));
-    } else if (g_storyFront) {
-        DrawSteamEntry(io);
-    } else {
-        ImGui::GetForegroundDrawList()->AddText(ImVec2(18,io.DisplaySize.y-32),IM_COL32(178,235,245,210),"FoC Co-op  " FOC_VERSION);
-    }
-    // owner 2026-10-24: "some visual sign that we are in the lobby, top left, while in the menu" - who hosts, who is in
-    // it, what happens next (lobby.inc g_lobbyRole/g_lobbyStatus, relay.status member= names)
-    if (!g_menuOpen && g_lobbyRole && g_lobbyInMenu) {
-        float s = io.DisplaySize.y / 720.f; if (s < 1.f) s = 1.f; if (s > 3.f) s = 3.f; io.FontGlobalScale = s;
-        ImGui::SetNextWindowPos(ImVec2(12 * s, 12 * s), ImGuiCond_Always);
-        ImGui::SetNextWindowBgAlpha(0.72f);
-        ImGui::Begin("##lobbybanner", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-        ImGui::TextColored(ImVec4(0.5f, 1.f, 0.5f, 1.f), "%s", g_lobbyRole == 1 ? Tr("LOBBY - you are the host", u8"ЛОББИ - вы хост") : Tr("LOBBY - you are a guest", u8"ЛОББИ - вы гость"));
-        ImGui::Text(Tr("Players: %d / %d", u8"Игроки: %d / %d"), g_relayMemberN ? g_relayMemberN : 1, g_lobbyRole == 1 ? g_lobbyMax : 4);
-        for (int i = 0; i < g_relayMemberN; i++) ImGui::BulletText("%s%s", g_relayMembers[i], i == 0 ? Tr("  (host)", u8"  (хост)") : "");
-        ImGui::Separator();
-        ImGui::TextUnformatted(Tr("Open Co-op to manage the lobby",u8"Управление лобби в меню «Кооператив»"));
-        ImGui::TextDisabled("Steam: %s", StateText(g_relayState));
-        ImGui::End();
-    } else if (!g_menuOpen && !g_lobbyRole && g_lobbyInMenu && g_lobbyClosedAt && GetTickCount() - g_lobbyClosedAt < 20000) {   // after the lobby ended
-        ImGui::GetForegroundDrawList()->AddText(ImVec2(14, 14), IM_COL32(255, 200, 80, 230), g_lobbyStatus);
-    }
-    if (g_waitingGuest > 0 && !g_menuOpen) {   // sync.inc: the host's story map is paused until a friend has loaded it
-        char t[160]; _snprintf_s(t, _TRUNCATE, Tr("Waiting for your friend to load the level... (%ld s)", u8"Ждём, пока друг загрузит уровень... (%ld с)"), g_waitingGuest);
-        ImVec2 sz = ImGui::CalcTextSize(t);
-        ImGui::GetForegroundDrawList()->AddText(ImVec2((io.DisplaySize.x - sz.x) / 2, io.DisplaySize.y * 0.45f), IM_COL32(255, 255, 255, 230), t);
-    }
-    ImGui::EndFrame();
-    ImGui::Render();
-    ImGui_ImplDX9_RenderDrawData(ImGui::GetDrawData());
 }
 
 // ---------------------------------------------------------------- in-game screenshot (`shot [file]` in foc_cmd.txt)
@@ -1336,7 +1254,7 @@ static HRESULT WINAPI h_EndScene(IDirect3DDevice9* dev) {
     if (isFinal) { g_gfxFrame[0] = InterlockedExchange(&g_gfxDraws, 0); g_gfxFrame[1] = InterlockedExchange(&g_gfxPrims, 0); g_gfxFrame[2] = InterlockedExchange(&g_gfxTex, 0);
                    g_gfxFrame[3] = InterlockedExchange(&g_gfxTexNull, 0); g_gfxFrame[4] = InterlockedExchange(&g_gfxPs, 0); g_gfxFrame[5] = InterlockedExchange(&g_gfxPsNull, 0); }
     if (isFinal && InterlockedExchange(&g_shotReq, 0)) { __try { SaveBackBuffer(dev); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("shot: exception"); } }
-    if (isFinal) { __try { RenderOverlay(dev); } __except (EXCEPTION_EXECUTE_HANDLER) { static int n = 0; if (n++ < 3) Log("menu: exception in overlay render"); } }
+    if (isFinal) { __try { SampleGameFrame(dev); } __except (EXCEPTION_EXECUTE_HANDLER) { static int n = 0; if (n++ < 3) Log("menu: exception in frame sampling"); } }
     if (isFinal && InterlockedExchange(&g_shotUiReq, 0)) { __try { SaveBackBuffer(dev); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("shot: exception"); } }
     return D3dFor(dev)->end(dev);
 }

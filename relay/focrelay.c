@@ -141,7 +141,7 @@ static int LoadApi(void) {
 enum { CH_GAME = 0, CH_CTRL = 1, CH_SVC = 2 };
 enum { SEND_UNRELIABLE_NONAGLE = 1, SEND_RELIABLE_NONAGLE = 9 };
 #define MAXPEERS 8
-typedef struct { uint64_t id; SOCKET s; DWORD seen; unsigned long long tx, rx; } Peer;
+typedef struct { uint64_t id; SOCKET s; DWORD seen, probe, pingAt; int ready, ping; unsigned long long tx, rx; } Peer;
 static Peer g_peers[MAXPEERS]; static int g_npeers;
 static void *g_user, *g_mm, *g_fr, *g_nm, *g_nu;
 static int32_t g_pipe;
@@ -178,7 +178,7 @@ static struct sockaddr_in g_dllAddr; static int g_haveDll;
 static uint64_t g_members[16]; static int g_nmembers;
 static int g_waitInvite;
 static uint64_t g_pendingLobby, g_joining;
-static int g_storyChapter;
+static int g_storyChapter, g_storyDifficulty=-1;
 static DWORD g_pendingSince, g_joiningSince;
 static char g_pendingName[64];
 static const char* g_inviteResult = "";
@@ -198,6 +198,77 @@ static void DisplayName(char out[64], const char* name) {
         if ((unsigned char)out[i] < 32 || out[i] == 127 || out[i] == '|') out[i] = ' ';
 }
 
+
+/* Party control uses only the Steam message sender and current owner/members.
+   Format fixed to little-endian Windows x86 on both ends. */
+#pragma pack(push,1)
+typedef struct {
+    char type;  /* S snapshot/probe, P pong, R ready, X remove */
+    uint64_t lobby;
+    unsigned revision;
+    DWORD probe;
+    int chapter, difficulty, mask;
+    uint64_t id[4];
+    int ping[4];
+} PartyMsg;
+#pragma pack(pop)
+static PartyMsg g_snapshot;
+static DWORD g_snapshotAt;
+static unsigned g_chapterRev;
+static uint64_t g_removed[16];
+static int g_removedCount;
+static int Removed(uint64_t id) {
+    for(int i=0;i<g_removedCount;i++) if(g_removed[i]==id) return 1;
+    return 0;
+}
+static int StoryMembers(uint64_t ids[4]) {
+    if(!g_inLobby || !g_lobby || !g_hostId || g_isSvc) return 0;
+    int n=SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm,g_lobby);
+    if(n<1 || n>4 || SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm,g_lobby)!=g_hostId) return 0;
+    int count=1, owner=0;
+    ids[0]=g_hostId;
+    for(int i=0;i<n;i++) {
+        uint64_t id=SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(g_mm,g_lobby,i);
+        if(!id) return 0;
+        if(id==g_hostId){owner++;continue;}
+        if(Removed(id)) continue;
+        if(count>=4) return 0;
+        int j=count++;
+        while(j>1 && ids[j-1]>id) { ids[j]=ids[j-1]; j--; }
+        ids[j]=id;
+    }
+    for(int i=1;i<count;i++) if(ids[i]==ids[i-1]) return 0;
+    return owner==1?count:0;
+}
+static int StorySlot(uint64_t id) {
+    uint64_t ids[4]; int n=StoryMembers(ids);
+    for(int i=0;i<n;i++) if(ids[i]==id) return i;
+    return -1;
+}
+static Peer* FindPeer(uint64_t sid);
+static int PrivateStory(void);
+static void MetricsStatus(FILE* f);
+static int Snapshot(PartyMsg* m) {
+    memset(m,0,sizeof(*m));
+    m->type='S'; m->lobby=g_lobby; m->revision=g_chapterRev;
+    m->chapter=g_storyChapter; m->difficulty=g_storyDifficulty; m->probe=GetTickCount();
+    for(int i=0;i<4;i++) m->ping[i]=-1;
+    int n=StoryMembers(m->id);
+    if(!n) return 0;
+    if(g_isHost){
+        if(m->chapter) m->mask=1;
+        for(int i=1;i<n;i++){
+            Peer* p=FindPeer(m->id[i]);
+            if(!p) continue;
+            if(p->ready && m->chapter && m->probe-p->seen<6000) m->mask|=1<<i;
+            if(p->pingAt && m->probe-p->pingAt<5000) m->ping[i]=p->ping;
+        }
+    } else if(g_snapshotAt && m->probe-g_snapshotAt<5000 && !memcmp(g_snapshot.id,m->id,sizeof(m->id))){
+        m->mask=g_snapshot.mask;
+        memcpy(m->ping,g_snapshot.ping,sizeof(m->ping));
+    }
+    return n;
+}
 static void Status(void) {
     if (g_isList) return;   /* the lobby browser must not overwrite the session relay's status */
     char p[MAX_PATH], t[MAX_PATH]; sprintf(p, "%s\\%s", g_dir, g_isSvc ? "relay_svc.status" : "relay.status"); sprintf(t, "%s.tmp", p);
@@ -207,20 +278,22 @@ static void Status(void) {
             g_gamePort, g_localPort, GetCurrentProcessId());
     fprintf(f, "go=%s\nlobbytype=%d\n", g_go, g_lobbyType);
     fprintf(f, "pendingLobby=%llu\npendingName=%s\ninviteResult=%s\n", g_pendingLobby, g_pendingName, g_inviteResult);
-    fprintf(f, "chapter=%d\n", g_storyChapter);
+    fprintf(f, "chapter=%d\ndifficulty=%d\n", g_storyChapter,g_storyDifficulty);
     fprintf(f, "steamGameDrops=%llu\nlocalGameDrops=%llu\n", g_sendDrops, g_localDrops);
     if (g_isSvc) fprintf(f, "svcport=%d\n", g_svcPort);
     for (int i = 0; i < g_npeers; i++) fprintf(f, "peer=%llu tx=%llu rx=%llu\n", g_peers[i].id, g_peers[i].tx, g_peers[i].rx);
     if (g_fr) { char pn[64]; DisplayName(pn, SteamAPI_ISteamFriends_GetPersonaName(g_fr)); fprintf(f, "persona=%s\n", pn); }
-    /* lobby members with their Steam names (UTF-8) for the in-game lobby banner (2026-10-24) */
     if (!g_isSvc && g_inLobby && g_mm && g_fr) {
-        int n = SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby);
-        for (int i = 0; i < n && i < 16; i++) {
-            uint64_t m = SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(g_mm, g_lobby, i);
-            const char* nm = SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, m);
-            char c[64]; DisplayName(c, nm);
-            fprintf(f, "member=%llu %s\n", m, c);
+        PartyMsg m; int n=Snapshot(&m), self=-1;
+        for(int i=0;i<n;i++){
+            uint64_t id=m.id[i];
+            if(id==g_me) self=i;
+            char c[64]; DisplayName(c,SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr,id));
+            fprintf(f,"member=%llu %s\n",id,c);
         }
+        fprintf(f,"readyMask=%d\nselfSlot=%d\nchapterRev=%u\n",m.mask,self,g_chapterRev);
+        for(int i=0;i<4;i++) fprintf(f,"ping%d=%d\n",i,m.ping[i]);
+        MetricsStatus(f);
     }
     fclose(f);
     MoveFileExA(t, p, MOVEFILE_REPLACE_EXISTING);
@@ -243,6 +316,7 @@ static int SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
     return 0;
 }
 static int IsLobbyMember(uint64_t sid) {
+    if (!sid || sid==g_me || Removed(sid) || !g_inLobby) return 0;
     int n = SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby);
     for (int i = 0; i < n; i++) if (SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(g_mm, g_lobby, i) == sid) return 1;
     return 0;
@@ -618,6 +692,73 @@ static void Dispatch(void) {
 }
 
 /* ------------------------------------------------------------------ packet pumps */
+
+#include "story_metrics.inc"
+static void PartyTick(void){
+    if(!g_inLobby || g_isSvc) return;
+    if(PrivateStory()){
+        PartyMsg m; int n=Snapshot(&m);
+        for(int i=1;i<n;i++){
+            Peer* p=FindPeer(m.id[i]);
+            if(!p) continue;
+            if(p->probe && m.probe-p->probe<4000) continue;
+            if(SendTo(p->id,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL)) p->probe=m.probe;
+        }
+    }
+    MetricsTick();
+}
+static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
+    if(!g_inLobby || !sid || size<=0 || g_isSvc) return;
+    if(data[0]=='M'){
+        int slot=StorySlot(sid);
+        if((p && slot>0) || (!p && slot==0)) MetricsRecv(sid,slot,data,size);
+        return;
+    }
+    if(size!=sizeof(PartyMsg)) return;
+    PartyMsg m; memcpy(&m,data,sizeof(m));
+    if(m.lobby!=g_lobby) return;
+    if(p){
+        if(!PrivateStory() || StorySlot(sid)<1) return;
+        if(m.type=='P' && p->probe && m.probe==p->probe) {
+            DWORD now=GetTickCount();
+            if(now-p->probe<5000){p->ping=(int)(now-p->probe);p->pingAt=now;}
+            p->probe=0;
+        }
+        if(m.type=='R' && !g_goSeq && g_storyChapter && m.chapter==g_storyChapter &&
+           m.revision==g_chapterRev && (m.mask==0 || m.mask==1)) p->ready=m.mask;
+        return;
+    }
+    if(g_isHost || sid!=g_hostId || SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm,g_lobby)!=sid) return;
+    if(m.type=='X' && m.id[0]==g_me) {
+        strcpy(g_stopWhy,"stopped: removed by host");g_quit=1;return;
+    }
+    if(m.type!='S' || m.difficulty < -1 || m.difficulty>3 || m.chapter<0 || m.chapter>13 || m.revision<g_chapterRev ||
+       m.mask<0 || m.mask>15 || m.id[0]!=sid) return;
+    g_snapshot=m;g_snapshotAt=GetTickCount();
+    g_storyChapter=m.chapter;g_storyDifficulty=m.difficulty;g_chapterRev=m.revision;
+    m.type='P';
+    SendTo(sid,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL);
+}
+static void PartyCommand(const char* c) {
+    if(!g_inLobby || g_isSvc) return;
+    if(!strncmp(c,"metrics ",8)){ MetricsCommand(c); return; }
+    PartyMsg m; memset(&m,0,sizeof(m)); m.lobby=g_lobby;
+    if(!g_isHost && g_storyChapter && !g_go[0] && g_snapshotAt && GetTickCount()-g_snapshotAt<5000 &&
+       (!strcmp(c,"ready 1") || !strcmp(c,"ready 0"))){
+        m.type='R'; m.mask=c[6]-'0'; m.revision=g_chapterRev; m.chapter=g_storyChapter;
+        SendTo(g_hostId,&m,sizeof(m),SEND_RELIABLE_NONAGLE,CH_CTRL);
+    }
+    if(PrivateStory() && !strncmp(c,"kick ",5) && g_removedCount<16) {
+        int slot; unsigned long long id; char extra;
+        if(sscanf(c+5,"%1d %20llu %c",&slot,&id,&extra)!=2 || slot<1 || slot>3 || StorySlot(id)!=slot) return;
+        m.type='X';m.id[0]=id;
+        SendTo(id,&m,sizeof(m),SEND_RELIABLE_NONAGLE,CH_CTRL);
+        g_removed[g_removedCount++]=id;
+        for(int i=0;i<g_npeers;i++)if(g_peers[i].id==id){DropPeer(i,"removed by host");break;}
+        Status();
+    }
+}
+
 static void PumpSteam(void) {
     void* msgs[64];
     for (int ch = 0; ch < (g_isSvc ? 3 : 2); ch++) {
@@ -641,10 +782,12 @@ static void PumpSteam(void) {
                         if (send(p->s, data, size, 0) == size) { p->rx += size; g_rx += size; }
                         else g_localDrops++;
                     }
-                    else if (size >= 1 && data[0] == 'B') { for (int k = 0; k < g_npeers; k++) if (&g_peers[k] == p) { DropPeer(k, "said goodbye"); break; } }
+                    else if (size == 1 && data[0] == 'B') { for (int k = 0; k < g_npeers; k++) if (&g_peers[k] == p) { DropPeer(k, "said goodbye"); break; } }
+                    else PartyReceive(sid,p,data,size);
                 }
-            } else if (sid == g_hostId) {
+            } else if (sid && sid == g_hostId) {
                 g_hostSeen = GetTickCount();
+                if (ch == CH_CTRL) PartyReceive(sid,NULL,data,size);
                 if (ch == CH_GAME) {
                     if (g_haveGame && sendto(g_cs, data, size, 0, (struct sockaddr*)&g_gameAddr, sizeof(g_gameAddr)) == size) g_rx += size;
                     else g_localDrops++;
@@ -713,17 +856,18 @@ static void ChapterPreview(void) {
         FILE* file = fopen("chapter.cmd", "r");
         if (!file) return;
         unsigned long long lobby=0;
-        int chapter=0;
-        int fields=fscanf(file,"%20llu %2d",&lobby,&chapter);
+        int chapter=0,difficulty=-1; char extra;
+        int fields=fscanf(file,"%20llu %2d %2d %c",&lobby,&chapter,&difficulty,&extra);
+        if(fields==2 && fscanf(file," %c",&extra)==1) fields=0;
         fclose(file);
-        if (fields!=2 || lobby!=g_lobby || chapter<1 || chapter>13 || chapter==g_storyChapter) return;
+        if((fields!=2 && fields!=3) || lobby!=g_lobby || chapter<0 || chapter>13 ||
+           difficulty < -1 || difficulty>3 || g_goSeq) return;
+        if(!chapter) difficulty=-1;
+        if(chapter==g_storyChapter && difficulty==g_storyDifficulty) return;
         char number[8]; sprintf(number,"%d",chapter);
-        if (SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"chapter",number)) g_storyChapter=chapter;
-    } else if (g_waitInvite && g_hostId) {
-        const char* number=SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm,g_lobby,"chapter");
-        if (number) {
-            int chapter=atoi(number);
-            g_storyChapter=(chapter>0 && chapter<=13) ? chapter : 0;
+        if (SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"chapter",number)){
+            g_storyChapter=chapter;g_storyDifficulty=difficulty;g_chapterRev++;
+            for(int i=0;i<g_npeers;i++) g_peers[i].ready=0;
         }
     }
 }
@@ -740,6 +884,12 @@ static void ReadMission(void) {
     if (sscanf(line, "%20llu %9d %5d %95[A-Za-z0-9_] %c", &lobby, &seq, &port, map, &extra) != 4 ||
         lobby != g_lobby || seq <= g_goSeq || port <= 0 || port > 65535 ||
         map[0] != 'L' || map[1] < '0' || map[1] > '9') return;
+    if(PrivateStory() && !g_goSeq){
+        PartyMsg m; int members=Snapshot(&m);
+        if(!members || members!=g_npeers+1 || m.mask!=(1<<members)-1 || !g_storyChapter) {
+            printf("mission rejected: party not ready\\n"); return;
+        }
+    }
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -883,7 +1033,7 @@ int main(int argc, char** argv) {
             }
         }
         if (now - lastStatus > 1000) {
-            lastStatus = now; ChapterPreview(); ReadMission(); RefreshFriends();
+            lastStatus = now; ChapterPreview(); ReadMission(); RefreshFriends(); PartyTick();
             if (g_pendingLobby && now - g_pendingSince > 60000) {
                 ClearPending(); SetState("waiting for invitation");
             }
@@ -892,25 +1042,30 @@ int main(int argc, char** argv) {
             }
             Status();
             if (GameRunning()) lastGame = now; else if (now - lastGame > 60000) { printf("no game running for 60 s, exiting\n"); break; }
+        }
+        static DWORD lastCommand;
+        if(now-lastCommand>=100){
+            lastCommand=now;
             char cp[MAX_PATH]; sprintf(cp, "%s\\%s", g_dir, g_isList ? "list.cmd" : g_isSvc ? "relay_svc.cmd" : "relay.cmd"); FILE* f = fopen(cp, "r");
             if (f) {
                 char c[160] = ""; fgets(c, sizeof(c), f); fclose(f);
                 if (!DeleteFileA(cp)) continue;   /* consume once before acting */
                 c[strcspn(c, "\r\n")] = 0;
+                PartyCommand(c);
                 if (!strcmp(c, "quit")) break;
                 if (!strncmp(c, "stop ", 5) && strtoul(c + 5, NULL, 10) == GetCurrentProcessId()) break;
                 if (!strncmp(c, "send ", 5) && PrivateStory()) SendSelectedInvite(ParseId(c + 5));
                 if (!strncmp(c, "accept ", 7) && g_waitInvite && g_pendingLobby && ParseId(c + 7) == g_pendingLobby)
                     AcceptStory(g_pendingLobby);
                 if (!strcmp(c, "invite") && PrivateStory() && g_inLobby && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
-                if (!strncmp(c, "port ", 5) && g_isHost) {   /* the hosting game opened its listen socket */
+                if (!strncmp(c, "port ", 5) && !PrivateStory() && g_isHost) {   /* the hosting game opened its listen socket */
                     g_gamePort = atoi(c + 5);
                     char v[16]; sprintf(v, "%d", g_gamePort); if (g_lobby) SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "port", v);
                     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((u_short)g_gamePort);
                     for (int i = 0; i < g_npeers; i++) connect(g_peers[i].s, (struct sockaddr*)&a, sizeof(a));
                     printf("game port %d\n", g_gamePort); Status();
                 }
-                if (!strncmp(c, "go ", 3) && g_isHost && g_lobby) {   /* the host started a mission: guests follow */
+                if (!strncmp(c, "go ", 3) && !PrivateStory() && g_isHost && g_lobby) {   /* the host started a mission: guests follow */
                     strncpy(g_map, c + 3, sizeof(g_map) - 1); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "map", g_map);
                     sprintf(g_go, "%d|%s", ++g_goSeq, g_map); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", g_go);
                     printf("go: %s\n", g_go); Status();

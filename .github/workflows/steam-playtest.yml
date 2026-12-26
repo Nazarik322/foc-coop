@@ -1,4 +1,4 @@
-name: Steam co-op 1.0.3 Dev checks
+name: Steam co-op 1.0.4 Dev checks
 on:
   push:
     branches: [dev/lobby-diagnostics]
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency: steam-playtest-1-0-3
+concurrency: steam-playtest-1-0-4
 jobs:
   build:
     runs-on: windows-2022
@@ -21,13 +21,25 @@ jobs:
         with:
           python-version: '3.13'
       - run: python dev/ci_playtest.py
+      - name: Build and verify the companion log collector
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:dist\FoCLogs.exe dev\FoCLogs.cs
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+          $test = Start-Process -FilePath "$PWD\dist\FoCLogs.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+          if ($test.ExitCode) { throw "Self-test failed $($test.ExitCode)" }
+          $hash = (Get-FileHash dist\FoCLogs.exe).Hash.ToLowerInvariant()
+          "$hash  FoCLogs.exe" | Set-Content dist\FoCLogs.exe.sha256 -Encoding ascii
+          Write-Host "Verified FoCLogs.exe $hash"
+          $setup = (Get-FileHash dist\FoCCoopSetup-1.0.4-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopSetup-1.0.4-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
-          path: dist/FoCCoopSetup-1.0.3-Dev.exe*
+          path: dist/*.exe*
           if-no-files-found: error
   release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.3 Dev prerelease'
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.4 Dev prerelease'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -41,18 +53,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check FoCCoopSetup-1.0.3-Dev.exe.sha256
+          sha256sum --check FoCCoopSetup-1.0.4-Dev.exe.sha256
+          sha256sum --check FoCLogs.exe.sha256
           cat > notes.md <<'END'
-          **Предварительная сборка для Windows, Steam Build 12831. Живой тест на двух ПК ещё не проводился.**
+          **Экспериментальная сборка для Windows, Steam Build 12831. Совместное прохождение в игре не подтверждено.**
 
-          1. Закройте игру. У всех участников должна быть одна версия. Запустите FoCCoopSetup-1.0.3-Dev.exe, проверьте найденную папку Steam или укажите её вручную.
-          2. Запустите игру из Steam. В главном меню откройте **Кооператив / Co-op**. Гость выбирает «Получить приглашение Steam», хост создаёт закрытое лобби и нажимает свободный слот.
-          3. После подключения хост выбирает главу, подтверждает её и нажимает «Играть». Для удаления мода закройте игру и выберите «Удалить мод» в этом же установщике.
+          Перед запуском сверьте SHA-256 с приложенными файлами и журналом сборки. Файлы не подписаны. Если защита Windows блокирует установку, не отключайте её и не восстанавливайте заблокированный файл.
 
-          **Изменения.** Убраны перезапуск через Spacewar и подмена входа. Ретранслятор проверяет AppID 213120, вход и лицензию. Добавлены выбор главы, запрос окна приглашений Steam, меню хоста по Esc и восстановление оригинального меню при обнаружении проверенного комплекта 0.6.6 с резервными копиями.
+          Закройте игру. У всех участников должна быть одна версия. Установщик FoCCoopSetup-1.0.4-Dev.exe обновляет проверенные установки 1.0.2, 1.0.3 и 0.6.6 или устанавливает мод на чистую игру. Удаление через тот же установщик восстанавливает резервные копии меню. Не удаляйте их.
 
-          **Стенд.** Семь автоматических проверок, включая имитацию лобби на четверых. Установка и откат проверялись на временных копиях.
+          В главном меню Steam-версии выберите **CO-OP** между Continue и Campaign. Хост создаёт лобби и нажимает свободный слот. Гость выбирает «К другу» и принимает приглашение. Подтвердите главу. Гости нажимают «Готов», хост нажимает «Играть». При смене главы или сложности требуется повторная готовность. Для исключения гостя нажмите его строку дважды.
 
-          **В игре.** Для этой версии живых подтверждений пока нет. Открытие оверлея, приглашения, загрузка двух игроков, сюжетные события, коллизии, задержки и возврат после отключения требуют проверки. Аватары, пинг и исключение игрока пока отсутствуют. Локализация названий глав требует сверки.
+          Диагностика отключена по умолчанию. «Обмен логами» и «Согласен» включают обмен игровыми счётчиками на текущую сессию. Принимать и отправлять их должны согласиться обе стороны. Полные логи не пересылаются. FoCLogs.exe нужен только для дополнительного локального ZIP.
+
+          **Проверено на стенде** — обработчики Scaleform RU/EN, сетевой обмен через тестовый транспорт, 1–4 участника, готовность, отмена, таймаут 60 с, повторный вход в транспорт, согласие и отзыв, установка и откат на копиях.
+
+          **Нужна проверка в игре** — связь Scaleform с DLL, открытие штатного окна Steam, фактическое применение сложности, совместная загрузка, катсцена, двери и контрольные точки. Аватары и приглашение из Esc в этой версии отсутствуют. Если панель показывает «Мод не отвечает», сохраните журнал. Запасного окна поверх игры нет.
           END
-          gh release create coop-v1.0.3-dev FoCCoopSetup-1.0.3-Dev.exe FoCCoopSetup-1.0.3-Dev.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.3 Dev" --notes-file notes.md
+          echo "Source commit: $GITHUB_SHA" >> notes.md
+          gh release create coop-v1.0.4-dev FoCCoopSetup-1.0.4-Dev.exe FoCCoopSetup-1.0.4-Dev.exe.sha256 FoCLogs.exe FoCLogs.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.4 Dev · Party UI" --notes-file notes.md

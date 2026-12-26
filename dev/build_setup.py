@@ -26,13 +26,32 @@ def smoke(setup,game,payload,menu=None):
         mod=bin/'dinput8.dll'
         relay=bin/'foc_relay'
         def run(action='--install',ok=True):
-            code=subprocess.run([setup,action,root],timeout=30,creationflags=subprocess.CREATE_NO_WINDOW).returncode
+            code=subprocess.run([setup,action,root],timeout=90,creationflags=subprocess.CREATE_NO_WINDOW).returncode
             assert code==(0 if ok else 1),(action,code,ok)
         exe.write_bytes(b'wrong version')
         run(ok=False)
         assert not mod.exists()
         shutil.copyfile(game,exe)
         game_hash=digest(exe)
+        # Always exercise real menu packages, but only on copies.
+        menu=menu or game.resolve().parent.parent/'TransGame/CookedPC'
+        cooked=root/'TransGame/CookedPC'
+        cooked.mkdir(parents=True)
+        targets=[cooked/name for name in ('UI_FrontEnd_m.xxx','UI_Lobby_m.xxx','UI_Lobby_ESC_m.xxx')]
+        stock=[f.with_name(f.name+('.foc-preview02.original' if i==0 else '.foc-ui061.original'))
+               for i,f in enumerate(targets)]
+        prior=[f.with_name(f.name+'.foc-dev103.previous') for f in targets]
+        saved=[f.with_name(f.name+'.foc-dev104.previous') for f in targets]
+        for f,backup in zip(targets,stock):
+            src=menu/backup.name
+            shutil.copyfile(src if src.is_file() else menu/f.name,f)
+        clean=[digest(f) for f in targets]
+        def expect(active,backups):
+            assert [digest(f) for f in targets]==active
+            assert all(f.exists()==(backups is not None) for f in saved)
+            if backups is not None:
+                assert [digest(f) for f in saved]==backups
+            assert not list(bin.glob('foc-setup-*'))
         mod.write_bytes(b'foreign')
         run(ok=False)
         assert mod.read_bytes()==b'foreign' and not relay.exists()
@@ -59,8 +78,12 @@ def smoke(setup,game,payload,menu=None):
         assert all(digest(f)==h for f,h in before.items()) and not list(bin.glob('foc-setup-*'))
         run()
         assert not appid.exists() and not marker.exists()
+        patched=[digest(f) for f in targets]
+        assert patched[0]!=clean[0] and patched[1:]==clean[1:]
+        expect(patched,clean)
         run('--remove')
         assert not mod.exists() and not relay.exists()
+        expect(clean,None)
         run()
         run()
         for src,target in zip(payload,[mod,relay/'FoCRelay.exe',relay/'steam_api.dll']):
@@ -71,7 +94,7 @@ def smoke(setup,game,payload,menu=None):
         with (relay/'steam_api.dll').open('rb'):
             run('--remove',False)
         assert digest(mod)==digest(payload[0]) and digest(relay/'FoCRelay.exe')==digest(payload[1])
-        assert (relay/'dev-1.0.3.txt').exists() and not list(bin.glob('foc-setup-*'))
+        assert (relay/'dev-1.0.4.txt').exists() and not list(bin.glob('foc-setup-*'))
         mod.write_bytes(b'changed')
         run('--remove',False)
         assert mod.read_bytes()==b'changed' and (relay/'FoCRelay.exe').exists()
@@ -80,42 +103,62 @@ def smoke(setup,game,payload,menu=None):
         assert not mod.exists() and set(relay.iterdir())=={relay/'game.log'}
         assert original.read_bytes()==b'preserve game library' and digest(exe)==game_hash
         assert not list(bin.glob('foc-setup-*'))
-        if menu:
-            cooked=root/'TransGame/CookedPC'
-            cooked.mkdir(parents=True)
-            targets=[cooked/name for name in ('UI_FrontEnd_m.xxx','UI_Lobby_m.xxx','UI_Lobby_ESC_m.xxx')]
-            stock=[f.with_name(f.name+('.foc-preview02.original' if i==0 else '.foc-ui061.original'))
-                   for i,f in enumerate(targets)]
-            saved=[f.with_name(f.name+'.foc-dev103.previous') for f in targets]
-            for f in targets+stock:
-                shutil.copyfile(menu/f.name,f)
-            before=[digest(f) for f in targets]
-            clean=[digest(f) for f in stock]
-            def expect(active,backups):
-                assert [digest(f) for f in targets]==active
-                assert [digest(f) for f in stock]==clean
-                assert all(f.exists()==backups for f in saved)
-                assert not list(bin.glob('foc-setup-*'))
+        expect(clean,None)
+        for f,backup in zip(targets,stock):
+            shutil.copyfile(f,backup)
+        def setup103():
+            mod.write_bytes(b'previous Dev proxy')
+            legacy[1].write_bytes(b'previous Dev relay')
+            shutil.copyfile(payload[2],legacy[2])
+            old=relay/'dev-1.0.3.txt'
+            old.write_bytes(('FoC Co-op Dev 1.0.3\n'+''.join(
+                digest(f)+'  '+str(f.relative_to(bin))+'\n' for f in legacy[:3])).encode('ascii'))
+            return old
+        version=setup103()
+        mod.write_bytes(b'foreign')
+        run(ok=False)
+        assert mod.read_bytes()==b'foreign' and version.exists()
+        mod.write_bytes(b'previous Dev proxy')
+        run()
+        assert not version.exists()
+        expect(patched,clean)
+        run('--remove')
+        expect(clean,None)
+        # 1.0.3 retained 0.6.6 in .previous files. Preserve that uninstall target.
+        source=[menu/(old.name if (menu/old.name).exists() else active.name)
+                for old,active in zip(prior,targets)]
+        if [digest(f) for f in source]!=clean:
+            for src,dst in zip(source,prior):
+                shutil.copyfile(src,dst)
+            previous=[digest(f) for f in prior]
+            assert patched[0]!=previous[0], 'FrontEnd unchanged from 0.6.6'
+            version=setup103()
+            with targets[-1].open('rb'):
+                run(ok=False)
+            expect(clean,None)
+            assert [digest(f) for f in prior]==previous and version.exists()
+            assert mod.read_bytes()==b'previous Dev proxy'
+            run()
+            expect(patched,previous)
+            assert not version.exists() and not any(f.exists() for f in prior)
+            run('--remove')
+            expect(previous,None)
+            assert not mod.exists()
             stock[-1].write_bytes(b'foreign')
             run(ok=False)
             assert not mod.exists()
             shutil.copyfile(menu/stock[-1].name,stock[-1])
-            with targets[-1].open('rb'):
-                run(ok=False)
-            expect(before,False)
-            assert not mod.exists()
             run()
             run()
-            expect(clean,True)
-            assert [digest(f) for f in saved]==before
+            expect(patched,previous)
             with targets[-1].open('rb'):
                 run('--remove',False)
-            expect(clean,True)
+            expect(patched,previous)
             assert digest(mod)==digest(payload[0])
             run('--remove')
-            expect(before,False)
+            expect(previous,None)
             assert not mod.exists()
-            print('PASS 0.6.6 menu: invalid backup, failed install/remove rollback, idempotency, restore')
+            print('PASS 0.6.6 menu: 1.0.3 retained backups, invalid backup, failed install/remove rollback, idempotency, restore')
         print('PASS setup: wrong build, conflicts, migration, install, idempotency, hashes, rollback, changed files, uninstall')
 
 def main():
@@ -123,22 +166,24 @@ def main():
     parser.add_argument('native',type=Path,help='repository root containing build and relay/build')
     parser.add_argument('api',type=Path,help='Steamworks.NET 2025.164.1 Windows-x86 steam_api.dll')
     parser.add_argument('--test-exe',type=Path,help='TFOC.exe copied for offline install tests, never run')
-    parser.add_argument('--test-menu',type=Path,help='copy 0.6.6 CookedPC fixtures to an isolated test directory')
-    parser.add_argument('--out',type=Path,default=HERE/'local/FoCCoopSetup-1.0.3-Dev.exe')
+    parser.add_argument('--test-menu',type=Path,help='copy stock or 0.6.6 CookedPC fixtures to an isolated test directory')
+    parser.add_argument('--out',type=Path,default=HERE/'local/FoCCoopSetup-1.0.4-Dev.exe')
     args=parser.parse_args()
     root=args.native.resolve()
     payload=[root/'build/dinput8.dll',root/'relay/build/FoCRelay.exe',args.api.resolve()]
-    if digest(payload[2])!=API_HASH:
-        raise ValueError('Refusing unverified or mock Steam library')
     out=args.out.resolve()
     out.parent.mkdir(parents=True,exist_ok=True)
     csc=Path(os.environ['WINDIR'])/'Microsoft.NET/Framework/v4.0.30319/csc.exe'
     with tempfile.TemporaryDirectory(dir=out.parent) as temp:
         setup=Path(temp)/out.name
+        # A concurrent native rebuild must not change the inputs while checking rollback.
+        payload=[Path(shutil.copyfile(f,Path(temp)/f.name)) for f in payload]
+        if digest(payload[2])!=API_HASH:
+            raise ValueError('Refusing unverified or mock Steam library')
         subprocess.run([csc,'/nologo','/target:winexe','/platform:x86','/optimize+','/codepage:65001',
                         '/r:System.Windows.Forms.dll','/r:System.Drawing.dll','/out:'+str(setup),
                         *['/resource:'+str(f)+','+name for f,name in zip(payload,['dinput8.dll','FoCRelay.exe','steam_api.dll'])],
-                        HERE/'PlaytestSetup.cs'],check=True,timeout=60)
+                        HERE/'PlaytestSetup.cs',HERE/'PartyPatch.cs'],check=True,timeout=60)
         if args.test_exe:
             smoke(setup,args.test_exe,payload,args.test_menu)
         setup.replace(out)

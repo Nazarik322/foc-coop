@@ -218,7 +218,7 @@ static void hexdump(const char* p, int n, char* out, size_t outsz) {
     out[o] = 0;
 }
 
-static int g_waitGuestSec = 300;   // host pauses a freshly loaded story map until a guest joins (sync.inc), ini waitguest
+static const int g_waitGuestSec = 60; // fixed campaign barrier, including upgrades with legacy waitguest=300
 static bool g_syncOn = true;      // co-op sync channel host -> guest (sync.inc), ini sync
 static constexpr bool g_killRules = false;  // Campaign build never modifies Escalation rules.
 static bool g_setNames = true;    // each player gets its Steam name via SetName (sync.inc TickNames), ini setnames
@@ -228,7 +228,7 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.3 Dev"
+#define FOC_VERSION "1.0.4 Dev"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }
@@ -243,16 +243,7 @@ static int WSAAPI h_sendto(SOCKET s, const char* buf, int len, int flags, const 
     SyncNoteOut(s);
     if (g_traceLen && len == g_traceLen) { static volatile LONG nTr = 0; if (InterlockedIncrement(&nTr) <= 3) LogCallers("sendto len match"); }
     if (InterlockedIncrement(&g_netLines) < 4000) {
-        char hx[200];
-        hexdump(buf, len < 80 ? len : 80, hx, sizeof(hx));
-        unsigned port = 0;
-        char ip[32] = "?";
-        if (to && to->sa_family == AF_INET) {
-            const sockaddr_in* in = (const sockaddr_in*)to;
-            port = ntohs(in->sin_port);
-            _snprintf_s(ip, _TRUNCATE, "%u.%u.%u.%u", in->sin_addr.S_un.S_un_b.s_b1, in->sin_addr.S_un.S_un_b.s_b2, in->sin_addr.S_un.S_un_b.s_b3, in->sin_addr.S_un.S_un_b.s_b4);
-        }
-        Log("NET sendto %s:%u len=%d ret=%d %s", ip, port, len, r, hx);
+        Log("NET sendto sock=%u len=%d ret=%d", (unsigned)s,len,r);
     }
     return r;
 }
@@ -273,16 +264,7 @@ static int WSAAPI h_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* 
         InterlockedIncrement(&g_recvfromOk);
     }
     if (r > 0 && InterlockedIncrement(&g_netLines) < 4000) {
-        char hx[200];
-        hexdump(buf, r < 80 ? r : 80, hx, sizeof(hx));
-        unsigned port = 0;
-        char ip[32] = "?";
-        if (from && from->sa_family == AF_INET) {
-            const sockaddr_in* in = (const sockaddr_in*)from;
-            port = ntohs(in->sin_port);
-            _snprintf_s(ip, _TRUNCATE, "%u.%u.%u.%u", in->sin_addr.S_un.S_un_b.s_b1, in->sin_addr.S_un.S_un_b.s_b2, in->sin_addr.S_un.S_un_b.s_b3, in->sin_addr.S_un.S_un_b.s_b4);
-        }
-        Log("NET recvfrom %s:%u len=%d %s", ip, port, r, hx);
+        Log("NET recvfrom sock=%u len=%d", (unsigned)s,r);
     }
     return r;
 }
@@ -362,9 +344,7 @@ static int WSAAPI h_closesocket(SOCKET s) {
 static int WSAAPI h_recv(SOCKET s, char* buf, int len, int flags) {
     int r = o_recv(s, buf, len, flags);
     if (r > 0 && InterlockedIncrement(&g_netLines) < 4000) {
-        char hx[40];
-        hexdump(buf, r < 16 ? r : 16, hx, sizeof(hx));
-        Log("NET recv sock=%u len=%d %s", (unsigned)s, r, hx);
+        Log("NET recv sock=%u len=%d", (unsigned)s,r);
     }
     return r;
 }
@@ -381,9 +361,7 @@ static int WSAAPI h_connect(SOCKET s, const sockaddr* a, int len) {
 static int WSAAPI h_send(SOCKET s, const char* buf, int len, int flags) {
     int r = o_send(s, buf, len, flags);
     if (InterlockedIncrement(&g_netLines) < 4000) {
-        char hx[40];
-        hexdump(buf, len < 16 ? len : 16, hx, sizeof(hx));
-        Log("NET send sock=%u len=%d ret=%d %s", (unsigned)s, len, r, hx);
+        Log("NET send sock=%u len=%d ret=%d", (unsigned)s, len,r);
     }
     return r;
 }
@@ -1995,7 +1973,6 @@ static void LoadConfig(const wchar_t* dir) {
         g_borderless = GetPrivateProfileIntW(L"foc_coop", L"borderless", 1, ini2) != 0;
         { wchar_t lg[16] = L""; GetPrivateProfileStringW(L"foc_coop", L"language", L"", lg, 16, ini2); g_langRu = !_wcsnicmp(lg, L"rus", 3); }
         g_autoRestart = GetPrivateProfileIntW(L"foc_coop", L"autorestart", 1, ini2) != 0;
-        g_waitGuestSec = GetPrivateProfileIntW(L"foc_coop", L"waitguest", 300, ini2);
         g_downedSec = GetPrivateProfileIntW(L"foc_coop", L"downedsec", 0, ini2);
         if (g_tickMs < 20) g_tickMs = 20;
         // no ini (or one without the co-op keys, e.g. only the installer's language=rus, 2026-10-24): co-op defaults
@@ -2074,7 +2051,7 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         }
         g_log = _wfsopen(logp, L"w", _SH_DENYNO);
         Log("foc_coop proxy attached, pid=%lu, instance suffix='%s', real dinput8=%p", GetCurrentProcessId(), g_suffix, g_real);
-        Log("cmdline: %ls", GetCommandLineW());
+        Log("partyui: build " FOC_VERSION);
         if (chained) Log("chain: TFOCAdvancedConfigurator.dll loaded at %p (%s)", chained, g_real == chained ? "DirectInput goes through it" : "no DirectInput8Create, using the system dll");
         AddVectoredExceptionHandler(1, VehHandler);
         InstallHooks();

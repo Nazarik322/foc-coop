@@ -11,7 +11,9 @@ HARNESS = r'''
 static DWORD clockMs=10000, g_movieEnd=0;
 #define GetTickCount() clockMs
 static CRITICAL_SECTION g_syncCs;
-static int expected=2, g_waitGuestSec=30;
+static int expected=2, launch=2, g_waitGuestSec=60, aborts=0;
+static int StoryLaunchGuestCount(){return launch;}
+static void QueueCommand(const char* c){assert(!strcmp(c,"disconnect"));++aborts;}
 static char level[96]="L01_Test";
 static bool movie=false, spawned=true;
 static BYTE objects[6][1024];
@@ -27,13 +29,14 @@ static bool MoviePlaying(){return movie;}
 static void Log(const char*,...){}
 static int ExpectedStoryGuests(){return expected;}
 static void MapName(const TickObjs&,char* out,size_t n){strcpy_s(out,n,level);}
+static bool PcMapName(const TickObjs&,char* out,size_t n){strcpy_s(out,n,level);return true;}
 struct Peer { sockaddr_in addr; DWORD seen; };
 static Peer g_syncPeers[1];
 static SOCKET g_syncSock=1;
 static int g_syncNPeers=1;
 static char packet[144];
-static void o_sendto(SOCKET,const char* data,int n,int,const sockaddr*,int){
-    assert(n>0 && n<144);memcpy(packet,data,n);packet[n]=0;
+static int o_sendto(SOCKET,const char* data,int n,int,const sockaddr*,int){
+    assert(n>0 && n<144);memcpy(packet,data,n);packet[n]=0;return n;
 }
 // PRODUCTION
 static void report(int who, const char* map=level,int epoch=0){
@@ -59,12 +62,17 @@ int main(){
     for(int i=0;i<5;i++){report(1);step(true);} // still one controller short
     host.npc=3;
     RecordReady("FOCR1\n",6);
-    report(2,"L02_Test");report(1);step(true);
-    clockMs+=2100; report(2);step(true); // first guest stale
+    g_guestLoadedAt=0;packet[0]=0;
+    SendReady(host,"L02_Test",g_readyEpoch);
+    assert(!packet[0] && !StoryGuestLoaded());
+    report(1);assert(StoryGuestLoaded());
+    clockMs--;SendReady(host,level,g_readyEpoch+1);assert(!StoryGuestLoaded());clockMs++;
+    step(true);
+    clockMs+=2100;assert(!StoryGuestLoaded());report(2);step(true); // first guest stale
     report(1);step(true);clockMs+=500;step(false);
-    int old=g_readyEpoch;
+    assert(g_releaseEpoch==g_readyEpoch);int old=g_readyEpoch;
     host.uworld[0]=objects[5];step(true);
-    assert(g_readyEpoch!=old);
+    assert(g_readyEpoch!=old && g_releaseEpoch==0);
     for(int i=0;i<2;++i){report(1,level,old);report(2,level,old);step(true);}
     spawned=false;
     for(int i=0;i<6;++i){report(1);report(2);step(true);}
@@ -75,10 +83,29 @@ int main(){
     movie=true;clockMs+=600;step(true);
     movie=false;step(true);clockMs+=500;step(false);
     strcpy_s(level,"L03_Test");step(true);
-    clockMs+=30000;step(false);
+    clockMs+=59499;report(1);step(true);
+    assert(g_waitingGuest==1 && g_loadReady==1 && g_loadMissingIds[0]==22);
+    clockMs+=251;TickWaitGuest(host);
+    assert(*pauser && !g_waitingGuest && g_loadFailed && aborts==1 && !g_releaseEpoch);
+    report(2);TickWaitGuest(host);clockMs+=500;TickWaitGuest(host);
+    assert(*pauser && aborts==1 && !g_releaseEpoch);
+    strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);*pauser=nullptr;
+    assert(g_loadFailed && !StoryGuestLoaded());
     strcpy_s(level,"L04_Test");g_lobbyGuest=1;step(false);
+    g_lobbyGuest=0;launch=0;host.npc=1;step(false); // solo
+    launch=2;expected=2;step(true);assert(g_loadExpected==2 && !g_loadFailed);
+    assert(g_loadMissingIds[0]==-1 && g_loadMissingIds[1]==-1);
+    // A disconnected guest must not shrink a quorum that was agreed at Play.
+    expected=1;launch=1;host.npc=2;report(1);step(true);clockMs+=1000;step(true);
+    assert(g_loadExpected==2 && g_loadReady==1 && !g_releaseEpoch);
+    expected=2;host.npc=3;report(1);report(2);step(true);clockMs+=500;step(false);
+    assert(g_releaseEpoch==g_readyEpoch && !g_loadFailed);
+    // An empty roster still times out even if no replicated guest ever existed.
+    strcpy_s(level,"L05_Test");launch=2;expected=0;host.npc=1;step(true);
+    clockMs+=60000;TickWaitGuest(host);
+    assert(*pauser && aborts==2 && g_loadFailed && g_loadReady==0 && !g_releaseEpoch);
     DeleteCriticalSection(&g_syncCs);
-    puts("PASS readiness: multi-guest, map/reload, stale, pre-spawn, duplicate ID, movie, timeout, guest");
+    puts("PASS readiness: multi-guest, map/reload, stale, pre-spawn, duplicate ID, movie, 60s abort, dropped peer, release, guest, solo");
 }
 '''
 

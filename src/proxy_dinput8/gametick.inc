@@ -5,9 +5,10 @@
 // objects on its own thread (garbage collection, controller and actor lists), so access from other threads races it.
 // One pass over GObjects per tick sorts the instances by class id; there is no VirtualQuery per object.
 
-enum : BYTE { K_NONE = 0, K_PC, K_PAWN, K_GAME, K_WORLD, K_LOCALPLAYER, K_SPAWNHELPER, K_UWORLD };
+enum : BYTE { K_NONE = 0, K_PC, K_PAWN, K_GAME, K_WORLD, K_LOCALPLAYER, K_SPAWNHELPER, K_UWORLD, K_MENU_MOVIE };
 
 struct TickObjs {
+    BYTE* movies[16]; int nmovies;
     BYTE* pc[16]; int npc;
     BYTE* pawn[48]; int npawn;      // TnPlayerPawn instances, possessed or not (story levels keep a pool of them)
     BYTE* game[4]; int ngame;       // GameInfo instances (host / standalone only)
@@ -37,6 +38,7 @@ static bool IsObjFast(const void* p) {
 static BYTE KindOf(BYTE* o) { return g_kindById[*(unsigned*)(o + 0x14) & 0x1fff]; }
 
 static BYTE ClassKind(const char* n) {
+    if (!strcmp(n,"HmMoviePlayer")) return K_MENU_MOVIE;
     size_t L = strlen(n);
     if (!strncmp(n, "TnPlayerController", 18)) return K_PC;
     if (!strncmp(n, "TnPlayerPawn", 12)) return K_PAWN;
@@ -73,6 +75,7 @@ static void TickCollect(TArr* go, TickObjs& t) {
         if (!k) continue;
         if (k != K_UWORLD && !(*(unsigned*)(obj + 4) & 0x3fff)) continue;   // name number 0: Default__ objects, archetypes
         switch (k) {
+        case K_MENU_MOVIE: if (t.nmovies<16) t.movies[t.nmovies++]=obj; break;
         case K_PC: if (t.npc < 16) t.pc[t.npc++] = obj; break;
         case K_PAWN: if (t.npawn < 48) t.pawn[t.npawn++] = obj; break;
         case K_GAME: if (t.ngame < 4) t.game[t.ngame++] = obj; break;

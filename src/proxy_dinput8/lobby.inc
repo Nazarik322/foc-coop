@@ -93,6 +93,7 @@ static void LobbyLeave() {
 
 // ---------------------------------------------------------------- per tick
 static void TickWindowSlot();
+static void TickPartyUI(const TickObjs& t);
 static void TickLobby(const TickObjs& t) {
     TickWindowSlot();
     if (!g_exec) FindExec();
@@ -101,6 +102,7 @@ static void TickLobby(const TickObjs& t) {
     bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
     InterlockedExchange(&g_storyFront, !_strnicmp(map,"UI_FrontEnd",11));
     g_lobbyInMenu = !story && _strnicmp(map, "ESC_", 4) != 0;
+    TickPartyUI(t);
     // the lobby's relay ended (the host left - Steam would hand its lobby to a guest -, or it stopped): out of the lobby
     if (g_lobbyRole && !StoryRelayLive()) {
         ReadRelayStatus(); // read final Steam failure even on immediate process exit

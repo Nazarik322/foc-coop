@@ -8,25 +8,9 @@ STUB = r'''
 #include <cstring>
 #include <cassert>
 #include <string>
-struct ImVec2 {float x,y; ImVec2(float a=0,float b=0):x(a),y(b){}};
-struct ImVec4 {ImVec4(float,float,float,float){}};
-struct ImGuiIO {float FontGlobalScale; ImVec2 DisplaySize;};
-enum {ImGuiCond_Always,ImGuiWindowFlags_NoDecoration,ImGuiWindowFlags_AlwaysAutoResize,
-      ImGuiWindowFlags_NoSavedSettings,ImGuiWindowFlags_NoFocusOnAppearing};
-static std::string action,command,travel;
-static bool UiButton(const char* label,ImVec2={}){if(action!=label)return false;action.clear();return true;}
-namespace ImGui {
-void SameLine(){} void SetNextWindowPos(ImVec2,int,ImVec2){} void SetNextWindowBgAlpha(float){}
-void Begin(const char*,void*,int){} void TextDisabled(const char*){} void End(){}
-void TextUnformatted(const char*){} void BeginChild(const char*,ImVec2,bool){}
-float GetTextLineHeightWithSpacing(){return 20;} void TextWrapped(const char*,...){}
-void PushID(int){} void PopID(){} void EndChild(){} void Separator(){}
-void TextColored(ImVec4,const char*,...){} void Text(const char*,...){}
-void BulletText(const char*,...){} bool BeginCombo(const char*,const char*){return true;}
-void EndCombo(){} bool Selectable(const char* s,bool){return UiButton(s);}
-}
-#define FOC_VERSION "test"
-#define ClipCursor(x) ((void)0)
+#define FOC_PARTY_TEST
+static std::string command,travel;
+static void Log(const char*,...){}
 #define GetTickCount() 20000u
 static volatile LONG g_storyStarting;
 static int g_lobbyRole,g_lobbyType,g_lobbyMax,g_relayMemberN,g_relayPeers,storyChapter;
@@ -45,35 +29,45 @@ static void RelayDir(wchar_t* out){out[0]='.';out[1]=0;}
 static void RelayCommand(const char* text){command=text;}
 static void QueueCommand(const char* text){travel=text;}
 static unsigned long long storyPlayLobby;
-static bool g_langRu=false, g_storyFront=true;
-static const char* Tr(const char* en,const char* ru){return g_langRu?ru:en;}
-static const char* StateText(const char* s){return s;}
+static bool g_storyFront=true;
+static int selfSlot=0,partyDifficulty=-1,readyMask=0;
+static unsigned long long partyIds[8]={10,20};
 #include "party.inc"
-static void choose(const char* s){action=s;DrawSteamParty();}
+static void choose(int cmd){PartyAction(cmd,20000);}
 static void started(){for(int i=0;i<200 && g_storyStarting;i++) Sleep(5);assert(!g_storyStarting);}
 int main(){
-    ImGuiIO io={};action="Co-op";DrawSteamEntry(io);assert(g_menuOpen);
-    choose("RU");assert(g_langRu);
-    choose(u8"Получить приглашение Steam");started();
+    g_storyFront=false;choose(1);assert(!g_lobbyRole && !g_storyStarting);
+    g_storyFront=true;choose(2);started();
     assert(g_lobbyRole==2 && !strcmp(g_lobbyJoinId,"wait"));
-    strcpy_s(g_relayRole,"join"); pendingLobby=1234;
-    choose(u8"Играть");assert(travel.empty()&&command.empty());
-    choose(u8"Принять приглашение");assert(command=="accept 1234");
-    command.clear();choose(u8"Выйти из лобби");choose(u8"Создать закрытое лобби");started();
+    strcpy_s(g_relayRole,"join");pendingLobby=1234;
+    choose(42);choose(4);assert(command.empty()&&travel.empty());
+    choose(3);assert(command=="accept 1234");
+    command.clear();choose(5);choose(1);started();
     assert(g_lobbyRole==1 && g_lobbyType==2 && g_lobbyMax==4);
     g_relayLobby=2345;strcpy_s(g_relayRole,"host");
     g_relayMemberN=1;
-    choose(u8"Пригласить через Steam");assert(command=="invite");
-    choose("Second");assert(g_hostMapStory==0);
-    choose(u8"Отмена");assert(g_hostMapStory==0);
-    choose("Second");choose(u8"Подтвердить");assert(g_hostMapStory==1 && travel.empty());
-    choose(u8"Играть");assert(travel.empty());
-    storyChapter=2;choose(u8"Играть");assert(travel.empty());
+    choose(4);assert(command=="invite");command.clear();
+    choose(4);assert(command.empty());
+    choose(13);assert(partyChoice==0);
+    choose(12);assert(g_hostMapStory==1 && partyChoice==2 && travel.empty());
+    storyChapter=2;choose(42);assert(travel.empty());
     g_relayMemberN=2;g_relayPeers=1;
-    storyChapter=2;choose(u8"Играть");
+    storyStatusAt=0;choose(42);assert(travel.empty());
+    storyStatusAt=20000;storyChapter=1;choose(42);assert(travel.empty());
+    storyChapter=2;choose(42);assert(travel.empty());
+    readyMask=3;choose(41);assert(travel.empty());choose(42);
     assert(travel=="open L02_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4");
-    g_storyFront=false;travel.clear();choose("First");choose(u8"Играть");assert(travel.empty());
-    puts("PASS: entry, private lobby, explicit invite and acceptance, guest restrictions, chapter gating");
+    travel.clear();choose(42);assert(travel.empty());
+    g_relayLobby=3456;choose(42);assert(travel.empty());
+    choose(8);assert(command=="metrics on");
+    choose(9);assert(command=="metrics off");
+    choose(61);assert(command=="metrics off");partyIds[1]=30;
+    choose(61);assert(command=="metrics off");choose(61);assert(command=="kick 1 30");
+    choose(101);assert(partyChoice==1 && selectedLevel==0);
+    choose(10);assert(partyChoice==0);
+    choose(12);storyChapter=2;g_relayMemberN=1;g_relayPeers=0;readyMask=1;
+    choose(42);assert(!travel.empty() && StoryLaunchGuestCount()==0);
+    puts("PASS: native Scaleform commands, private lobby, invitations, guest isolation, launch gating");
 }
 '''
 
@@ -81,7 +75,6 @@ if __name__=='__main__':
     inc=Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve()/'src/proxy_dinput8'
     vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat')
     with tempfile.TemporaryDirectory() as d:
-        (Path(d)/'friends.txt').write_text('123|TestGuest\n',encoding='ascii')
         (Path(d)/'panel.cpp').write_text(STUB,encoding='utf8')
         subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc /I"{inc}" panel.cpp',cwd=d,shell=True,check=True)
         subprocess.run([Path(d)/'panel.exe'],cwd=d,check=True,timeout=10)

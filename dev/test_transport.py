@@ -95,7 +95,7 @@ def test(root, tmp):
         shutil.copyfile(build/exe.name,exe)
         shutil.copyfile(mock,d/'steam_api.dll')
         env = dict(os.environ,TEMP=str(tmp),TMP=str(tmp),FOC_MOCK_STEAMID=str(ident))
-        env['FOC_MOCK_REJECT_FIRST_GO']='1'
+        if name=='host':env['FOC_MOCK_REJECT_FIRST_GO']='1'
         processes.append(subprocess.Popen([exe,*args],cwd=d,env=env,creationflags=subprocess.CREATE_NO_WINDOW))
         return d
     try:
@@ -113,6 +113,13 @@ def test(root, tmp):
                 write(host,'mission.cmd',bad)
                 state = wait(host,lambda s:not (host/'mission.cmd').exists() and 'go' in s)
                 assert not state['go'] and state['gamePort']=='0'
+            write(host,'chapter.cmd',lobby+' 1')
+            wait(guest,lambda s:s.get('chapter')=='1')
+            write(host,'mission.cmd',f'{lobby} 1 7000 L01_Early')
+            wait(host,lambda s:not (host/'mission.cmd').exists())
+            assert not status(host)['go'] and not status(guest)['go']
+            write(guest,'relay.cmd','ready 1')
+            wait(host,lambda s:s.get('readyMask')=='3')
             for seq,sock in enumerate((server,second),1):
                 mapname = 'L0%d_Test'%seq
                 gameport = sock.getsockname()[1]
@@ -148,7 +155,15 @@ def test(root, tmp):
             for relay in (host,guest,late):
                 stats = status(relay)
                 assert stats['steamGameDrops']=='0' and stats['localGameDrops']=='0',stats
-            print('PASS: mock lobby, rejection/retry, stale commands, two maps, UDP, late join, departures')
+            solo = start('solo',76561198000001004,'host','0','4','Story','-','private')
+            lobby = wait(solo,lambda s:int(s.get('lobby',0))>0)['lobby']
+            write(solo,'chapter.cmd',lobby+' 1')
+            wait(solo,lambda s:s.get('readyMask')=='1' and s.get('peers')=='0')
+            write(solo,'mission.cmd',f'{lobby} 1 {server.getsockname()[1]} L01_Solo')
+            wait(solo,lambda s:s.get('go')=='1|L01_Solo')
+            write(solo,'relay.cmd','quit')
+            assert processes[-1].wait(timeout=8)==0
+            print('PASS: solo launch, unready rejection, retry, stale commands, two maps, UDP, late join, departures')
     finally:
         for p in processes:
             if p.poll() is None:

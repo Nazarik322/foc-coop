@@ -18,113 +18,180 @@ static void BeginStoryParty(bool host) {
     if (worker) CloseHandle(worker);
     else InterlockedExchange(&g_storyStarting,0);
 }
-static void DrawSteamEntry(ImGuiIO& io) {
-    float s=io.DisplaySize.y/800.f;
-    if (s<0.92f) s=0.92f;
-    io.FontGlobalScale=s;
-    ImGui::SetNextWindowPos(ImVec2(20*s,io.DisplaySize.y-32*s),ImGuiCond_Always,ImVec2(0,1));
-    ImGui::SetNextWindowBgAlpha(.9f);
-    ImGui::Begin("##storyEntry",nullptr,ImGuiWindowFlags_NoDecoration|ImGuiWindowFlags_AlwaysAutoResize|
-                 ImGuiWindowFlags_NoSavedSettings|ImGuiWindowFlags_NoFocusOnAppearing);
-    if (UiButton(pendingLobby && g_lobbyRole==2 ? Tr("Co-op / Invite",u8"Кооператив / Войти") : Tr("Co-op",u8"Кооператив"),ImVec2(225*s,42*s))) {
-        g_menuOpen=1; ClipCursor(nullptr);
-    }
-    ImGui::TextDisabled("FoC Co-op  " FOC_VERSION);
-    ImGui::End();
-}
-static void PreviewChapter() {
+static int partyChoice=0, selectedLevel=-1, expectedMembers=0, failedSlots=0;
+static unsigned long long launchIds[4], kickTarget;
+static DWORD kickAt;
+static int kickSlot;
+static int StoryLaunchGuestCount(){return storyPlayLobby && g_lobbyRole==1 ? expectedMembers : 0;}
+static void PreviewChapter(bool force=false) {
     static DWORD last=0;
-    if (storyChapter==g_hostMapStory+1 || GetTickCount()-last<750) return;
+    if (!force && GetTickCount()-last<750) return;
     last=GetTickCount();
     wchar_t dir[MAX_PATH], file[MAX_PATH], tmp[MAX_PATH]; RelayDir(dir);
     if (_snwprintf_s(file,_TRUNCATE,L"%s\\chapter.cmd",dir)<0 ||
         _snwprintf_s(tmp,_TRUNCATE,L"%s.tmp",file)<0) return;
     FILE* f=nullptr;
     if (_wfopen_s(&f,tmp,L"w")) return;
-    bool ok=fprintf(f,"%llu %d\n",g_relayLobby,g_hostMapStory+1)>0;
+    bool ok=fprintf(f,"%llu %d %d\n",g_relayLobby,partyChoice,selectedLevel)>0;
     if (fclose(f) || !ok || !MoveFileExW(tmp,file,MOVEFILE_REPLACE_EXISTING)) DeleteFileW(tmp);
 }
-static void DrawSteamParty() {
-    static DWORD launchAt=0, inviteAt=0;
-    static unsigned long long session=0;
-    static int candidate=-1, confirmed=-1;
-    if (session!=g_relayLobby || !g_lobbyRole) {
-        session=g_relayLobby; candidate=confirmed=-1; launchAt=inviteAt=0;
+
+// No screen coordinates or simulated input. The private movie method returns a
+// number from a fixed command set; it cannot provide console text or map paths.
+static unsigned long long partySession=0;
+static DWORD partyLaunch=0, partyInvite=0;
+static int PartyState(DWORD now) {
+    if (!g_lobbyRole || partySession!=g_relayLobby) {
+        partyChoice=0; selectedLevel=-1; kickTarget=0; partyLaunch=partyInvite=0; partySession=g_relayLobby;
     }
-    ImGui::TextColored(ImVec4(.4f,1.f,1.f,1.f),"%s",Tr(u8"Campaign  2–4 players",u8"Кампания  2–4 игрока"));
-    ImGui::SameLine();
-    if (UiButton(g_langRu?"EN":"RU")) g_langRu=!g_langRu;
-    ImGui::Separator();
-    if (g_storyStarting) ImGui::TextUnformatted(Tr("Connecting to Steam...",u8"Подключение к Steam..."));
-    else if (!g_lobbyRole) {
-        if (UiButton(Tr("Create private lobby",u8"Создать закрытое лобби"),ImVec2(-1,0))) BeginStoryParty(true);
-        if (UiButton(Tr("Receive Steam invite",u8"Получить приглашение Steam"),ImVec2(-1,0))) BeginStoryParty(false);
-        if (g_relayState[0]) ImGui::TextWrapped("Steam: %s",StateText(g_relayState));
-    } else {
-        const bool host=g_lobbyRole==1;
-        const DWORD now=GetTickCount();
-        const bool live=StoryRelayLive() && now-storyStatusAt<4000 && !strcmp(g_relayRole,host?"host":"join");
-        ImGui::TextWrapped("Steam: %s",live?StateText(g_relayState):Tr("Waiting for status...",u8"Ожидание данных..."));
-        if (live && session) {
-            const bool edit=host && g_storyFront && !g_relayGo[0] && (!launchAt || now-launchAt>30000);
-            const float line=ImGui::GetTextLineHeightWithSpacing();
-            ImGui::BeginChild("##chapters",ImVec2(line*13,line*15),true);
-            ImGui::TextUnformatted(Tr("Chapters",u8"Главы"));
-            for (int i=0;i<(int)_countof(kChapters);++i)
-                if (ImGui::Selectable(kChapters[i].title,storyChapter==i+1) && edit) candidate=i;
-            ImGui::EndChild();
-            ImGui::SameLine();
-            ImGui::BeginChild("##squad",ImVec2(0,line*15),true);
-            ImGui::Text("%s  %d / 4",Tr("Squad",u8"Отряд"),g_relayMemberN);
-            for (int i=0;i<4;i++) {
-                ImGui::PushID(i);
-                if (i<g_relayMemberN) ImGui::TextWrapped("%s%s",i?"":Tr("Host: ",u8"Хост: "),g_relayMembers[i]);
-                else if (host && g_relayMemberN>0) {
-                    if (UiButton(Tr("Invite via Steam",u8"Пригласить через Steam"),ImVec2(-1,0)) && (!inviteAt || now-inviteAt>1500)) {
-                        RelayCommand("invite"); inviteAt=now;
-                    }
-                } else ImGui::TextDisabled(Tr("Open slot",u8"Свободное место"));
-                ImGui::PopID();
-            }
-            if (inviteAt && now-inviteAt<10000)
-                ImGui::TextWrapped("%s",Tr("If no dialog opens, check Steam Overlay.",u8"Если окно не появилось, проверьте оверлей Steam."));
-            ImGui::Separator();
-            if (storyChapter>0 && storyChapter<=(int)_countof(kChapters))
-                ImGui::TextWrapped("%s: %s",Tr("Selected",u8"Выбрано"),kChapters[storyChapter-1].title);
-            if (edit && candidate>=0) {
-                ImGui::TextWrapped("%s %s?",Tr("Select",u8"Выбрать"),kChapters[candidate].title);
-                if (UiButton(Tr("Confirm",u8"Подтвердить"))) {
-                    confirmed=g_hostMapStory=candidate; candidate=-1;
-                }
-                ImGui::SameLine();
-                if (UiButton(Tr("Cancel",u8"Отмена"))) candidate=-1;
-            } else if (edit) {
-                if (confirmed>=0) PreviewChapter();
-                if (confirmed<0) ImGui::TextWrapped("%s",Tr("Choose a chapter",u8"Выберите главу"));
-                else if (storyChapter!=confirmed+1) ImGui::TextWrapped("%s",Tr("Syncing chapter...",u8"Синхронизация главы..."));
-                else if (g_relayPeers<1 || g_relayMemberN!=g_relayPeers+1 || g_relayMemberN>4)
-                    ImGui::TextWrapped("%s",Tr("Waiting for friends",u8"Ждём подключения друзей"));
-                else if (UiButton(Tr("Play",u8"Играть"),ImVec2(-1,0))) {
-                    const MapEntry& m=kChapters[confirmed];
-                    char cmd[256];
-                    sprintf_s(cmd,"open %s?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4",m.map);
-                    g_hostBoundPort=0; g_captureBind=1; g_hosting=1; g_hostMax=4;
-                    strncpy_s(g_hostTitle,m.title,_TRUNCATE); strcpy_s(g_hostModeName,"Story");
-                    storyPlayLobby=session; launchAt=now; g_menuOpen=0; QueueCommand(cmd);
-                }
-            } else if (!host) ImGui::TextWrapped("%s",Tr("You will join when the host starts.",u8"Когда хост начнёт главу, вы подключитесь автоматически."));
-            else if (g_storyFront) ImGui::TextUnformatted(Tr("Loading...",u8"Загрузка..."));
-            ImGui::EndChild();
-        } else if (live && !host) {
-            if (pendingLobby) {
-                ImGui::TextWrapped(Tr("Invite from %s",u8"Приглашение от %s"),pendingName);
-                if (UiButton(Tr("Accept invite",u8"Принять приглашение"))) {
-                    char cmd[64]; sprintf_s(cmd,"accept %llu",pendingLobby);
-                    RelayCommand(cmd); pendingLobby=0;
-                }
-            } else ImGui::TextWrapped("%s",Tr("Wait for the host. Accept here or in Steam.",u8"Ждите приглашения от хоста. Примите его здесь или в Steam."));
-        }
-        if (g_storyFront && UiButton(Tr("Leave lobby",u8"Выйти из лобби"))) LobbyLeave();
-    }
-    if (UiButton(Tr("Back",u8"Назад"))) g_menuOpen=0;
+    if (g_storyStarting) return 3;
+    if (!g_lobbyRole && failedSlots) return 8;
+    if (!g_lobbyRole) return g_relayState[0] && strncmp(g_relayState,"stopped",7) ? 4 : 0;
+    if (!StoryRelayLive() || now-storyStatusAt>=4000 || strcmp(g_relayRole,g_lobbyRole==1?"host":"join")) return 3;
+    if (g_lobbyRole==2) return g_relayLobby ? 2 : 7;
+    if (!g_relayLobby) return 3;
+    if (partyLaunch && now-partyLaunch<30000) return 5;
+    if (storyChapter!=partyChoice || (partyChoice && selectedLevel!=partyDifficulty)) PreviewChapter();
+    return 1;
 }
+static void PartyAction(int command,DWORD now) {
+    if (!g_storyFront || !command) return;
+    int state=PartyState(now);
+    Log("partyui: action=%d state=%d members=%d chapter=%d",command,state,g_relayMemberN,storyChapter);
+    if (state==0 || state==4 || state==8) {
+        if (command==1 || command==2) failedSlots=0;
+        if (command==1 || command==2) BeginStoryParty(command==1);
+        return;
+    }
+    if (command==5 && !g_storyStarting && g_lobbyRole && state!=5) { LobbyLeave(); return; }
+    if (state==7 && command==3 && pendingLobby) {
+        char cmd[64]; sprintf_s(cmd,"accept %llu",pendingLobby);
+        RelayCommand(cmd); pendingLobby=0; return;
+    }
+    if ((state==1 || state==2) && (command==8 || command==9)) {
+        RelayCommand(command==8?"metrics on":"metrics off"); return;
+    }
+    if (state==2 && (command==6 || command==7) && storyChapter && !g_relayGo[0]){
+        RelayCommand(command==6?"ready 1":"ready 0"); return;
+    }
+    if (state!=1 || !partySession || g_relayGo[0]) return;
+    if (command==4 && g_relayMemberN>0 && g_relayMemberN<4 && (!partyInvite || now-partyInvite>1500)) {
+        RelayCommand("invite"); partyInvite=now; return;
+    }
+    if (command>=61 && command<=63) {
+        int i=command-60;
+        if (i>=g_relayMemberN || !partyIds[i])return;
+        if(kickSlot==i && kickTarget==partyIds[i] && now-kickAt<4500) {
+            char k[72]; sprintf_s(k,"kick %d %llu",i,kickTarget); RelayCommand(k); kickTarget=0;
+        } else {kickSlot=i; kickTarget=partyIds[i]; kickAt=now;}
+        return;
+    }
+    if (command==10){partyChoice=0;selectedLevel=-1;PreviewChapter(true);return;}
+    int level=-1;
+    if (command>=101 && command<=173) {
+        level=(command-101)/20;
+        command=11+(command-101)%20;
+    }
+    if (command>=11 && command<=10+(int)_countof(kChapters)) {
+        selectedLevel=level;
+        partyChoice=command-10; g_hostMapStory=partyChoice-1; PreviewChapter(true); return;
+    }
+    if (!partyChoice || command!=40+partyChoice || storyChapter!=partyChoice ||
+        g_relayMemberN<1 || g_relayMemberN!=g_relayPeers+1 || g_relayMemberN>4 ||
+        readyMask!=(1<<g_relayMemberN)-1 || selectedLevel!=partyDifficulty || selfSlot!=0) return;
+    expectedMembers=g_relayMemberN-1; memcpy(launchIds,partyIds,sizeof(launchIds));
+    const MapEntry& m=kChapters[partyChoice-1];
+    char cmd[256]; sprintf_s(cmd,"open %s?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4",m.map);
+    g_hostBoundPort=0; g_captureBind=1; g_hosting=1; g_hostMax=4;
+    strncpy_s(g_hostTitle,m.title,_TRUNCATE); strcpy_s(g_hostModeName,"Story");
+    storyPlayLobby=partySession; partyLaunch=now;
+    QueueCommand(cmd);
+}
+#ifndef FOC_PARTY_TEST
+// Same Build 12831 number-only ASValue ABI as ShowChapterHud. Never return an
+// engine-owned FString. A nonmatching or unloaded movie must not issue actions.
+static int PollPartyMovie(BYTE* movie,int state,int slot) {
+    BYTE* base=(BYTE*)GetModuleHandleW(nullptr);
+    if (!IsObjFast(movie) || KindOf(movie)!=K_MENU_MOVIE || !*(DWORD*)(movie+0x30) ||
+        !*(DWORD*)(base+(0x1a0f728-0x400000))) return -1;
+    static wchar_t method[]=L"_global.fcSteam";
+    DWORD fstr[3]={(DWORD)(UINT_PTR)method,_countof(method),_countof(method)};
+    struct Number { DWORD type,unused; float value; DWORD empty[3]; };
+    static_assert(sizeof(Number)==24,"ASValue layout");
+    Number args[30]={}, result={};
+    for (auto& x:args) x.type=2;
+    args[0].value=(float)state; args[1].value=(float)g_relayMemberN;
+    args[2].value=(float)storyChapter; args[3].value=pendingLobby?1.f:0.f;
+    args[4].value=(float)slot;
+    wchar_t name[65]={};
+    if (slot<g_relayMemberN && (state==1 || state==2))
+        MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,g_relayMembers[slot],-1,name,_countof(name));
+    for (int i=0;i<16 && name[i];i++) {
+        if (i==15 && name[i]>=0xd800 && name[i]<=0xdbff) break;
+        args[i+5].value=(float)name[i];
+    }
+    args[21].value=(float)((readyMask>>slot)&1);
+    args[22].value=(float)partyPing[slot];
+    args[23].value=(selfSlot>0 && selfSlot<4 && (readyMask&(1<<selfSlot)))?1.f:0.f;
+    args[24].value=(float)partyMetrics;
+    args[25].value=(float)((kickTarget && GetTickCount()-kickAt<4500)?kickSlot:0);
+    args[26].value=(float)failedSlots;
+    args[27].value=(float)partyDifficulty;
+    args[28].value=(g_relayMemberN>=1 && g_relayMemberN<=4 && readyMask==(1<<g_relayMemberN)-1 && g_relayPeers==g_relayMemberN-1 && partyChoice==storyChapter && selectedLevel==partyDifficulty)?1.f:0.f;
+    args[29].value=(float)((loadedMask>>slot)&1);
+    DWORD arr[3]={(DWORD)(UINT_PTR)args,_countof(args),_countof(args)};
+    CallThis3(base+(0x452ed0-0x400000),movie,(DWORD)(UINT_PTR)&result,(DWORD)(UINT_PTR)fstr,(DWORD)(UINT_PTR)arr);
+    if ((result.type&255)!=2 || !(result.value>=4100.f && result.value<=4273.f) || result.value!=(int)result.value) return -1;
+    return (int)result.value-4100;
+}
+static void TickPartyUI(const TickObjs& t) {
+    static DWORD poll=0, readAt=0, diagnostic=0;
+    static int slot=0;
+    static bool connected=false, failed=false;
+    DWORD now=GetTickCount();
+    if (!g_storyStarting && g_lobbyRole && now-readAt>=500) { readAt=now; ReadRelayStatus(); }
+    if (g_loadFailed && storyPlayLobby && g_lobbyRole==1) {
+        failedSlots=0;
+        for(int i=1;i<=expectedMembers && i<4;i++){
+            int found=0;
+            for(int j=1;j<g_relayMemberN && j<4;j++) if(partyIds[j]==launchIds[i] && (loadedMask&(1<<j)))found=1;
+            if(!found)failedSlots|=1<<i;
+        }
+        if(!failedSlots)failedSlots=1;
+        Log("partyui: timeout missingMask=%d",failedSlots);
+        LobbyLeave(); InterlockedExchange(&g_loadFailed,0);
+    }
+    if (!g_storyFront) {
+        static DWORD netAt=0;
+        if(g_lobbyRole && now-netAt>=5000) {
+            netAt=now;
+            Log("partyui: game role=%d udpPoll=%ld udpReceived=%ld udpErrors=%ld players=%d loadedMask=%d wait=%ld",
+              g_lobbyRole,g_recvfromCalls,g_recvfromOk,g_recvfromErr,t.npc,loadedMask,g_waitingGuest);
+        }
+        connected=false;
+        static DWORD sentAt=0;
+        if (g_lobbyRole==2 && StoryGuestLoaded() && g_relayGo[0] && now-sentAt>1500) {
+            int seq=atoi(g_relayGo);
+            if(seq>0){char c[64];sprintf_s(c,"metrics loaded %d",seq);RelayCommand(c);sentAt=now;}
+        }
+        return;
+    }
+    if (failed || now-poll<150) return;
+    poll=now;
+    int state=PartyState(now);
+    __try {
+        for (int i=t.nmovies-1;i>=0;i--) {
+            int cmd=PollPartyMovie(t.movies[i],state,slot);
+            if (cmd<0) continue;
+            if (!connected) Log("partyui: Scaleform linked version=" FOC_VERSION);
+            connected=true; slot=(slot+1)%4;
+            PartyAction(cmd,now); return;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) {
+        failed=true; Log("partyui: invoke disabled after exception %08lx",GetExceptionCode()); return;
+    }
+    if (connected) Log("partyui: panel closed");
+    connected=false;
+    if (now-diagnostic>=15000) { diagnostic=now; Log("partyui: waiting for panel movies=%d",t.nmovies); }
+}
+#endif
