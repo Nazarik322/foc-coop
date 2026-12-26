@@ -1,0 +1,46 @@
+name: FoC Logs for 1.0.3 Dev
+on:
+  push:
+    branches: [dev/lobby-diagnostics]
+    paths: [dev/FoCLogs.cs, .github/workflows/diagnostics.yml]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify offline ZIP export
+        shell: pwsh
+        run: |
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:FoCLogs.exe dev\FoCLogs.cs
+          if ($LASTEXITCODE) { throw 'Compilation failed' }
+          $test = Start-Process -FilePath "$PWD\FoCLogs.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+          if ($test.ExitCode) { throw "Self-test failed $($test.ExitCode)" }
+          $hash = (Get-FileHash FoCLogs.exe).Hash.ToLowerInvariant()
+          "$hash  FoCLogs.exe" | Set-Content FoCLogs.exe.sha256 -Encoding ascii
+          Write-Host "Verified FoCLogs.exe $hash"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: foc-logs
+          path: FoCLogs.exe*
+          if-no-files-found: error
+  attach:
+    needs: check
+    if: github.repository == 'Nazarik322/foc-coop' && github.event.head_commit.message == 'Attach session diagnostics to 1.0.3 Dev'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: foc-logs
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check FoCLogs.exe.sha256
+          gh release upload coop-v1.0.3-dev FoCLogs.exe FoCLogs.exe.sha256 --repo "$GITHUB_REPOSITORY"
