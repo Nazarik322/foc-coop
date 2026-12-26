@@ -38,7 +38,7 @@ static bool IsObjFast(const void* p) {
 static BYTE KindOf(BYTE* o) { return g_kindById[*(unsigned*)(o + 0x14) & 0x1fff]; }
 
 static BYTE ClassKind(const char* n) {
-    if (!strcmp(n,"HmMoviePlayer")) return K_MENU_MOVIE;
+    if (!strcmp(n,"TnMoviePlayer") || !strcmp(n,"HmMoviePlayer") || !strcmp(n,"GFxMoviePlayer")) return K_MENU_MOVIE;
     size_t L = strlen(n);
     if (!strncmp(n, "TnPlayerController", 18)) return K_PC;
     if (!strncmp(n, "TnPlayerPawn", 12)) return K_PAWN;
@@ -62,6 +62,8 @@ static void RegisterClassObj(BYTE* cls) {
     if (!ObjNameStr(cls, nm, sizeof(nm))) return;
     g_classObjById[own + 1] = cls; g_classNameById[own + 1] = NameIdxOf(cls);
     g_kindById[own + 1] = ClassKind(nm);
+    if (strstr(nm,"MoviePlayer") || strstr(nm,"GFxMovie"))
+        Log("partyui: class=%s accepted=%d",nm,g_kindById[own+1]==K_MENU_MOVIE);
 }
 
 static void TickCollect(TArr* go, TickObjs& t) {
@@ -73,7 +75,13 @@ static void TickCollect(TArr* go, TickObjs& t) {
         if (cid == 3) { RegisterClassObj(obj); continue; }
         BYTE k = g_kindById[cid];
         if (!k) continue;
-        if (k != K_UWORLD && !(*(unsigned*)(obj + 4) & 0x3fff)) continue;   // name number 0: Default__ objects, archetypes
+        // A named movie can have instance number zero. Filter templates by name instead.
+        if (k == K_MENU_MOVIE) {
+            if (t.nmovies>=16 || !IsObjFast(obj) || !*(DWORD*)(obj+0x30)) continue;
+            char label[128]={};
+            if (!ObjNameStr(obj,label,sizeof(label)) || !label[0] || !strncmp(label,"Default__",9)) continue;
+        }
+        if (k != K_MENU_MOVIE && k != K_UWORLD && !(*(unsigned*)(obj + 4) & 0x3fff)) continue;   // name number 0: Default__ objects, archetypes
         switch (k) {
         case K_MENU_MOVIE: if (t.nmovies<16) t.movies[t.nmovies++]=obj; break;
         case K_PC: if (t.npc < 16) t.pc[t.npc++] = obj; break;

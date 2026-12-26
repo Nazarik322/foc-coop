@@ -1,4 +1,4 @@
-"""Exercise the actual 1.0.4 Scaleform action bytes with a simulated Steam peer.
+"""Exercise the actual 1.0.5 Scaleform action bytes with a simulated Steam peer.
 
 Requires the local source movie used by native_panel. No game or Steam launch.
 """

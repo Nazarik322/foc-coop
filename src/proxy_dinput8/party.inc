@@ -110,10 +110,13 @@ static void PartyAction(int command,DWORD now) {
 #ifndef FOC_PARTY_TEST
 // Same Build 12831 number-only ASValue ABI as ShowChapterHud. Never return an
 // engine-owned FString. A nonmatching or unloaded movie must not issue actions.
-static int PollPartyMovie(BYTE* movie,int state,int slot) {
+static int PollPartyMovie(BYTE* movie,int state,int slot,bool report) {
     BYTE* base=(BYTE*)GetModuleHandleW(nullptr);
     if (!IsObjFast(movie) || KindOf(movie)!=K_MENU_MOVIE || !*(DWORD*)(movie+0x30) ||
         !*(DWORD*)(base+(0x1a0f728-0x400000))) return -1;
+    char cn[80]={};
+    ClassNameOf(movie,cn,sizeof(cn));
+    if (ClassKind(cn)!=K_MENU_MOVIE) return -1;
     static wchar_t method[]=L"_global.fcSteam";
     DWORD fstr[3]={(DWORD)(UINT_PTR)method,_countof(method),_countof(method)};
     struct Number { DWORD type,unused; float value; DWORD empty[3]; };
@@ -141,6 +144,7 @@ static int PollPartyMovie(BYTE* movie,int state,int slot) {
     args[29].value=(float)((loadedMask>>slot)&1);
     DWORD arr[3]={(DWORD)(UINT_PTR)args,_countof(args),_countof(args)};
     CallThis3(base+(0x452ed0-0x400000),movie,(DWORD)(UINT_PTR)&result,(DWORD)(UINT_PTR)fstr,(DWORD)(UINT_PTR)arr);
+    if (report) Log("partyui: class=%s replyType=%u",cn,result.type&255);
     if ((result.type&255)!=2 || !(result.value>=4100.f && result.value<=4273.f) || result.value!=(int)result.value) return -1;
     return (int)result.value-4100;
 }
@@ -181,7 +185,7 @@ static void TickPartyUI(const TickObjs& t) {
     int state=PartyState(now);
     __try {
         for (int i=t.nmovies-1;i>=0;i--) {
-            int cmd=PollPartyMovie(t.movies[i],state,slot);
+            int cmd=PollPartyMovie(t.movies[i],state,slot,now-diagnostic>=15000);
             if (cmd<0) continue;
             if (!connected) Log("partyui: Scaleform linked version=" FOC_VERSION);
             connected=true; slot=(slot+1)%4;

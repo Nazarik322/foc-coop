@@ -74,6 +74,15 @@ int main(){
 if __name__=='__main__':
     inc=Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve()/'src/proxy_dinput8'
     vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat')
+    code=(inc/'gametick.inc').read_text(encoding='utf8')
+    classifier=code[code.index('enum : BYTE'):code.index('struct TickObjs')] + code[code.index('static BYTE ClassKind'):code.index('static void RegisterClassObj')]
+    checks="""assert(ClassKind("TnMoviePlayer")==K_MENU_MOVIE);
+    assert(ClassKind("HmMoviePlayer")==K_MENU_MOVIE);
+    assert(ClassKind("GFxMoviePlayer")==K_MENU_MOVIE);
+    assert(ClassKind("SeqAct_MoviePlayer")==K_NONE);
+    assert(ClassKind("TnMoviePlayerOther")==K_NONE);"""
+    STUB=STUB.replace('int main(){',classifier+'int main(){'+checks)
+    assert checks in STUB
     with tempfile.TemporaryDirectory() as d:
         (Path(d)/'panel.cpp').write_text(STUB,encoding='utf8')
         subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc /I"{inc}" panel.cpp',cwd=d,shell=True,check=True)

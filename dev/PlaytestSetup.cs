@@ -10,15 +10,15 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyProduct("FoC Co-op 1.0.4 Dev")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyProduct("FoC Co-op 1.0.5 Dev")]
 
 sealed class PlaytestSetup : Form {
-    const string TitleText = "FoC Co-op 1.0.4 • Dev";
+    const string TitleText = "FoC Co-op 1.0.5 • Dev";
     const string GameHash = "4ffb4d0a0cd9017bf7ddd5e4e8ba6e54b0b81cab76568710662a508e4252d8df";
     const string ApiHash = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da";
     static readonly string[] Names = { "dinput8.dll", @"foc_relay\FoCRelay.exe",
-        @"foc_relay\steam_api.dll", @"foc_relay\dev-1.0.4.txt" };
+        @"foc_relay\steam_api.dll", @"foc_relay\dev-1.0.5.txt" };
     const string LegacyId = @"foc_relay\steam_appid.txt", LegacyMarker = @"foc_relay\playtest-1.0.2.txt";
     const string Dev103Marker = @"foc_relay\dev-1.0.3.txt";
     TextBox folder = new TextBox();
@@ -36,23 +36,23 @@ sealed class PlaytestSetup : Form {
             using (var ms=new MemoryStream()) { stream.CopyTo(ms); files[i]=ms.ToArray(); }
         }
         Check(Hash(files[2])==ApiHash,"Неверная библиотека Steam.");
-        var manifest=new StringBuilder("FoC Co-op Dev 1.0.4\n");
+        var manifest=new StringBuilder("FoC Co-op Dev 1.0.5\n");
         for(int i=0;i<3;i++) manifest.Append(Hash(files[i])).Append("  ").Append(Names[i]).Append('\n');
         files[3]=Encoding.ASCII.GetBytes(manifest.ToString());
         return files;
     }
     // Compare every file against the original manifest. Never use paths supplied by the file.
-    static byte[][] Legacy(string[] old,bool dev103) {
+    static byte[][] Legacy(string[] old,bool dev103,bool dev104) {
         var data=new byte[old.Length][];
         int marker=old.Length-1;
-        var manifest=new StringBuilder(dev103?"FoC Co-op Dev 1.0.3\n":"FoC Co-op Playtest 1.0.2\n");
+        var manifest=new StringBuilder(dev104?"FoC Co-op Dev 1.0.4\n":dev103?"FoC Co-op Dev 1.0.3\n":"FoC Co-op Playtest 1.0.2\n");
         for(int i=0;i<marker;i++) {
             Check(File.Exists(old[i]) && new FileInfo(old[i]).Length<=16777216,"Неполная установка предыдущей версии.");
             data[i]=File.ReadAllBytes(old[i]);
             manifest.Append(Hash(data[i])).Append("  ").Append(i==3?LegacyId:Names[i]).Append('\n');
         }
         data[marker]=Encoding.ASCII.GetBytes(manifest.ToString());
-        Check(Hash(data[2])==ApiHash && (dev103 || Encoding.ASCII.GetString(data[3])=="480") && Same(old[marker],data[marker]),
+        Check(Hash(data[2])==ApiHash && (dev104 || dev103 || Encoding.ASCII.GetString(data[3])=="480") && Same(old[marker],data[marker]),
             "Файлы предыдущей версии изменены. Установка отменена.");
         return data;
     }
@@ -96,6 +96,7 @@ sealed class PlaytestSetup : Form {
         readonly string[] active=new string[3], saved=new string[3], original=new string[3], temp=new string[3];
         readonly string[] previous=new string[3], retired=new string[3], before=new string[3], after=new string[3];
         readonly bool undo, enabled, inherit;
+        readonly string[] inheritedHash=new string[3];
         int swapped, inherited;
         static string Digest(string path) {
             NoLink(path);
@@ -107,7 +108,7 @@ sealed class PlaytestSetup : Form {
             Check(!Directory.Exists(path),"Ожидался файл: "+path);
             return File.Exists(path);
         }
-        public MenuMigration(string bin,string stage,bool uninstall,bool owned,bool upgrade103) {
+        public MenuMigration(string bin,string stage,bool uninstall,bool owned,bool upgrade103,bool upgrade104) {
             undo=uninstall;
             string game=Directory.GetParent(Path.GetFullPath(bin).TrimEnd('\\','/')).FullName;
             string trans=Path.Combine(game,"TransGame"), cooked=Path.Combine(trans,"CookedPC");
@@ -116,8 +117,9 @@ sealed class PlaytestSetup : Form {
             for(int i=0;i<3;i++) {
                 active[i]=Path.Combine(cooked,files[i]);
                 original[i]=active[i]+(i==0?".foc-preview02.original":".foc-ui061.original");
-                saved[i]=active[i]+".foc-dev104.previous";
-                previous[i]=active[i]+".foc-dev103.previous";
+                saved[i]=active[i]+".foc-dev105.previous";
+                previous[i]=active[i]+(upgrade104?".foc-dev104.previous":".foc-dev103.previous");
+                Check(!Exists(active[i]+(upgrade104?".foc-dev103.previous":".foc-dev104.previous")),"Конфликт резервных копий.");
                 temp[i]=Path.Combine(stage,"menu"+i);
                 retired[i]=Path.Combine(stage,"stock"+i);
                 if (Exists(saved[i])) backups++;
@@ -125,30 +127,31 @@ sealed class PlaytestSetup : Form {
                 Check(Exists(active[i]),"Отсутствует "+files[i]+". Проверьте целостность игры в Steam.");
                 before[i]=Digest(active[i]);
             }
-            Check(backups==(owned?3:0),"Неполный комплект файлов восстановления 1.0.4.");
-            Check(earlier==0 || (upgrade103 && earlier==3),"Неполный или посторонний комплект восстановления 1.0.3.");
+            Check(backups==(owned?3:0),"Неполный комплект файлов восстановления 1.0.5.");
+            Check(upgrade104?earlier==3:earlier==0 || (upgrade103 && earlier==3),"Неполный или посторонний комплект восстановления 1.0.3.");
             inherit=earlier==3;
             for(int i=0;i<3;i++) {
-                if (owned) {
-                    Check(new FileInfo(active[i]).Length<134217728 && PartyPatch.Matches(File.ReadAllBytes(active[i]),i),
+                if (owned || upgrade104) {
+                    Check(new FileInfo(active[i]).Length<134217728 && PartyPatch.Matches(File.ReadAllBytes(active[i]),i,upgrade104),
                           "Изменено меню "+files[i]+". Отмена без перезаписи.");
-                    after[i]=Digest(saved[i]);
+                    after[i]=Digest(upgrade104?previous[i]:saved[i]);
                 }
-                string h=owned?after[i]:before[i];
+                string h=(owned || upgrade104)?after[i]:before[i];
                 if (h==stock[i]) clean++;
                 if (h==party[i]) legacy++;
-                if (inherit) Check(Digest(previous[i])==party[i],"Повреждена копия меню 0.6.6.");
+                if (inherit && !upgrade104) Check(Digest(previous[i])==party[i],"Повреждена копия меню 0.6.6.");
             }
-            Check(clean==3 || (legacy==3 && !inherit),"Неизвестный набор файлов меню. Проверьте целостность игры в Steam.");
-            if (!owned && (legacy==3 || inherit))
+            Check(clean==3 || (legacy==3 && (!inherit || upgrade104)),"Неизвестный набор файлов меню. Проверьте целостность игры в Steam.");
+            if (!owned && (legacy==3 || (inherit && !upgrade104)))
                 for(int i=0;i<3;i++) Check(Digest(original[i])==stock[i],"Неверный оригинал "+files[i]);
+            for(int i=0;i<3;i++) inheritedHash[i]=upgrade104?after[i]:party[i];
             enabled=undo || !owned;
         }
         public void Run() {
             if (!enabled) return;
             // Prepare the full set before changing any of the active menu files.
             if (!undo) for(int i=0;i<3;i++) {
-                string source=before[i]==stock[i]?active[i]:original[i];
+                string source=before[i]==stock[i]?active[i]:(inherit && inheritedHash[i]==stock[i]?previous[i]:original[i]);
                 byte[] bytes=File.ReadAllBytes(source);
                 Check(Hash(bytes)==stock[i],"Оригинал изменился при установке.");
                 byte[] next=PartyPatch.Build(bytes,i);
@@ -158,7 +161,7 @@ sealed class PlaytestSetup : Form {
             for(int i=0;i<3;i++) {
                 if (inherit) {
                     File.Move(previous[i],saved[i]); inherited++;
-                    Check(Digest(saved[i])==party[i],"Резервная копия изменилась во время установки.");
+                    Check(Digest(saved[i])==inheritedHash[i],"Резервная копия изменилась во время установки.");
                 }
                 string src=undo?saved[i]:temp[i], backup=undo?temp[i]:(inherit?retired[i]:saved[i]);
                 Check(Digest(src)==after[i] && Digest(active[i])==before[i] && !File.Exists(backup),"Меню изменилось при установке.");
@@ -180,7 +183,7 @@ sealed class PlaytestSetup : Form {
         public void Cleanup(bool committed) {
             for(int i=0;i<3;i++) {
                 if (File.Exists(temp[i]) && (!undo || (committed && Digest(temp[i])==before[i]))) File.Delete(temp[i]);
-                if (inherit && committed && File.Exists(retired[i]) && Digest(retired[i])==stock[i]) File.Delete(retired[i]);
+                if (inherit && committed && File.Exists(retired[i]) && Digest(retired[i])==before[i]) File.Delete(retired[i]);
             }
         }
     }
@@ -193,17 +196,18 @@ sealed class PlaytestSetup : Form {
         var data=Payload();
         string[] dest=Array.ConvertAll(Names,n=>Path.Combine(bin,n));
         string id102=Path.Combine(bin,LegacyId), m102=Path.Combine(bin,LegacyMarker), m103=Path.Combine(bin,Dev103Marker);
+        string m104=Path.Combine(bin,@"foc_relay\dev-1.0.4.txt");
         foreach (string file in dest) NoLink(file);
-        foreach (string file in new[]{id102,m102,m103}) {
+        foreach (string file in new[]{id102,m102,m103,m104}) {
             NoLink(file); Check(!Directory.Exists(file),"Неожиданная папка вместо файла: "+file);
         }
         bool owned=Same(dest[3],data[3]);
-        bool dev103=File.Exists(m103), dev102=File.Exists(m102);
-        Check(!(dev102 && dev103) && (!File.Exists(id102) || dev102),"Конфликт версий в папке foc_relay.");
-        bool upgrade=dev102 || dev103;
+        bool dev104=File.Exists(m104), dev103=File.Exists(m103), dev102=File.Exists(m102);
+        Check(!(dev102 && dev103) && !(dev104 && (dev102 || dev103)) && (!File.Exists(id102) || dev102),"Конфликт версий в папке foc_relay.");
+        bool upgrade=dev102 || dev103 || dev104;
         Check(!upgrade || (!uninstall && !File.Exists(dest[3])),"Конфликт установленных версий.");
-        var old=dev103?new[]{dest[0],dest[1],dest[2],m103}:new[]{dest[0],dest[1],dest[2],id102,m102};
-        byte[][] previous=upgrade?Legacy(old,dev103):null;
+        var old=(dev103 || dev104)?new[]{dest[0],dest[1],dest[2],dev104?m104:m103}:new[]{dest[0],dest[1],dest[2],id102,m102};
+        byte[][] previous=upgrade?Legacy(old,dev103,dev104):null;
         if (!uninstall) {
             string id=Path.Combine(bin,"steam_appid.txt");
             Check(!File.Exists(id) && !Directory.Exists(id),"Обнаружен steam_appid.txt в Binaries. Проверьте установку Steam.");
@@ -216,7 +220,7 @@ sealed class PlaytestSetup : Form {
         }
         bool created=!Directory.Exists(relay), committed=false;
         string stage=Path.Combine(bin,"foc-setup-"+Guid.NewGuid().ToString("N"));
-        var menu=new MenuMigration(bin,stage,uninstall,owned,dev103);
+        var menu=new MenuMigration(bin,stage,uninstall,owned,dev103,dev104);
         var changed=new Stack<int>();
         int saved=0;
         Directory.CreateDirectory(stage);

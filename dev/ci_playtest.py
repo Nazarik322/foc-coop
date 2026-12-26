@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = 'FoCCoopSetup-1.0.4-Dev.exe'
+NAME = 'FoCCoopSetup-1.0.5-Dev.exe'
 BOOTSTRAP = 'd22f68a43733190004c2becfce11915f9a51c4180a002fbdde793211be46e801'
 API = 'fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da'
 LOCAL_VC = r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat'
@@ -54,7 +54,7 @@ def main():
         if (stage/'relay/build/mock/steam_api.dll').read_bytes() in exe:
             raise RuntimeError('Mock library in installer')
         dll=(stage/'build/dinput8.dll').read_bytes()
-        if b'1.0.4 Dev' not in dll or any(x in dll for x in [b'fakelogin',b'Spacewar',b'##storyEntry',b'SteamAppId'.decode().encode('utf-16le')]):
+        if b'1.0.5 Dev' not in dll or any(x in dll for x in [b'fakelogin',b'Spacewar',b'##storyEntry',b'SteamAppId'.decode().encode('utf-16le')]):
             raise RuntimeError('Unexpected version, old entry point or identity override')
         dest = ROOT/'dist'
         dest.mkdir(exist_ok=True)
