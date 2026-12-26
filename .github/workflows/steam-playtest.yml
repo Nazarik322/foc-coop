@@ -21,3 +21,38 @@ jobs:
         with:
           python-version: '3.13'
       - run: python dev/ci_playtest.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-dev
+          path: dist/FoCCoopSetup-1.0.3-Dev.exe*
+          if-no-files-found: error
+  release:
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.3 Dev prerelease'
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-dev
+      - name: Publish Windows Dev installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check FoCCoopSetup-1.0.3-Dev.exe.sha256
+          cat > notes.md <<'END'
+          **Предварительная сборка для Windows, Steam Build 12831. Живой тест на двух ПК ещё не проводился.**
+
+          1. Закройте игру. У всех участников должна быть одна версия. Запустите FoCCoopSetup-1.0.3-Dev.exe, проверьте найденную папку Steam или укажите её вручную.
+          2. Запустите игру из Steam. В главном меню откройте **Кооператив / Co-op**. Гость выбирает «Получить приглашение Steam», хост создаёт закрытое лобби и нажимает свободный слот.
+          3. После подключения хост выбирает главу, подтверждает её и нажимает «Играть». Для удаления мода закройте игру и выберите «Удалить мод» в этом же установщике.
+
+          **Изменения.** Убраны перезапуск через Spacewar и подмена входа. Ретранслятор проверяет AppID 213120, вход и лицензию. Добавлены выбор главы, запрос окна приглашений Steam, меню хоста по Esc и восстановление оригинального меню при обнаружении проверенного комплекта 0.6.6 с резервными копиями.
+
+          **Стенд.** Семь автоматических проверок, включая имитацию лобби на четверых. Установка и откат проверялись на временных копиях.
+
+          **В игре.** Для этой версии живых подтверждений пока нет. Открытие оверлея, приглашения, загрузка двух игроков, сюжетные события, коллизии, задержки и возврат после отключения требуют проверки. Аватары, пинг и исключение игрока пока отсутствуют. Локализация названий глав требует сверки.
+          END
+          gh release create coop-v1.0.3-dev FoCCoopSetup-1.0.3-Dev.exe FoCCoopSetup-1.0.3-Dev.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.3 Dev" --notes-file notes.md
