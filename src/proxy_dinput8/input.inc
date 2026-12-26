@@ -68,11 +68,11 @@ static BOOL WINAPI h_InGetCursorPos(LPPOINT p) {
     return o_GetCursorPos(p);
 }
 static bool InjectedVk(int vk) { return vk >= 0 && vk < 256 && (LONG)(g_inVkUntil[vk] - GetTickCount()) > 0; }
-static bool UiCursorSpoof(POINT* client) {   // overlay.inc FeedInput: the F10 menu's cursor during a test click
+static bool UiCursorSpoof(POINT* client) {   // overlay.inc FeedInput: the menu's cursor during a test click
     if ((LONG)(g_clickUntil - GetTickCount()) <= 0) return false;
     client->x = g_clickX; client->y = g_clickY; return true;
 }
-// `input uiclick <button label>` (2026-10-25): a mouse click on an F10 menu button found by its label (overlay.inc
+// `input uiclick <button label>` (2026-10-25): a mouse click on a menu button found by its label (overlay.inc
 // UiNote rects): the menu's cursor moves there for 0.9 s, the left button goes down 0.3 s later for 0.15 s.
 static bool UiFind(const char* label, float* cx, float* cy);   // overlay.inc
 static DWORD WINAPI UiClickThread(LPVOID) { Sleep(300); g_inVkUntil[VK_LBUTTON] = GetTickCount() + 150; return 0; }
@@ -83,17 +83,17 @@ static void UiClick(const char* label) {
     CreateThread(nullptr, 0, UiClickThread, nullptr, 0, nullptr);
     Log("input: uiclick '%s' at %ld,%ld", label, g_clickX, g_clickY);
 }
-static void InputStart() {   // called at the end of OverlayStart (after the GetForegroundWindow import was patched there)
+static void InputStart() {   // called at the end of OverlayStart
     o_GetAsyncKeyState = (PFN_GetKeyS)Resolve("user32.dll", "GetAsyncKeyState");
     o_GetKeyState = (PFN_GetKeyS)Resolve("user32.dll", "GetKeyState");
     o_GetFocus = (PFN_GetWnd)Resolve("user32.dll", "GetFocus");
     o_GetActiveWindow = (PFN_GetWnd)Resolve("user32.dll", "GetActiveWindow");
-    o_InFG = (PFN_GetWnd)h_GetForegroundWindow;   // chain after the menu's own hook
+    o_InFG = (PFN_GetWnd)Resolve("user32.dll", "GetForegroundWindow");
     int a = PatchIat((void*)o_GetAsyncKeyState, (void*)h_InGetAsyncKeyState);
     int b = PatchIat((void*)o_GetKeyState, (void*)h_InGetKeyState);
     int c = PatchIat((void*)o_GetFocus, (void*)h_InGetFocus);
     int d = PatchIat((void*)o_GetActiveWindow, (void*)h_InGetActiveWindow);
-    int e = PatchIat((void*)h_GetForegroundWindow, (void*)h_InGetForegroundWindow);
+    int e = o_InFG ? PatchIat((void*)o_InFG, (void*)h_InGetForegroundWindow) : 0;
     o_GetCursorPos = (PFN_GetCursorPos)Resolve("user32.dll", "GetCursorPos");
     int f = PatchIat((void*)o_GetCursorPos, (void*)h_InGetCursorPos);
     Log("input: GetCursorPos import patched=%d", f);

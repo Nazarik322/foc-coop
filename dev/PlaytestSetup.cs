@@ -10,15 +10,16 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyProduct("FoC Co-op 1.0.2 Playtest")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyProduct("FoC Co-op 1.0.3 Dev")]
 
 sealed class PlaytestSetup : Form {
-    const string TitleText = "FoC Co-op 1.0.2 • Playtest";
+    const string TitleText = "FoC Co-op 1.0.3 • Dev";
     const string GameHash = "4ffb4d0a0cd9017bf7ddd5e4e8ba6e54b0b81cab76568710662a508e4252d8df";
     const string ApiHash = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da";
     static readonly string[] Names = { "dinput8.dll", @"foc_relay\FoCRelay.exe",
-        @"foc_relay\steam_api.dll", @"foc_relay\steam_appid.txt", @"foc_relay\playtest-1.0.2.txt" };
+        @"foc_relay\steam_api.dll", @"foc_relay\dev-1.0.3.txt" };
+    const string LegacyId = @"foc_relay\steam_appid.txt", LegacyMarker = @"foc_relay\playtest-1.0.2.txt";
     TextBox folder = new TextBox();
     Label status = new Label();
     Button install = new Button(), remove = new Button();
@@ -34,11 +35,24 @@ sealed class PlaytestSetup : Form {
             using (var ms=new MemoryStream()) { stream.CopyTo(ms); files[i]=ms.ToArray(); }
         }
         Check(Hash(files[2])==ApiHash,"Неверная библиотека Steam.");
-        files[3]=Encoding.ASCII.GetBytes("480");
-        var manifest=new StringBuilder("FoC Co-op Playtest 1.0.2\n");
-        for(int i=0;i<4;i++) manifest.Append(Hash(files[i])).Append("  ").Append(Names[i]).Append('\n');
-        files[4]=Encoding.ASCII.GetBytes(manifest.ToString());
+        var manifest=new StringBuilder("FoC Co-op Dev 1.0.3\n");
+        for(int i=0;i<3;i++) manifest.Append(Hash(files[i])).Append("  ").Append(Names[i]).Append('\n');
+        files[3]=Encoding.ASCII.GetBytes(manifest.ToString());
         return files;
+    }
+    // Only migrate a complete, unmodified 1.0.2 installation. Never accept paths from disk.
+    static byte[][] Legacy(string[] old) {
+        var data=new byte[old.Length][];
+        var manifest=new StringBuilder("FoC Co-op Playtest 1.0.2\n");
+        for(int i=0;i<4;i++) {
+            Check(File.Exists(old[i]) && new FileInfo(old[i]).Length<=16777216,"Неполная установка 1.0.2.");
+            data[i]=File.ReadAllBytes(old[i]);
+            manifest.Append(Hash(data[i])).Append("  ").Append(i==3?LegacyId:Names[i]).Append('\n');
+        }
+        data[4]=Encoding.ASCII.GetBytes(manifest.ToString());
+        Check(Hash(data[2])==ApiHash && Encoding.ASCII.GetString(data[3])=="480" && Same(old[4],data[4]),
+            "Файлы 1.0.2 изменены. Установка отменена.");
+        return data;
     }
     static string Binaries(string path) {
         path=path.Trim().Trim('"');
@@ -66,6 +80,79 @@ sealed class PlaytestSetup : Form {
     static bool Same(string path,byte[] data) {
         return File.Exists(path) && new FileInfo(path).Length==data.Length && Hash(File.ReadAllBytes(path))==Hash(data);
     }
+    // Hashes of the three 0.6.6 packages and their Steam 12831 backups. No game data is embedded.
+    sealed class MenuMigration {
+        static readonly string[] files={"UI_FrontEnd_m.xxx","UI_Lobby_m.xxx","UI_Lobby_ESC_m.xxx"};
+        static readonly string[] stock={
+            "1b6f4a98771b3c45ade052a62ab7c5a45b062b1cf3e535a366df0e22a4c676b2",
+            "3bbeb74d5cf45d00221ac3701d65631fc72755a45791096597909c497b78aaf7",
+            "3ee081f04e9e50eacfe0608a8b353e8d1d50ec1cf726f79558d10c506b865446"};
+        static readonly string[] party={
+            "3e19a89077565e6098d35694e85c057dcb5272f3a502a9d5502075c16266db72",
+            "7cb38adf8fbd916c37ea0fe4a43a8b3f1e6c5bf328493a28db5bf571084ce40c",
+            "ee9a731f010ffc2d320fef856d83da6a4bf6a18e3ae06d181e043e8bd472b7df"};
+        readonly string[] active=new string[3], saved=new string[3], original=new string[3], temp=new string[3];
+        readonly bool undo, enabled;
+        int swapped;
+        static string Digest(string path) {
+            NoLink(path);
+            using (var stream=File.OpenRead(path))
+            using (var sha=SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(stream)).Replace("-","").ToLowerInvariant();
+        }
+        public MenuMigration(string bin,string stage,bool uninstall,bool owned) {
+            undo=uninstall;
+            string game=Directory.GetParent(Path.GetFullPath(bin).TrimEnd('\\','/')).FullName;
+            string trans=Path.Combine(game,"TransGame"), cooked=Path.Combine(trans,"CookedPC");
+            NoLink(trans); NoLink(cooked);
+            int backups=0, clean=0, legacy=0;
+            for(int i=0;i<3;i++) {
+                active[i]=Path.Combine(cooked,files[i]);
+                original[i]=active[i]+(i==0?".foc-preview02.original":".foc-ui061.original");
+                saved[i]=active[i]+".foc-dev103.previous";
+                temp[i]=Path.Combine(stage,"menu"+i);
+                NoLink(saved[i]);
+                if (File.Exists(saved[i]) || Directory.Exists(saved[i])) backups++;
+            }
+            if (undo && backups==0) return;
+            if (!Directory.Exists(cooked) && backups==0) return;
+            for(int i=0;i<3;i++) {
+                string hash=Digest(active[i]);
+                if (hash==stock[i]) clean++;
+                if (hash==party[i]) legacy++;
+            }
+            if (backups!=0) {
+                Check(owned && backups==3 && clean==3,"Изменены файлы меню или резервные копии Dev.");
+                for(int i=0;i<3;i++) Check(Digest(saved[i])==party[i],"Повреждена копия меню 0.6.6.");
+                enabled=undo;
+            } else if (clean!=3) {
+                Check(legacy==3,"Неизвестный набор файлов меню. Проверьте целостность игры в Steam.");
+                for(int i=0;i<3;i++) Check(Digest(original[i])==stock[i],"Неверный оригинал "+files[i]);
+                enabled=true;
+            }
+        }
+        public void Run() {
+            if (!enabled) return;
+            for(int i=0;i<3;i++) {
+                if (!undo) File.Copy(original[i],temp[i]);
+                string src=undo?saved[i]:temp[i], backup=undo?temp[i]:saved[i];
+                string before=undo?stock[i]:party[i], after=undo?party[i]:stock[i];
+                Check(Digest(src)==after && Digest(active[i])==before && !File.Exists(backup),"Меню изменилось при установке.");
+                File.Replace(src,active[i],backup);
+                swapped++;
+                Check(Digest(active[i])==after && Digest(backup)==before,"Ошибка проверки "+files[i]);
+            }
+        }
+        public void Rollback() {
+            while(swapped>0) {
+                int i=--swapped;
+                File.Replace(undo?temp[i]:saved[i],active[i],undo?saved[i]:null);
+            }
+        }
+        public void Cleanup(bool committed) {
+            if (undo && !committed) return;
+            for(int i=0;i<3;i++) if (File.Exists(temp[i]) && Digest(temp[i])==stock[i]) File.Delete(temp[i]);
+        }
+    }
     static void Apply(string path,bool uninstall) {
         string bin=Binaries(path), relay=Path.Combine(bin,"foc_relay");
         NoLink(bin); NoLink(relay);
@@ -74,19 +161,39 @@ sealed class PlaytestSetup : Form {
             "Закройте игру и FoCRelay, затем повторите.");
         var data=Payload();
         string[] dest=Array.ConvertAll(Names,n=>Path.Combine(bin,n));
-        bool owned=Same(dest[4],data[4]);
+        var old=new[]{dest[0],dest[1],dest[2],Path.Combine(bin,LegacyId),Path.Combine(bin,LegacyMarker)};
+        foreach(string file in old) NoLink(file);
+        NoLink(dest[3]);
+        bool owned=Same(dest[3],data[3]);
+        bool upgrade=!uninstall && !File.Exists(dest[3]) && File.Exists(old[4]);
+        byte[][] previous=upgrade?Legacy(old):null;
+        if (!uninstall) {
+            string id=Path.Combine(bin,"steam_appid.txt");
+            Check(!File.Exists(id) && !Directory.Exists(id),"Обнаружен steam_appid.txt в Binaries. Проверьте установку Steam.");
+            Check(upgrade || (!File.Exists(old[3]) && !File.Exists(old[4]) && !Directory.Exists(old[3]) && !Directory.Exists(old[4])),
+                "Сторонние файлы в foc_relay. Установка отменена.");
+        }
         if (uninstall) Check(owned,"Установка этой сборки не найдена. Сторонние файлы сохранены.");
         for(int i=0;i<dest.Length;i++) {
-            NoLink(dest[i]);
+            if (upgrade && i<3) continue;
             if (Directory.Exists(dest[i]) || (File.Exists(dest[i]) && (!owned || !Same(dest[i],data[i]))))
                 throw new IOException("Файл другой сборки или мода: "+Names[i]+". Удалите прежний мод его установщиком.");
         }
         bool created=!Directory.Exists(relay), committed=false;
         string stage=Path.Combine(bin,"foc-setup-"+Guid.NewGuid().ToString("N"));
+        var menu=new MenuMigration(bin,stage,uninstall,owned);
         var changed=new Stack<int>();
+        int saved=0;
         Directory.CreateDirectory(stage);
         try {
             if (created) Directory.CreateDirectory(relay);
+            if (upgrade) {
+                for(int i=0;i<old.Length;i++) {
+                    string backup=Path.Combine(stage,"old"+i);
+                    File.Move(old[i],backup); saved++;
+                    Check(Same(backup,previous[i]),"Файл изменился во время обновления.");
+                }
+            }
             for(int i=0;i<dest.Length;i++) {
                 string tmp=Path.Combine(stage,i.ToString());
                 if (uninstall) {
@@ -99,20 +206,33 @@ sealed class PlaytestSetup : Form {
                     Check(Same(dest[i],data[i]),"Ошибка проверки "+Names[i]);
                 }
             }
+            menu.Run();
             committed=true;
         } catch {
-            while(changed.Count>0) {
-                int i=changed.Pop();
-                if (uninstall) File.Move(Path.Combine(stage,i.ToString()),dest[i]);
-                else if (Same(dest[i],data[i])) File.Delete(dest[i]);
+            try { menu.Rollback(); }
+            finally {
+                while(changed.Count>0) {
+                    int i=changed.Pop();
+                    if (uninstall) File.Move(Path.Combine(stage,i.ToString()),dest[i]);
+                    else if (Same(dest[i],data[i])) File.Delete(dest[i]);
+                }
+                while(saved>0) {
+                    int i=--saved;
+                    File.Move(Path.Combine(stage,"old"+i),old[i]);
+                }
+                if (created && Directory.Exists(relay) && Directory.GetFileSystemEntries(relay).Length==0) Directory.Delete(relay);
             }
-            if (created && Directory.Exists(relay) && Directory.GetFileSystemEntries(relay).Length==0) Directory.Delete(relay);
             throw;
         } finally {
+            menu.Cleanup(committed);
             for(int i=0;i<dest.Length;i++) {
                 string tmp=Path.Combine(stage,i.ToString());
                 if (File.Exists(tmp) && (!uninstall || committed) && Same(tmp,data[i]))
                     File.Delete(tmp);
+            }
+            if (committed) for(int i=0;i<saved;i++) {
+                string backup=Path.Combine(stage,"old"+i);
+                if (Same(backup,previous[i])) File.Delete(backup);
             }
             if (Directory.GetFileSystemEntries(stage).Length==0) Directory.Delete(stage);
         }
@@ -149,7 +269,7 @@ sealed class PlaytestSetup : Form {
         try {
             Apply(folder.Text,uninstall);
             status.ForeColor=Color.DarkGreen;
-            status.Text=uninstall?"Мод удалён. Логи и настройки сохранены.":"Готово. В главном меню нажмите CO-OP / STEAM слева внизу. Сначала гость выбирает «Получить приглашение Steam», затем ведущий приглашает его.";
+            status.Text=uninstall?"Мод удалён. Логи и настройки сохранены.":"Готово. Запустите игру из библиотеки Steam и выберите «Кооператив / Co-op».";
         } catch (Exception e) { status.ForeColor=Color.Firebrick; status.Text=e.Message; }
     }
     PlaytestSetup() {

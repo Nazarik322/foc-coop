@@ -90,21 +90,6 @@ static bool IsLocalPC(BYTE* pc) { BYTE* p = *(BYTE**)(pc + 0x344); return IsObjF
 static BYTE* PawnOf(BYTE* pc) { BYTE* p = *(BYTE**)(pc + 0x1d0); return IsObjFast(p) ? p : nullptr; }
 static float* LocOf(BYTE* actor) { return (float*)(actor + 0xe4); }   // Actor.Location (x, y, z)
 
-// ---------------------------------------------------------------- forcechar: TnLocalPlayer._CharactersLoaded
-// TnLocalPlayer layout (diffing the instance against Default__TnLocalPlayer and the script variable order):
-//   +0x2c0 CharacterCustomizationFilename (FString), +0x2cc/0x2d0/0x2d4 _CustomCharacterData, _PlayerFileHandler,
-//   _XpManager, +0x2d8 bool bit field (bit0 _HasBypassedIISOnce, bit1 _CharactersLoaded, ...),
-//   +0x2dc CharacterLoadCompleteFunctionName (FString, 0x26 chars incl. terminator).
-static void TickForceChar(const TickObjs& t) {
-    if (!g_forceCharFlag) return;
-    for (int i = 0; i < t.nlp; i++) {
-        BYTE* obj = t.lp[i];
-        if (*(int*)(obj + 0x2e0) != 0x26 || *(int*)(obj + 0x2e4) != 0x26) continue;   // layout sanity check
-        DWORD* flags = (DWORD*)(obj + 0x2d8);
-        if (!(*flags & 2)) { *flags |= 2; Log("forcechar: %p _CharactersLoaded set (flags now %x)", obj, *flags); }
-    }
-}
-
 // ---------------------------------------------------------------- maxplayers: GameInfo +0x230 MaxPlayers, +0x234 MaxPlayersAllowed
 static void TickMaxPlayers(const TickObjs& t) {
     if (g_maxPlayers <= 0) return;
@@ -227,7 +212,6 @@ static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* w
 static bool TpAnyCinematic();                                                          // tp.inc
 static void TickTpFollow(const TickObjs& t);
 static void TickLeash(const TickObjs& t);    // tp.inc
-static void TickUniqueIds(const TickObjs& t); // tp.inc
 static void TickReconcile(const TickObjs& t); // tp.inc
 static void TickMirror(const TickObjs& t);    // mirror.inc
 static void TickTraceAll(const TickObjs& t);  // trace.inc
@@ -359,7 +343,7 @@ static void FindGWorld(const TickObjs& t) {
 // The world objects were not reliable after a travel inside the running game (old worlds and sublevel worlds with the
 // old URL linger), the controller always lives in the current persistent level. The Outer offset is found once: the
 // header word of a controller that points at an object named "PersistentLevel".
-// Travels we start ourselves (F10 host, lobby reopen, the hooked console `open` of the game's menu) name the map: it
+// Travels we start ourselves (host, lobby reopen, or the game menu) name the map: it
 // becomes the current map as soon as a new GameInfo exists, and stays it while that GameInfo lives. After a travel
 // inside the running game the world objects did not tell the map reliably (B29, 2026-10-20).
 static char g_pendingMap[96] = "", g_knownMap[96] = ""; static BYTE* g_pendingOldGame = nullptr; static BYTE* g_knownGame = nullptr; static DWORD g_pendingAt = 0;
@@ -1144,7 +1128,6 @@ static void TickCharDiag(const TickObjs& t) {
 
 // ---------------------------------------------------------------- slow part log (owner 2026-10-20: "wild lags on the host")
 // Every timed part of the tick that takes more than 25 ms is logged (at most 200 lines per run).
-static void TickEscLogin(const TickObjs& t);   // online.inc
 static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickObjs& t) {
     LARGE_INTEGER f, a, b; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
     fn(t);
@@ -1155,6 +1138,7 @@ static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickO
 
 // ---------------------------------------------------------------- the tick
 static void TickSync(const TickObjs& t);   // sync.inc
+static void TickWaitGuest(const TickObjs& t);  // sync.inc
 static void GameTick() {
     TArr* go = GObj();
     if (go->Num < 1000 || !go->Data) return;
@@ -1163,7 +1147,13 @@ static void GameTick() {
     g_to = t;
     TpSample(t);
     g_playerCount = t.npc;
-    TickForceChar(t);
+    // Keep menu/relay state current, but never run campaign player or spawn
+    // modifications in the front end, Multiplayer or Escalation.
+    if (!StoryMapNow(t)) {
+        TimedPart("TickLobby", TickLobby, t);
+        TickWaitGuest(t);  // clears the previous map's readiness state
+        return;
+    }
     TickMaxPlayers(t);
     if (t.ngame > 0) {   // host only: on a client the old front-end controller lingers during travel, and sharing its
         TickCtrlShare(t); // objects into the new controller / reordering the list dropped the guest (2a, 2026-10-19)
@@ -1172,7 +1162,6 @@ static void GameTick() {
         TimedPart("TickTpFollow", TickTpFollow, t);
         TimedPart("TickReconcile", TickReconcile, t);
         TimedPart("TickLeash", TickLeash, t);
-        TimedPart("TickUniqueIds", TickUniqueIds, t);
     }
     TickSpawnHelper(t);
     TimedPart("TickViewFix", TickViewFix, t);
@@ -1181,7 +1170,6 @@ static void GameTick() {
     TimedPart("TickGfxSync", TickGfxSync, t);
     TimedPart("TickKMirror", TickKMirror, t);
     TimedPart("TickLobby", TickLobby, t);
-    TimedPart("TickEscLogin", TickEscLogin, t);
     TickPossessFix(t);
     TickPeFind(go);
     TickSpawnTrace(t);

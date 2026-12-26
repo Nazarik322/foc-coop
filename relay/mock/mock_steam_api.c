@@ -13,7 +13,7 @@
 #include <stdint.h>
 
 #define API __cdecl
-typedef int bool8;
+typedef unsigned char bool8;
 #pragma pack(push, 8)
 typedef struct { int32_t hSteamUser; int32_t callback; uint8_t* param; int32_t param_size; } CallbackMsg_t;
 typedef struct { uint64_t call; int32_t callback; uint32_t param_size; } SteamAPICallCompleted_t;
@@ -123,7 +123,7 @@ static void PollInvite(void) {
     unsigned long long from = 0, lobby = 0; int got = fscanf(f, "%llu %llu", &from, &lobby); fclose(f);
     if (got != 2) return;   /* incomplete: keep it for the next poll (an invite was lost this way, 2026-10-22) */
     DeleteFileA(p);
-    { uint64_t v[3] = { from, lobby, 480 }; PushCb(503, v, sizeof(v)); }
+    { uint64_t v[3] = { from, lobby, 213120 }; PushCb(503, v, sizeof(v)); }
 }
 __declspec(dllexport) bool8 API SteamAPI_ISteamMatchmaking_InviteUserToLobby(void* s, uint64_t lobby, uint64_t user) {
     (void)s; char p[MAX_PATH], t[MAX_PATH]; sprintf(p, "%s\\users\\%llu.invite", g_root, user); sprintf(t, "%s.tmp%llu", p, g_me);
@@ -151,7 +151,10 @@ __declspec(dllexport) void* API SteamAPI_SteamFriends_v018(void) { return (void*
 __declspec(dllexport) const char* API SteamAPI_ISteamFriends_GetPersonaName(void* s) { (void)s; return g_name; }
 __declspec(dllexport) bool8 API SteamAPI_ISteamFriends_SetRichPresence(void* s, const char* k, const char* v) { (void)s; (void)k; (void)v; return 1; }
 __declspec(dllexport) void API SteamAPI_ISteamFriends_ClearRichPresence(void* s) { (void)s; }
-__declspec(dllexport) void API SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(void* s, uint64_t l) { (void)s; (void)l; }
+__declspec(dllexport) void API SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(void* s, uint64_t l) {
+    FILE* f=fopen("dialog.mock","w");
+    if (f) { fprintf(f,"%llu",l); fclose(f); }
+}
 static int ListUsers(uint64_t* out, int max) {
     char pat[MAX_PATH]; sprintf(pat, "%s\\users\\*.txt", g_root); WIN32_FIND_DATAA fd; HANDLE h = FindFirstFileA(pat, &fd); int n = 0;
     if (h == INVALID_HANDLE_VALUE) return 0;
@@ -162,7 +165,7 @@ __declspec(dllexport) int API SteamAPI_ISteamFriends_GetFriendCount(void* s, int
 __declspec(dllexport) uint64_t API SteamAPI_ISteamFriends_GetFriendByIndex(void* s, int i, int f) { (void)s; (void)f; uint64_t ids[64]; int n = ListUsers(ids, 64); return i < n ? ids[i] : 0; }
 __declspec(dllexport) bool8 API SteamAPI_ISteamFriends_GetFriendGamePlayed(void* s, uint64_t id, FriendGameInfo_t* gi) {
     (void)s; char p[MAX_PATH]; UserPath(id, p); char lines[8][160]; int n = ReadLines(p, lines, 8);
-    for (int i = 0; i < n; i++) if (!strncmp(lines[i], "lobby=", 6)) { uint64_t l = _strtoui64(lines[i] + 6, NULL, 10); if (!l) return 0; memset(gi, 0, sizeof(*gi)); gi->gameID = 480; gi->lobby = l; return 1; }
+    for (int i = 0; i < n; i++) if (!strncmp(lines[i], "lobby=", 6)) { uint64_t l = _strtoui64(lines[i] + 6, NULL, 10); if (!l) return 0; memset(gi, 0, sizeof(*gi)); gi->gameID = 213120; gi->lobby = l; return 1; }
     return 0;
 }
 __declspec(dllexport) const char* API SteamAPI_ISteamFriends_GetFriendPersonaName(void* s, uint64_t id) {
@@ -271,3 +274,9 @@ __declspec(dllexport) uint64_t API SteamAPI_ISteamMatchmaking_RequestLobbyList(v
     uint32_t count = (uint32_t)g_nfound; return PushResult(510, &count, sizeof(count));
 }
 __declspec(dllexport) uint64_t API SteamAPI_ISteamMatchmaking_GetLobbyByIndex(void* s, int i) { (void)s; return i >= 0 && i < g_nfound ? g_found[i] : 0; }
+
+__declspec(dllexport) void* API SteamAPI_SteamUtils_v010(void) { return (void*)1; }
+__declspec(dllexport) void* API SteamAPI_SteamApps_v009(void) { return (void*)1; }
+__declspec(dllexport) uint32_t API SteamAPI_ISteamUtils_GetAppID(void* s) { return getenv("FOC_TEST_OTHER") ? 480 : 213120; }
+__declspec(dllexport) unsigned char API SteamAPI_ISteamUser_BLoggedOn(void* s) { return !getenv("FOC_TEST_OFFLINE"); }
+__declspec(dllexport) unsigned char API SteamAPI_ISteamApps_BIsSubscribedApp(void* s, uint32_t id) { return id==213120 && !getenv("FOC_TEST_NOLICENSE"); }

@@ -51,11 +51,6 @@ static bool g_rescue = false;
 static bool g_tpSync = true;    // ini tpsync (default on: the launcher ini has rescue=1 but no tpsync), tp.inc
 static bool g_ptrace = true;    // ini ptrace: per-second player trace + Kismet activations in foc_coop.log (trace.inc)
 static bool g_scriptDown = false; // ini scriptdown: the script downs/revives the host -> the guests too (trace.inc)
-static bool g_fakeLogin = true;  // ini fakelogin: no sign-in check, so Host/Join work without a restart (mirror.inc, B4)
-static bool g_escLogin = true;   // ini esclogin: the front end skips the Demonware login, ESCALATION opens (online.inc)
-static bool g_escLan = true;     // ini esclan: online game settings are LAN matches (local sessions, online.inc)
-static bool g_escAutoAccept = false;   // ini escautoaccept: Steam lobby invites are accepted at once (test copies)
-static bool g_escOnline = true;  // ini esconline: online subsystem reports signed in (online.inc vtable patches)
 static char g_pendingPlayerName[64] = "";   // ini playername, copied into sync.inc g_iniPlayerName
 static bool g_execHook = false; // ini exechook: hook the engine console Exec; off: Esc (showmenu) with a guest connected
                                  // called address 0 through it (2026-10-21, tools/pausetest.ps1 -Guest); the menu's
@@ -67,7 +62,6 @@ static bool g_texSync = true;   // ini texsync: the guest forces the textures th
 static bool g_kMirror = true;   // ini kmirror: the guest runs the host's cosmetic Kismet ops (kmirror.inc)
 static bool g_reconcile = true; // ini reconcile: the server copy of the guest pawn follows where the guest sees it (tp.inc)
 static bool g_streamGuard = true; // ini streamguard: bring the player behind along when the script streams sublevels (tp.inc)
-static bool g_uniqueIds = true;  // ini uniqueids: every player gets its own UniqueNetId (tp.inc)
 static bool g_leash = true;     // ini leash: a guest stuck far from the host is brought to it (tp.inc)
 static bool g_tpFollow = true;  // ini tpfollow: the host pawn jumped by script (teleport, scene change) -> guests follow (tp.inc)
 static int g_spawnAfter = 0;
@@ -226,15 +220,15 @@ static void hexdump(const char* p, int n, char* out, size_t outsz) {
 
 static int g_waitGuestSec = 300;   // host pauses a freshly loaded story map until a guest joins (sync.inc), ini waitguest
 static bool g_syncOn = true;      // co-op sync channel host -> guest (sync.inc), ini sync
-static bool g_killRules = true;   // Escalation host adds TnGameRules_TrackKills (sync.inc), ini killrules
+static constexpr bool g_killRules = false;  // Campaign build never modifies Escalation rules.
 static bool g_setNames = true;    // each player gets its Steam name via SetName (sync.inc TickNames), ini setnames
 static bool g_inputInject = true;   // ini inputinject: test input injection (input.inc); 0 = off (twin)
 static int g_inputMode = 6;         // ini inputmode: 1 DirectInput, 2 key messages, 4 GetAsyncKeyState/GetKeyState, 8 focus spoof
 static bool g_chapterSync = true; // B16: guest shows the chapter title the host shows (story_title.inc), ini chaptersync
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
-// ini language=rus (the installer sets it when the Russian translation is ticked): the game runs with
-// -languageforcooking=rus and the F10 menu is Russian; no key -> English (owner 2026-10-25)
-#define FOC_VERSION "1.0.2 playtest"   // F10 > About
+// Localize the menu using the configured game language.
+
+#define FOC_VERSION "1.0.3 Dev"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }
@@ -375,14 +369,7 @@ static int WSAAPI h_recv(SOCKET s, char* buf, int len, int flags) {
     return r;
 }
 
-static bool g_blockDw = true;   // Demonware (port 3074) is dead; failing its TCP connects at once keeps the online layer calm
 static int WSAAPI h_connect(SOCKET s, const sockaddr* a, int len) {
-    if (g_blockDw && a && a->sa_family == AF_INET && ntohs(((const sockaddr_in*)a)->sin_port) == 3074) {
-        char ad0[64]; fmtAddr(a, ad0, sizeof(ad0));
-        Log("NET connect sock=%u %s blocked (Demonware)", (unsigned)s, ad0);
-        WSASetLastError(WSAENETUNREACH);
-        return SOCKET_ERROR;
-    }
     int r = o_connect(s, a, len);
     int e = WSAGetLastError();
     char ad[64]; fmtAddr(a, ad, sizeof(ad));
@@ -1954,7 +1941,6 @@ static void LoadConfig(const wchar_t* dir) {
         }
         g_traceLenFlag = GetPrivateProfileIntW(L"foc_coop", L"tracelen", 0, ini2);
         g_maxPlayers = GetPrivateProfileIntW(L"foc_coop", L"maxplayers", 0, ini2);
-        g_forceCharFlag = GetPrivateProfileIntW(L"foc_coop", L"forcechar", 0, ini2) != 0;
         g_skipTut = GetPrivateProfileIntW(L"foc_coop", L"skiptut", 0, ini2) != 0;
         g_ctrlShare = GetPrivateProfileIntW(L"foc_coop", L"ctrlshare", 0, ini2) != 0;
         g_tutGuard = GetPrivateProfileIntW(L"foc_coop", L"tutguard", 0, ini2) != 0;
@@ -1964,7 +1950,6 @@ static void LoadConfig(const wchar_t* dir) {
         g_tpSync = GetPrivateProfileIntW(L"foc_coop", L"tpsync", 1, ini2) != 0;
         g_tpFollow = GetPrivateProfileIntW(L"foc_coop", L"tpfollow", 1, ini2) != 0;
         g_leash = GetPrivateProfileIntW(L"foc_coop", L"leash", 1, ini2) != 0;
-        g_uniqueIds = GetPrivateProfileIntW(L"foc_coop", L"uniqueids", 1, ini2) != 0;
         g_streamGuard = GetPrivateProfileIntW(L"foc_coop", L"streamguard", 1, ini2) != 0;
         g_reconcile = GetPrivateProfileIntW(L"foc_coop", L"reconcile", 1, ini2) != 0;
         g_kMirror = GetPrivateProfileIntW(L"foc_coop", L"kmirror", 1, ini2) != 0;
@@ -1974,11 +1959,6 @@ static void LoadConfig(const wchar_t* dir) {
         g_camView = GetPrivateProfileIntW(L"foc_coop", L"camview", 1, ini2) != 0;
         g_execHook = GetPrivateProfileIntW(L"foc_coop", L"exechook", 0, ini2) != 0;
         { wchar_t w[64] = {0}; GetPrivateProfileStringW(L"foc_coop", L"playername", L"", w, 64, ini2); WideCharToMultiByte(CP_UTF8, 0, w, -1, g_pendingPlayerName, sizeof(g_pendingPlayerName), nullptr, nullptr); }
-        g_fakeLogin = GetPrivateProfileIntW(L"foc_coop", L"fakelogin", 1, ini2) != 0;
-        g_escLogin = GetPrivateProfileIntW(L"foc_coop", L"esclogin", 1, ini2) != 0;
-        g_escOnline = GetPrivateProfileIntW(L"foc_coop", L"esconline", 1, ini2) != 0;
-        g_escAutoAccept = GetPrivateProfileIntW(L"foc_coop", L"escautoaccept", 0, ini2) != 0;
-        g_escLan = GetPrivateProfileIntW(L"foc_coop", L"esclan", 1, ini2) != 0;
         g_ptrace = GetPrivateProfileIntW(L"foc_coop", L"ptrace", 1, ini2) != 0;
         g_scriptDown = GetPrivateProfileIntW(L"foc_coop", L"scriptdown", 0, ini2) != 0;
         g_spawnAfter = GetPrivateProfileIntW(L"foc_coop", L"spawnafter", 0, ini2);
@@ -2003,7 +1983,6 @@ static void LoadConfig(const wchar_t* dir) {
         g_spawnShiftFlag = GetPrivateProfileIntW(L"foc_coop", L"spawnshift", 1, ini2) != 0;
         g_coopDeath = GetPrivateProfileIntW(L"foc_coop", L"coopdeath", 1, ini2) != 0;
         g_syncOn = GetPrivateProfileIntW(L"foc_coop", L"sync", 1, ini2) != 0;
-        g_killRules = GetPrivateProfileIntW(L"foc_coop", L"killrules", 1, ini2) != 0;
         g_setNames = GetPrivateProfileIntW(L"foc_coop", L"setnames", 1, ini2) != 0;
         g_inputInject = GetPrivateProfileIntW(L"foc_coop", L"inputinject", 1, ini2) != 0;
         g_inputMode = GetPrivateProfileIntW(L"foc_coop", L"inputmode", 6, ini2);
@@ -2021,7 +2000,7 @@ static void LoadConfig(const wchar_t* dir) {
         if (g_tickMs < 20) g_tickMs = 20;
         // no ini (or one without the co-op keys, e.g. only the installer's language=rus, 2026-10-24): co-op defaults
         if (GetFileAttributesW(ini2) == INVALID_FILE_ATTRIBUTES || GetPrivateProfileIntW(L"foc_coop", L"tcpdriver", -1, ini2) == -1) {
-            g_tcpDriver = g_forceCharFlag = g_tutGuard = g_ctrlShare = g_hostFirst = g_rescue = g_tpSync = true;
+            g_tcpDriver = g_tutGuard = g_ctrlShare = g_hostFirst = g_rescue = g_tpSync = true;
             g_maxPlayers = 5;
         }
         { wchar_t w[64] = {0}; GetPrivateProfileStringW(L"foc_coop", L"instclass", L"", w, 64, ini2); WideCharToMultiByte(CP_ACP, 0, w, -1, g_instClass, sizeof(g_instClass), nullptr, nullptr); }
@@ -2033,10 +2012,8 @@ static void LoadConfig(const wchar_t* dir) {
 #include "tp.inc"
 #include "story_title.inc"
 #include "mirror.inc"
-#include "online.inc"
+// Campaign leaves sign-in, online services and Steam identity entirely to the game.
 #include "overlay.inc"
-#include "steamnet.inc"
-#include "invite.inc"
 #include "scene.inc"
 #include "trace.inc"
 #include "gfxsync.inc"
@@ -2069,24 +2046,6 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID) {
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         wchar_t* slash = wcsrchr(exe, L'\\');
         if (slash) *slash = 0;
-        // Steam shows the game as Spacewar (480), the app the Steam relay uses, instead of Fall of Cybertron (213120):
-        // a process started from the Steam library (SteamAppId=213120) starts itself again with SteamAppId=480 and ends
-        // before the game initialises anything (verified: TFOC runs as 480, Steam RunningAppID 480). ini spacewar=0 off.
-        {
-            wchar_t ini[MAX_PATH]; _snwprintf_s(ini, _TRUNCATE, L"%s\\foc_coop.ini", exe);
-            wchar_t app[16] = L""; GetEnvironmentVariableW(L"SteamAppId", app, 16);
-            if (GetPrivateProfileIntW(L"foc_coop", L"spacewar", 1, ini) != 0 && wcscmp(app, L"480") != 0) {
-                SetEnvironmentVariableW(L"SteamAppId", L"480"); SetEnvironmentVariableW(L"SteamGameId", L"480");
-                wchar_t path[MAX_PATH]; GetModuleFileNameW(nullptr, path, MAX_PATH);
-                wchar_t* cl = _wcsdup(GetCommandLineW());
-                STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi = {};
-                if (CreateProcessW(path, cl, nullptr, nullptr, FALSE, 0, nullptr, exe, &si, &pi)) {
-                    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-                    TerminateProcess(GetCurrentProcess(), 0);
-                }
-                free(cl);   // could not start: carry on as Fall of Cybertron
-            }
-        }
         // Chain load: another dinput8 proxy mod (TFOC Advanced Configurator, renamed by the installer) is loaded in
         // place of the system dll; its DirectInput8Create forwards to the system one.
         wchar_t chain[MAX_PATH]; _snwprintf_s(chain, _TRUNCATE, L"%s\\TFOCAdvancedConfigurator.dll", exe);

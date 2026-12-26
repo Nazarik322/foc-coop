@@ -139,9 +139,7 @@ static void TickMatAnim(const TickObjs& t) {
     for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && !IsLocalPC(t.pc[a])) MirrorSetMatAnim(PawnOf(t.pc[a]), on);
 }
 static void TickCamView(const TickObjs& t);
-static void TickFakeLogin(const TickObjs& t);
 static void TickMirror(const TickObjs& t) {
-    TickFakeLogin(t);
     TickCamView(t);
     if (!g_mirror) return;
     TickAllPlayers(t);
@@ -214,44 +212,4 @@ static void FnProbeCommand(const char* name) {
         Log("%s", line); n++;
     }
     Log("fnprobe: %d object(s) named %s", n, name);
-}
-
-// fakelogin (ini, default 0 until tested): the official Demonware service is gone, so the game is never signed in, and
-// TnPlayerController.PlayerTick drops any network game back to the front end once: "if (!HasCheckedForLogin && NetMode
-// != Standalone) { if (GetLoginStatus != LS_LoggedIn) NotifyLoginChange(...); HasCheckedForLogin = true; }" ->
-// "You must be signed in to play online" (B4: the reason Host/Join restart the game). The scripts are compiled to C++
-// and call GetLoginStatus directly (replacing the UFunction thunk did nothing), so instead every local controller gets
-// HasCheckedForLogin = true before its first tick.
-static MirrorProp g_mpChecked = {};
-static void TickFakeLogin(const TickObjs& t) {
-    if (!g_fakeLogin) return;
-    if (!MirrorPropFind("TnPlayerController", "HasCheckedForLogin", g_mpChecked) || !g_mpChecked.mask) return;
-    // class defaults first: a new controller is made from them, so it has the flag before its first tick (our tick runs
-    // only every 200 ms)
-    // once per map (a full pass over the object names every 5 s made the host hitch, 2026-10-20)
-    static char lastMap[96] = "\x01"; char curMap[96]; MapName(t, curMap, sizeof(curMap));
-    if (strcmp(curMap, lastMap)) {
-        strncpy_s(lastMap, curMap, _TRUNCATE);
-        TArr* go = GObj(); int n = 0;
-        for (int i = 0; i < go->Num; i++) {
-            BYTE* o = (BYTE*)go->Data[i]; if (!o) continue;
-            // class first (cheap): a name lookup for every object took 2-4 s per map (slow: TickMirror, 2026-10-20)
-            unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
-            static signed char isPc[8192];
-            if (!isPc[cid]) { char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn)); isPc[cid] = cn[0] ? (strstr(cn, "PlayerController") ? 1 : -1) : 0; }
-            if (isPc[cid] != 1) continue;
-            char nm[96]; if (!ObjNameStr(o, nm, sizeof(nm)) || strncmp(nm, "Default__Tn", 11)) continue;
-            if (!Rd(o + g_mpChecked.off, 4)) continue;
-            DWORD* w = (DWORD*)(o + g_mpChecked.off); if (*w & g_mpChecked.mask) continue;
-            *w |= g_mpChecked.mask; n++;
-        }
-        if (n) Log("fakelogin: HasCheckedForLogin set on %d controller class default(s)", n);
-    }
-    for (int a = 0; a < t.npc; a++) {
-        BYTE* pc = t.pc[a]; if (!IsObjFast(pc) || !IsLocalPC(pc)) continue;
-        DWORD* w = (DWORD*)(pc + g_mpChecked.off);
-        if (*w & g_mpChecked.mask) continue;
-        *w |= g_mpChecked.mask;
-        char pn[96]; ObjLabel(pc, pn, sizeof(pn)); Log("fakelogin: %s HasCheckedForLogin set (no sign-in check)", pn);
-    }
 }

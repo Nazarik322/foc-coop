@@ -19,7 +19,7 @@ def test(root, tmp):
     host_id = 76561198000003001
     guest_id = host_id+1
 
-    def start(name, ident, *args):
+    def start(name, ident, *args, flag=None):
         d = tmp/name
         d.mkdir()
         exe = d/'FoCRelay.exe'
@@ -27,6 +27,7 @@ def test(root, tmp):
         shutil.copyfile(mock, d/'steam_api.dll')
         env = dict(os.environ, TEMP=str(tmp), TMP=str(tmp), FOC_MOCK_STEAMID=str(ident),
                    FOC_MOCK_NAME=name+'|mock', FOC_MOCK_CALLBACKS='1')
+        if flag: env[flag] = "1"
         processes.append(subprocess.Popen([exe,*args], cwd=d, env=env,
                                           creationflags=subprocess.CREATE_NO_WINDOW))
         return d
@@ -38,18 +39,28 @@ def test(root, tmp):
         wait(d,lambda s:s.get('state')=='waiting for invitation')
         return d
 
-    def event(d, cb, lobby, app=480):
+    def event(d, cb, lobby, app=213120):
         write(d,'callback.mock',f'{cb} {host_id} {lobby} {app}')
         wait(d,lambda s:not (d/'callback.mock').exists())
 
     try:
+        for flag, reason in [('OTHER','wrong Steam AppID'), ('OFFLINE','Steam offline'),
+                             ('NOLICENSE','Steam license unavailable')]:
+            d = start(flag,host_id,'host','0','4','Story','-','private',flag='FOC_TEST_'+flag)
+            assert processes[-1].wait(timeout=8)==7
+            assert status(d)['state']==reason and status(d)['lobby']=='0'
+            assert not (d/'steam_appid.txt').exists()
+        processes.clear()  # all negative fixtures exited with code 7
         host = start('host',host_id,'host','0','4','Story','-','private')
         lobby = wait(host,lambda s:int(s.get('lobby',0))>0)['lobby']
         guest = listener('guest',guest_id)
         roster = host/'friends.txt'
         wait(host,lambda s:roster.is_file() and f'{guest_id}|guest mock' in roster.read_text('utf8').splitlines())
         assert status(host)['inviteResult']==''
-        event(guest,503,lobby,999)
+        write(host,'relay.cmd','invite')
+        dialog = host/'dialog.mock'
+        wait(host,lambda s:dialog.exists() and dialog.read_text()==lobby)
+        event(guest,503,lobby,480)
         assert status(guest)['pendingLobby']=='0'
         event(guest,503,lobby)
         s = wait(guest,lambda s:s.get('pendingLobby')==lobby)
@@ -72,16 +83,20 @@ def test(root, tmp):
         event(overlay,333,lobby)
         wait(overlay,lambda s:s.get('lobby')==lobby)
         wait(host,lambda s:s.get('peers')=='2')
+        fourth = listener('fourth',guest_id+2)
+        event(fourth,333,lobby)
+        wait(fourth,lambda s:s.get('lobby')==lobby)
+        wait(host,lambda s:s.get('peers')=='3')
         for chapter in ('1','13'):
             write(host,'chapter.cmd',lobby+' '+chapter)
-            for peer in (host,guest,overlay):
+            for peer in (host,guest,overlay,fourth):
                 wait(peer,lambda s:s.get('chapter')==chapter)
         assert not list(tmp.rglob('*.invite'))
         write(host,'relay.cmd','quit')
         for process in processes:
             assert process.wait(timeout=10)==0
         assert not roster.exists()
-        print('PASS: private roster, pending-only 503, exact accept, overlay 333, incompatible lobby rejection')
+        print('PASS: app/login/license checks, dialog request, four mock members, private roster, pending-only 503, exact accept, overlay 333, incompatible lobby rejection')
     finally:
         for process in processes:
             if process.poll() is None:

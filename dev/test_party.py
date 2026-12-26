@@ -16,7 +16,7 @@ enum {ImGuiCond_Always,ImGuiWindowFlags_NoDecoration,ImGuiWindowFlags_AlwaysAuto
 static std::string action,command,travel;
 static bool UiButton(const char* label,ImVec2={}){if(action!=label)return false;action.clear();return true;}
 namespace ImGui {
-void SetNextWindowPos(ImVec2,int,ImVec2){} void SetNextWindowBgAlpha(float){}
+void SameLine(){} void SetNextWindowPos(ImVec2,int,ImVec2){} void SetNextWindowBgAlpha(float){}
 void Begin(const char*,void*,int){} void TextDisabled(const char*){} void End(){}
 void TextUnformatted(const char*){} void BeginChild(const char*,ImVec2,bool){}
 float GetTextLineHeightWithSpacing(){return 20;} void TextWrapped(const char*,...){}
@@ -44,27 +44,35 @@ static bool StoryRelayLive(){return true;}
 static void RelayDir(wchar_t* out){out[0]='.';out[1]=0;}
 static void RelayCommand(const char* text){command=text;}
 static void QueueCommand(const char* text){travel=text;}
+static unsigned long long storyPlayLobby;
+static bool g_langRu=false, g_storyFront=true;
+static const char* Tr(const char* en,const char* ru){return g_langRu?ru:en;}
+static const char* StateText(const char* s){return s;}
 #include "party.inc"
 static void choose(const char* s){action=s;DrawSteamParty();}
 static void started(){for(int i=0;i<200 && g_storyStarting;i++) Sleep(5);assert(!g_storyStarting);}
 int main(){
-    ImGuiIO io={};action="CO-OP   /   STEAM";DrawSteamEntry(io);assert(g_menuOpen);
+    ImGuiIO io={};action="Co-op";DrawSteamEntry(io);assert(g_menuOpen);
+    choose("RU");assert(g_langRu);
     choose(u8"Получить приглашение Steam");started();
     assert(g_lobbyRole==2 && !strcmp(g_lobbyJoinId,"wait"));
     strcpy_s(g_relayRole,"join"); pendingLobby=1234;
-    choose(u8"Начать кампанию");assert(travel.empty()&&command.empty());
+    choose(u8"Играть");assert(travel.empty()&&command.empty());
     choose(u8"Принять приглашение");assert(command=="accept 1234");
     command.clear();choose(u8"Выйти из лобби");choose(u8"Создать закрытое лобби");started();
     assert(g_lobbyRole==1 && g_lobbyType==2 && g_lobbyMax==4);
     g_relayLobby=2345;strcpy_s(g_relayRole,"host");
-    choose(u8"Отправить приглашение Steam");assert(command.empty());
-    choose("TestGuest");assert(command.empty());
-    choose(u8"Отправить приглашение Steam");assert(command=="send 123");
-    choose("Second");choose(u8"Начать кампанию");assert(travel.empty());
+    g_relayMemberN=1;
+    choose(u8"Пригласить через Steam");assert(command=="invite");
+    choose("Second");assert(g_hostMapStory==0);
+    choose(u8"Отмена");assert(g_hostMapStory==0);
+    choose("Second");choose(u8"Подтвердить");assert(g_hostMapStory==1 && travel.empty());
+    choose(u8"Играть");assert(travel.empty());
+    storyChapter=2;choose(u8"Играть");assert(travel.empty());
     g_relayMemberN=2;g_relayPeers=1;
-    choose(u8"Начать кампанию");assert(travel.empty());
-    storyChapter=2;choose(u8"Начать кампанию");
+    storyChapter=2;choose(u8"Играть");
     assert(travel=="open L02_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4");
+    g_storyFront=false;travel.clear();choose("First");choose(u8"Играть");assert(travel.empty());
     puts("PASS: entry, private lobby, explicit invite and acceptance, guest restrictions, chapter gating");
 }
 '''

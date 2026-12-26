@@ -1,4 +1,4 @@
-/* FoCRelay: moves the game's UDP packets over Steam (AppID 480 "Spacewar"), so friends join without IPs or port
+/* FoCRelay: moves the game's UDP packets over Steam (AppID 213120), so friends join without IPs or port
  * forwarding. Pattern from coop-anything playbook/networking-steam-spacewar.md (HXCoop).
  *
  *   FoCRelay.exe host <gamePort|0> [max] [mode] [map] [public|friends|private] [pwhash]
@@ -12,7 +12,7 @@
  *   FoCRelay.exe join <lobbyId|auto> <localPort> join a lobby (auto = a friend who hosts foc-coop); the guest game
  *                                                connects to 127.0.0.1:<localPort>
  *
- * steam_api.dll (32-bit, flat API) and steam_appid.txt (480) live next to this exe, never next to TFOC.exe (the game has
+ * steam_api.dll (32-bit, flat API) lives next to this exe, never next to TFOC.exe (the game has
  * its own Steam_api.dll). Status for the in-game menu and tests: relay.status next to the exe, rewritten every second.
  * The relay exits when no TFOC.exe has run from the parent folder for 60 s, on "quit" in relay.cmd, or on Ctrl+C.
  * Lobby without a map (owner 2026-10-20): the host relay may start with game port 0; relay.cmd "port <n>" sets the game
@@ -29,7 +29,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 
-typedef int bool8;
+typedef unsigned char bool8;
 #pragma pack(push, 8)
 typedef struct { int32_t hSteamUser; int32_t callback; uint8_t* param; int32_t param_size; } CallbackMsg_t;
 typedef struct { uint64_t call; int32_t callback; uint32_t param_size; } SteamAPICallCompleted_t;
@@ -45,6 +45,12 @@ typedef struct { uint8_t raw[160]; } NetIdentity;   /* SteamNetworkingIdentity i
 /* flat API */
 static HMODULE g_api;
 #define F(ret, name, args) typedef ret (__cdecl* t_##name) args; static t_##name name;
+#define FOC_APP_ID 213120u
+F(void*, SteamAPI_SteamUtils_v010, (void))
+F(void*, SteamAPI_SteamApps_v009, (void))
+F(uint32_t, SteamAPI_ISteamUtils_GetAppID, (void*))
+F(bool8, SteamAPI_ISteamUser_BLoggedOn, (void*))
+F(bool8, SteamAPI_ISteamApps_BIsSubscribedApp, (void*, uint32_t))
 F(int, SteamAPI_InitFlat, (char*))
 F(bool8, SteamAPI_IsSteamRunning, (void))
 F(void, SteamAPI_Shutdown, (void))
@@ -102,6 +108,8 @@ static int LoadApi(void) {
     if (!g_api) return 0;
     int ok = 1;
 #define L(name) if (!(name = (t_##name)GetProcAddress(g_api, #name))) { printf("missing export %s\n", #name); ok = 0; }
+    L(SteamAPI_SteamUtils_v010) L(SteamAPI_SteamApps_v009) L(SteamAPI_ISteamUtils_GetAppID)
+    L(SteamAPI_ISteamUser_BLoggedOn) L(SteamAPI_ISteamApps_BIsSubscribedApp)
     L(SteamAPI_InitFlat) L(SteamAPI_IsSteamRunning) L(SteamAPI_Shutdown) L(SteamAPI_GetHSteamPipe)
     L(SteamAPI_ManualDispatch_Init) L(SteamAPI_ManualDispatch_RunFrame) L(SteamAPI_ManualDispatch_GetNextCallback)
     L(SteamAPI_ManualDispatch_FreeLastCallback) L(SteamAPI_ManualDispatch_GetAPICallResult)
@@ -357,7 +365,7 @@ static void WriteLobbyList(uint32_t count) {
     int n = SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4);
     for (int i = 0; i < n; i++) {
         uint64_t fid = SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4); FriendGameInfo_t gi; memset(&gi, 0, sizeof(gi));
-        if (!SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, fid, &gi) || (gi.gameID & 0xffffff) != 480 || !gi.lobby) continue;
+        if (!SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, fid, &gi) || (gi.gameID & 0xffffff) != FOC_APP_ID || !gi.lobby) continue;
         int dup = 0; for (int k = 0; k < ns; k++) if (seen[k] == gi.lobby) dup = 1;
         if (dup) continue;
         char esc[8], own[32]; CopyData(esc, 8, gi.lobby, "focesc"); CopyData(own, 32, gi.lobby, "owner");
@@ -401,7 +409,7 @@ static void SvcFriends(void) {
     for (int i = 0; i < n; i++) {
         uint64_t f = SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4); FriendGameInfo_t gi; memset(&gi, 0, sizeof(gi));
         int st = SteamAPI_ISteamFriends_GetFriendPersonaState ? SteamAPI_ISteamFriends_GetFriendPersonaState(g_fr, f) : 1;
-        uint64_t lobby = (SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, f, &gi) && (gi.gameID & 0xffffff) == 480) ? (gi.lobby ? gi.lobby : 1) : 0;
+        uint64_t lobby = (SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, f, &gi) && (gi.gameID & 0xffffff) == FOC_APP_ID) ? (gi.lobby ? gi.lobby : 1) : 0;
         const char* nm = SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, f); char name[64]; strncpy(name, nm ? nm : "?", 63); name[63] = 0; Clean(name);
         SvcEvent("friend %llu %d %llu %s", f, st, lobby, name);
     }
@@ -594,7 +602,7 @@ static void Dispatch(void) {
         } else if (cb == 503 && g_waitInvite && !g_inLobby && !g_joining) {
             /* LobbyInvite is notification only, never consent. */
             uint64_t* v = (uint64_t*)data;
-            if (v[0] && v[0] != g_me && v[1] && (v[2] & 0xffffff) == 480) {
+            if (v[0] && v[0] != g_me && v[1] && (v[2] & 0xffffff) == FOC_APP_ID) {
                 g_pendingLobby = v[1]; g_pendingSince = GetTickCount();
                 DisplayName(g_pendingName, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, v[0]));
                 SetState("invitation pending"); Status();
@@ -689,7 +697,7 @@ static uint64_t FindHostingFriend(void) {
     int n = SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4 /* immediate */);
     for (int i = 0; i < n; i++) {
         uint64_t f = SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4); FriendGameInfo_t gi; memset(&gi, 0, sizeof(gi));
-        if (SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, f, &gi) && (gi.gameID & 0xffffff) == 480 && gi.lobby) {
+        if (SteamAPI_ISteamFriends_GetFriendGamePlayed(g_fr, f, &gi) && (gi.gameID & 0xffffff) == FOC_APP_ID && gi.lobby) {
             printf("friend %s hosts lobby %llu\n", SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, f), gi.lobby);
             return gi.lobby;
         }
@@ -784,7 +792,9 @@ int main(int argc, char** argv) {
         if (g_maxPlayers < 2 || g_maxPlayers > 8) g_maxPlayers = 5;
     } else if (!g_isList && !g_isSvc) g_localPort = argc > 3 ? atoi(argv[3]) : 7790;
     SetConsoleCtrlHandler(OnCtrl, TRUE);
-    { char p[MAX_PATH]; sprintf(p, "%s\\steam_appid.txt", g_dir); FILE* f = fopen(p, "w"); if (f) { fputs("480", f); fclose(f); } }
+    if (GetFileAttributesA("steam_appid.txt") != INVALID_FILE_ATTRIBUTES) {
+        SetState("unexpected steam_appid.txt"); return 7;
+    }
     SetCurrentDirectoryA(g_dir);
     g_waitInvite = !g_isHost && !g_isList && !g_isSvc && !strcmp(argv[2], "wait");
     /* A command left over from an earlier process must never invite or join. */
@@ -800,7 +810,17 @@ int main(int argc, char** argv) {
     SteamAPI_ManualDispatch_Init(); g_pipe = SteamAPI_GetHSteamPipe();
     g_user = SteamAPI_SteamUser_v023(); g_mm = SteamAPI_SteamMatchmaking_v009(); g_fr = SteamAPI_SteamFriends_v018();
     g_nm = SteamAPI_SteamNetworkingMessages_SteamAPI_v002(); g_nu = SteamAPI_SteamNetworkingUtils_SteamAPI_v004();
-    g_me = SteamAPI_ISteamUser_GetSteamID(g_user);
+    void* utils = SteamAPI_SteamUtils_v010();
+    void* apps = SteamAPI_SteamApps_v009();
+    const char* failure = NULL;
+    if (!utils || !apps || !g_user || !g_mm || !g_fr || !g_nm || !g_nu) failure = "Steam interface unavailable";
+    else if (SteamAPI_ISteamUtils_GetAppID(utils) != FOC_APP_ID) failure = "wrong Steam AppID";
+    else if (!SteamAPI_ISteamUser_BLoggedOn(g_user) || !(g_me = SteamAPI_ISteamUser_GetSteamID(g_user))) failure = "Steam offline";
+    else if (!SteamAPI_ISteamApps_BIsSubscribedApp(apps, FOC_APP_ID)) failure = "Steam license unavailable";
+    if (failure) {
+        g_fr = NULL; SetState(failure); SteamAPI_Shutdown(); return 7;
+    }
+    puts("Steam AppID 213120: logged in, subscription verified");
     SteamAPI_ISteamNetworkingUtils_InitRelayNetworkAccess(g_nu);
     printf("Steam OK as %s (%llu)\n", SteamAPI_ISteamFriends_GetPersonaName(g_fr), g_me);
     if (g_isSvc) {
@@ -882,7 +902,7 @@ int main(int argc, char** argv) {
                 if (!strncmp(c, "send ", 5) && PrivateStory()) SendSelectedInvite(ParseId(c + 5));
                 if (!strncmp(c, "accept ", 7) && g_waitInvite && g_pendingLobby && ParseId(c + 7) == g_pendingLobby)
                     AcceptStory(g_pendingLobby);
-                if (!strncmp(c, "invite", 6) && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
+                if (!strcmp(c, "invite") && PrivateStory() && g_inLobby && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
                 if (!strncmp(c, "port ", 5) && g_isHost) {   /* the hosting game opened its listen socket */
                     g_gamePort = atoi(c + 5);
                     char v[16]; sprintf(v, "%d", g_gamePort); if (g_lobby) SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "port", v);

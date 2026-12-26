@@ -64,7 +64,6 @@ static void AnimStateCommand(const char* args);   // scene.inc
 static void AnimSeqCommand(const char* args);     // scene.inc
 static void HideActorCommand(const char* args);   // scene.inc
 static void SceneCommand(const TickObjs& t, const char* verb, const char* args);   // scene.inc
-static void LobbyCommand(const char* args);      // lobby.inc
 static void PcProbeCommand();                     // lobby.inc
 static PFN_Exec g_exec = nullptr;
 static void* g_execSelf = nullptr;
@@ -106,12 +105,6 @@ static bool FindExec() {
     return false;
 }
 
-// While a travel starts the game must not believe its window is focused (an active game processes its dead online
-// session code and bails out to the menu with 'You must be signed in').
-static volatile DWORD g_spoofUntil = 0;
-typedef HWND(WINAPI* PFN_GetFG)();
-static PFN_GetFG o_GetFG;
-static HWND WINAPI h_GetForegroundWindow() { if ((LONG)(g_spoofUntil - GetTickCount()) > 0) return nullptr; return o_GetFG(); }
 static CRITICAL_SECTION g_cmdCs;
 static std::string g_cmdQueue;       // one pending command
 static HANDLE g_cmdEvent;
@@ -440,13 +433,6 @@ static void RunCommandNow(const std::string& cmd) {
     if (cmd.rfind("scenemove ", 0) == 0) { SceneCommand(g_to, "scenemove", cmd.c_str() + 10); return; }
     if (cmd.rfind("scenegather", 0) == 0) { SceneCommand(g_to, "scenegather", cmd.size() > 12 ? cmd.c_str() + 12 : ""); return; }
     if (cmd.rfind("fnprobe ", 0) == 0) { FnProbeCommand(cmd.c_str() + 8); return; }
-    if (cmd.rfind("osprobe", 0) == 0) { OsProbeCommand(cmd.c_str() + 7); return; }
-    if (cmd.rfind("peek ", 0) == 0) { PeekCommand(cmd.c_str() + 5); return; }
-    if (cmd.rfind("vttrace ", 0) == 0) { VtTraceCommand(cmd.c_str() + 8); return; }
-    if (cmd.rfind("escjoin ", 0) == 0) { EscJoinCommand(cmd.c_str() + 8); return; }
-    if (cmd == "sessions") { SessionsCommand(); return; }
-    if (cmd.rfind("escinvite ", 0) == 0) { EscInviteCommand(cmd.c_str() + 10); return; }
-    if (cmd.rfind("lobby ", 0) == 0) { LobbyCommand(cmd.c_str() + 6); return; }
     if (cmd == "pcprobe") { PcProbeCommand(); return; }
     if (cmd == "gfxdiag") { InterlockedExchange(&g_gfxDiagReq, 1); return; }
     if (cmd.rfind("tp ", 0) == 0) { MovePawnCommand(cmd.c_str() + 3, false); return; }
@@ -455,7 +441,6 @@ static void RunCommandNow(const std::string& cmd) {
     Log("menu: exec '%s'", cmd.c_str());
     if (cmd.find("?listen") != std::string::npos) { g_hostBoundPort = 0; g_captureBind = 1; }   // in-process hosting: note the listen port
     NoteTravel(cmd.c_str());
-    g_spoofUntil = GetTickCount() + 30000;
     strncpy_s(g_lastCmd, cmd.c_str(), _TRUNCATE);
     BOOL r = FALSE;
     __try { r = CallExecSafe((void*)g_exec, g_execSelf, w, g_outDev); } __except (EXCEPTION_EXECUTE_HANDLER) { Log("menu: exec raised an exception"); strcpy_s(g_execStatus, "command crashed"); return; }
@@ -580,12 +565,12 @@ static void SubclassGameWindow(HWND w) {
 struct MapEntry { const char* title; const char* map; };
 static const char kEscalationOptions[] = "?GameModeTag=SV?GameTeamStatus=2?GameRules=TransGame.TnGameRules_CompetitiveScoring";
 static const MapEntry kChapters[] = {
-    {"1  The Exodus", "L01_TheExodus_BASE_m"}, {"2a Defend the Ark", "L02a_DefendTheArk_BASE_m"},
-    {"2b Destroy All Mortars", "L02b_DestroyAllMortars_BASE_m"}, {"3a Eye of the Storm", "L03a_EyeOfTheStorm_BASE_m"},
-    {"3b Cut and Run", "L03b_CutAndRun_BASE_m"}, {"4a Bridge Assault", "L04a_BridgeAssault_BASE_m"},
-    {"4b Stop the Transport", "L04b_StopTheTransport_BASE_m"}, {"4c Flying Fortress", "L04c_FlyingFortress_BASE_m"},
-    {"5  Soundwave", "L05_Soundwave_BASE_m"}, {"6  Megatron", "L06_Megatron_BASE_m"},
-    {"8a Starscream", "L08a_Starscream_BASE_m"}, {"8b Grimlock Smash", "L08b_GrimlockSmash_BASE_m"}, {"9  Final Fight", "L09_FinalFight_BASE_m"},
+    {"The Exodus", "L01_TheExodus_BASE_m"}, {"Defend the Ark", "L02a_DefendTheArk_BASE_m"},
+    {"Destroy All Mortars", "L02b_DestroyAllMortars_BASE_m"}, {"Eye of the Storm", "L03a_EyeOfTheStorm_BASE_m"},
+    {"Cut and Run", "L03b_CutAndRun_BASE_m"}, {"Bridge Assault", "L04a_BridgeAssault_BASE_m"},
+    {"Stop the Transport", "L04b_StopTheTransport_BASE_m"}, {"Flying Fortress", "L04c_FlyingFortress_BASE_m"},
+    {"Soundwave", "L05_Soundwave_BASE_m"}, {"Megatron", "L06_Megatron_BASE_m"},
+    {"Starscream", "L08a_Starscream_BASE_m"}, {"Grimlock Smash", "L08b_GrimlockSmash_BASE_m"}, {"Final Fight", "L09_FinalFight_BASE_m"},
 };
 static const MapEntry kEscalation[] = {
     {"Ark", "ESC_Ark_BASE_m"}, {"Gladiator", "ESC_Gladiator_BASE_m"}, {"Iacon", "ESC_Iacon_BASE_m"}, {"Temple", "ESC_Temple_BASE_m"},
@@ -704,8 +689,7 @@ static void RelaunchWithUrl(const char* url, const char* extra = "") {
         TerminateProcess(GetCurrentProcess(), 0);
     } else Log("menu: relaunch failed (%lu)", GetLastError());
 }
-// B4 fixed (fakelogin, 2026-10-20): with the sign-in check off, `open` works inside the running game, no restart
-static bool InProcessTravel() { return g_fastTravel || g_fakeLogin; }
+static bool InProcessTravel() { return true; }
 static char g_hostUrl[400] = "";   // the URL of an in-process host (the relay thread reads map / mode / players from it)
 static void RunSessionCommand(const char* url, const char* openCmd) {
     if (InProcessTravel()) QueueCommand(openCmd);
@@ -713,7 +697,7 @@ static void RunSessionCommand(const char* url, const char* openCmd) {
 }
 
 // ---------------------------------------------------------------- Steam relay (FoCRelay.exe in Binaries\foc_relay)
-// Friends join through Steam (AppID 480 "Spacewar") without IPs: the host runs `FoCRelay host <gamePort>`, the guest runs
+// Friends join through Steam (AppID 213120) without IPs: the host runs `FoCRelay host <gamePort>`, the guest runs
 // `FoCRelay join <lobby|auto> 7790` and its game connects to 127.0.0.1:7790. The relay's own steam_api.dll lives in
 // foc_relay so it never replaces the game's Steam_api.dll.
 // the guest relay's local port: 7790; test copies on one PC (instance B, C, D) get 7791.. so four copies do not collide
@@ -723,23 +707,17 @@ static char g_joinLobby[32] = ""; static char g_joinPw[32] = "";         // Join
 static char g_relayState[160] = "";
 static unsigned long long g_relayLobby = 0; static int g_relayPeers = 0; static char g_relayRole[16] = "";
 static void RelayDir(wchar_t* out) { GetModuleFileNameW(nullptr, out, MAX_PATH); wchar_t* sl = wcsrchr(out, L'\\'); if (sl) wcscpy_s(sl, 32, L"\\foc_relay"); }
-// B48 (real 2-PC test 2026-10-24): the Escalation relay (FoCRelay svc, steamnet.inc) and a story relay (host/join)
-// ran at the same time under one Steam user and app 480. Steam handed the friend's P2P messages to the svc process
-// ("session request ... accepted" in relay_svc.log), which drops them: the host relay never got its peer, the guest
-// relay heard nothing from the host, and the friend never entered the game. Only one relay may own Steam networking:
-// the svc relay stops before a story relay starts and stays off while that relay runs (TickSteamChat).
 static HANDLE g_storyRelayProc = nullptr;
 static bool StoryRelayLive() { return g_storyRelayProc && WaitForSingleObject(g_storyRelayProc, 0) == WAIT_TIMEOUT; }
 static int ExpectedStoryGuests() {
     if (!StoryRelayLive() || strcmp(g_relayRole,"host")) return 0;
     return g_relayPeers;
 }
-static void SnStopSvc(const char* why);   // steamnet.inc
 static void ListRelayWaitGone();         // below: the lobby browser relay must be gone first
 static bool StartRelay(const char* args) {
     wchar_t dir[MAX_PATH]; RelayDir(dir);
     bool story = !strncmp(args, "host", 4) || !strncmp(args, "join", 4);
-    if (story) { SnStopSvc("a story relay starts"); ListRelayWaitGone(); }
+    if (story) ListRelayWaitGone();
     wchar_t st[MAX_PATH]; _snwprintf_s(st, _TRUNCATE, L"%s\\relay.status", dir); DeleteFileW(st);
     _snwprintf_s(st, _TRUNCATE, L"%s\\relay.cmd", dir); DeleteFileW(st);   // a leftover "quit" stopped the next relay at once
     wchar_t wa[128]; MultiByteToWideChar(CP_ACP, 0, args, -1, wa, 128);
@@ -968,6 +946,15 @@ static void FeedInput(ImGuiIO& io) {
 // relay states (FoCRelay SetState) shown in the menu: Russian when g_langRu, the relay's own English otherwise
 static const char* StateText(const char* s) {
     static const char* kRu[][2] = {
+        {"wrong Steam AppID",u8"Запустите Fall of Cybertron из библиотеки Steam"},
+        {"Steam offline",u8"Войдите в Steam и проверьте сеть"},
+        {"unexpected steam_appid.txt",u8"Обнаружен старый файл steam_appid.txt. Проверьте установку"},
+        {"Steam license unavailable",u8"Не подтверждена лицензия Fall of Cybertron"},
+        {"Steam interface unavailable",u8"Интерфейс Steam недоступен"},
+        {"Steam init failed",u8"Сбой Steam. Запустите игру из библиотеки Steam"},
+        {"waiting for invitation",u8"ожидание приглашения"},
+        {"invitation pending",u8"получено приглашение"},
+        {"incompatible lobby",u8"несовместимое лобби"},
         {"connected", u8"подключено: игра идёт через Steam"}, {"joined", u8"в лобби: ждём подключения игры"},
         {"joining the lobby failed", u8"не удалось войти в лобби"}, {"joining", u8"вход в лобби..."},
         {"hosting", u8"лобби открыто, ждём друзей"}, {"creating the lobby failed", u8"не удалось создать лобби"},
@@ -1075,7 +1062,6 @@ static void DrawMainPage() {
         if (g_relayLobby) { ImGui::SameLine(); ImGui::TextDisabled(Tr("(lobby %llu, friends %d)", u8"(лобби %llu, друзей %d)"), g_relayLobby, g_relayPeers); }
         // no Steam invite button: the invite dialog only opens for the process that owns the lobby (the relay, which has
         // no window), so it only showed the overlay; friends find the game in their Join list instead
-        if (!strcmp(g_relayRole, "host")) ImGui::TextDisabled("%s", Tr("Friends see your game in F10 > Join a game.", u8"Друзья видят вашу игру в F10 > Присоединиться к игре."));
     }
     if (UiButton(InProcessTravel() ? Tr("Disconnect / stop", u8"Отключиться") : Tr("Leave to main menu (restarts the game)", u8"В главное меню (игра перезапустится)"), bs)) { g_hosting = 0; g_menuOpen = 0; g_hostUrl[0] = 0; if (InProcessTravel()) { QueueCommand("disconnect"); CreateThread(nullptr, 0, LobbyRelayQuitLater, nullptr, 0, nullptr); g_lobbyRole = 0; } else RelaunchWithUrl(""); }
     if (UiButton(Tr("Settings", u8"Настройки"), bs)) g_page = 4;
@@ -1126,7 +1112,6 @@ static void DrawSettingsPage() {
 static void DrawAboutPage() {
     ImGui::TextUnformatted(Tr("ABOUT", u8"О МОДЕ"));
     ImGui::Separator();
-    ImGui::TextWrapped("%s", Tr("Fall of Cybertron Co-op " FOC_VERSION ". Unofficial co-op mod. Press F10 to open or close this menu.", u8"Кооператив для Fall of Cybertron " FOC_VERSION ". Неофициальный мод. F10 открывает и закрывает это меню."));
     ImGui::Spacing();
     ImGui::Text(Tr("Engine: %s", u8"Движок: %s"), g_execStatus);
     ImGui::Text(Tr("Last command: %s", u8"Последняя команда: %s"), g_lastCmd[0] ? g_lastCmd : Tr("(none)", u8"(нет)"));
@@ -1141,7 +1126,7 @@ static void DrawMenu(ImGuiIO& io) {
     float s = io.DisplaySize.y / 720.f; if (s < 1.f) s = 1.f; if (s > 3.f) s = 3.f;
     io.FontGlobalScale = s;
     ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSize(ImVec2(560 * s, 0), ImGuiCond_Always);
+    ImGui::SetNextWindowSize(ImVec2(720 * s, 0), ImGuiCond_Always);
     ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, io.DisplaySize.y * 0.96f));   // taller than the screen -> scroll
     ImGui::SetNextWindowBgAlpha(0.92f);
     ImGui::Begin("foc-coop", nullptr, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoSavedSettings);
@@ -1231,7 +1216,8 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
                 for (const char* fn : files) {
                     char path[MAX_PATH]; _snprintf_s(path, _TRUNCATE, "%s\\Fonts\\%s", wd, fn);
                     if (GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) continue;
-                    ok = io.Fonts->AddFontFromFileTTF(path, 16.0f, nullptr, io.Fonts->GetGlyphRangesCyrillic()) != nullptr;
+                    static const ImWchar ranges[]={0x20,0xff,0x400,0x52f,0x2010,0x2026,0};
+                    ok = io.Fonts->AddFontFromFileTTF(path, 16.0f, nullptr, ranges) != nullptr;
                     if (ok) { Log("menu: font %s (Cyrillic)", path); break; }
                 }
                 if (!ok) Log("menu: no Windows font found, built-in font (no Cyrillic)");
@@ -1248,8 +1234,15 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
     ImGuiIO& io = ImGui::GetIO();
     { static DWORD lastRelay = 0; if (GetTickCount() - lastRelay > 1000) { lastRelay = GetTickCount(); ReadRelayStatus(); } }
     { LONG r = InterlockedExchange(&g_menuReq, -1); if (r == 99) g_menuOpen = 0; else if (r >= 0) { g_menuOpen = 1; g_page = r; } }   // `menu` test command
-    if (!g_storyFront) g_menuOpen = 0;
-    if (g_menuOpen && KeyDown(VK_ESCAPE)) { g_menuOpen = 0; }
+    static bool escapeHeld=false;
+    const bool escape=KeyDown(VK_ESCAPE);
+    const bool hostPlaying=!g_storyFront && !g_lobbyInMenu && g_lobbyRole==1 && g_relayLobby && StoryRelayLive();
+    if (!g_storyFront && !hostPlaying) g_menuOpen=0;
+    if (escape && !escapeHeld && (hostPlaying || g_menuOpen)) {
+        g_menuOpen=!g_menuOpen;
+        if (g_menuOpen) ClipCursor(nullptr);
+    }
+    escapeHeld=escape;
     { static DWORD bbAt = 0; if (GetTickCount() - bbAt > 1000) { bbAt = GetTickCount(); IDirect3DSurface9* bb = nullptr; if (SUCCEEDED(dev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &bb)) && bb) { D3DSURFACE_DESC d = {}; if (SUCCEEDED(bb->GetDesc(&d))) { g_bbW = d.Width; g_bbH = d.Height; } bb->Release(); }
         IDirect3DSwapChain9* sc = nullptr; if (SUCCEEDED(dev->GetSwapChain(0, &sc)) && sc) { D3DPRESENT_PARAMETERS pp = {}; if (SUCCEEDED(sc->GetPresentParameters(&pp))) g_d3dWindowed = pp.Windowed ? 1 : 0; sc->Release(); } } }
     TickBorderless();
@@ -1264,6 +1257,8 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
         ImGui::GetForegroundDrawList()->AddTriangleFilled(io.MousePos, ImVec2(io.MousePos.x + 14 * io.FontGlobalScale, io.MousePos.y + 10 * io.FontGlobalScale), ImVec2(io.MousePos.x + 5 * io.FontGlobalScale, io.MousePos.y + 17 * io.FontGlobalScale), IM_COL32(255, 255, 255, 255));
     } else if (g_storyFront) {
         DrawSteamEntry(io);
+    } else {
+        ImGui::GetForegroundDrawList()->AddText(ImVec2(18,io.DisplaySize.y-32),IM_COL32(178,235,245,210),"FoC Co-op  " FOC_VERSION);
     }
     // owner 2026-10-24: "some visual sign that we are in the lobby, top left, while in the menu" - who hosts, who is in
     // it, what happens next (lobby.inc g_lobbyRole/g_lobbyStatus, relay.status member= names)
@@ -1276,8 +1271,7 @@ static void RenderOverlay(IDirect3DDevice9* dev) {
         ImGui::Text(Tr("Players: %d / %d", u8"Игроки: %d / %d"), g_relayMemberN ? g_relayMemberN : 1, g_lobbyRole == 1 ? g_lobbyMax : 4);
         for (int i = 0; i < g_relayMemberN; i++) ImGui::BulletText("%s%s", g_relayMembers[i], i == 0 ? Tr("  (host)", u8"  (хост)") : "");
         ImGui::Separator();
-        if (g_lobbyRole == 1) ImGui::TextUnformatted(g_relayMemberN > 1 ? Tr("Start the campaign from the game's menu: CONTINUE or CAMPAIGN", u8"Запускайте кампанию из меню игры: ПРОДОЛЖИТЬ или КАМПАНИЯ") : Tr("Waiting for a friend: F10 > Join a game > Join lobby", u8"Ждём друга: F10 > Присоединиться к игре > Войти в лобби"));
-        else ImGui::TextUnformatted(Tr("Wait in the menu: the host starts the mission and you join by yourself", u8"Ждите в меню: хост запустит миссию, и вы зайдёте сами"));
+        ImGui::TextUnformatted(Tr("Open Co-op to manage the lobby",u8"Управление лобби в меню «Кооператив»"));
         ImGui::TextDisabled("Steam: %s", StateText(g_relayState));
         ImGui::End();
     } else if (!g_menuOpen && !g_lobbyRole && g_lobbyInMenu && g_lobbyClosedAt && GetTickCount() - g_lobbyClosedAt < 20000) {   // after the lobby ended
@@ -1577,8 +1571,6 @@ static void OverlayStart() {
     g_cmdEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     o_SetCursorPos = (PFN_SetCursorPos)Resolve("user32.dll", "SetCursorPos");
     o_ClipCursor = (PFN_ClipCursor)Resolve("user32.dll", "ClipCursor");
-    o_GetFG = (PFN_GetFG)Resolve("user32.dll", "GetForegroundWindow");
-    if (o_GetFG) PatchIat((void*)o_GetFG, (void*)h_GetForegroundWindow);
     if (o_SetCursorPos) PatchIat((void*)o_SetCursorPos, (void*)h_SetCursorPos);
     if (o_ClipCursor) PatchIat((void*)o_ClipCursor, (void*)h_ClipCursor);
     o_Create9 = (PFN_Create9)Resolve("d3d9.dll", "Direct3DCreate9");

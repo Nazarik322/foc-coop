@@ -1,13 +1,6 @@
-// lobby.inc (owner 2026-10-20): a lobby in F10 without loading a map. Everybody waits in the game's main menu; the host
-// starts the mission from the game's OWN menu as in single player, and everybody in the lobby follows into it.
-//  host:  F10 > Host > "Create lobby": FoCRelay host 0 ... (Steam lobby: public / friends / private, password hash).
-//         The game's own mission start is caught in the engine's console Exec (vtable slot hook): an `open <story map>`
-//         without ?listen gets ?listen?MaxPlayers=N. If the menu loads the map another way, the host reopens the loaded
-//         map with ?listen (fallback, one extra load). Publish port and map together and await relay acknowledgement.
-//  guest: F10 > Join > "Join lobby" (password asked when the lobby has one): FoCRelay join <lobby> 7790 while the game
-//         stays in the main menu. When the relay reports go=<seq>|<map> the game opens 127.0.0.1:7790 (also on a late
-//         join: the newcomer arrives with a fresh character, as on any join). waitguest holds the host's intro until the
-//         guests are in, so the cutscenes start for everybody.
+// Only a confirmed Play action may publish a mission to guests.
+// Ordinary solo chapter travel is never converted into a listen server.
+static unsigned long long storyPlayLobby=0;
 static bool WriteMission(unsigned long long lobby, int seq, int port, const char* map) {
     wchar_t dir[MAX_PATH], path[MAX_PATH], tmp[MAX_PATH];
     RelayDir(dir);
@@ -84,7 +77,7 @@ static DWORD WINAPI LobbyRelayQuitLater(LPVOID target) {
 }
 static void LobbyLeave() {
     Log("lobby: left (role %d)", g_lobbyRole);
-    g_lobbyRole = 0; g_lobbyStatus[0] = 0;
+    storyPlayLobby=0; g_lobbyRole = 0; g_lobbyStatus[0] = 0;
     char map[96]; MapName(g_to, map, sizeof(map));
     if ((map[0] == 'L' && map[1] >= '0' && map[1] <= '9') || !_strnicmp(map, "ESC_", 4)) QueueCommand("disconnect");
     DWORD pid = g_storyRelayProc ? GetProcessId(g_storyRelayProc) : 0;
@@ -98,69 +91,19 @@ static void LobbyLeave() {
     }
 }
 
-// ---------------------------------------------------------------- engine console Exec hook (host: mission start)
-static PFN_Exec g_execOrig = nullptr;
-static bool LobbyStoryOpen(const wchar_t* cmd) {   // "open L0..." / "start L0..." without ?listen
-    const wchar_t* p = cmd; while (*p == L' ') p++;
-    if (_wcsnicmp(p, L"open ", 5) && _wcsnicmp(p, L"start ", 6)) return false;
-    p = wcschr(p, L' '); while (p && *p == L' ') p++;
-    return p && (p[0] == L'L' || p[0] == L'l') && p[1] >= L'0' && p[1] <= L'9' && !wcsstr(cmd, L"?listen") && !wcsstr(cmd, L"?Listen");
-}
-static BOOL __fastcall h_EngineExec(void* self, void* edx, const wchar_t* cmd, void* ar) {
-    (void)edx;
-    if (cmd) {
-        static volatile LONG n = 0;
-        if (InterlockedIncrement(&n) <= 400 && wcsncmp(cmd, L"stat", 4)) Log("engine exec: %.300ls", cmd);
-        if (g_lobbyRole == 1 && LobbyStoryOpen(cmd)) {
-            static wchar_t buf[1024];
-            _snwprintf_s(buf, _TRUNCATE, L"%s?listen?MaxPlayers=%d", cmd, g_lobbyMax);
-            g_hostBoundPort = 0; g_captureBind = 1; g_hosting = 1;
-            Log("lobby: mission start from the game's menu -> %ls", buf);
-            { char nb[600]; WideCharToMultiByte(CP_ACP, 0, buf, -1, nb, sizeof(nb), nullptr, nullptr); NoteTravel(nb); }
-            return CallExecSafe((void*)(g_execOrig ? g_execOrig : g_exec), self, buf, ar);
-        }
-    }
-    return CallExecSafe((void*)(g_execOrig ? g_execOrig : g_exec), self, cmd, ar);
-}
-static void LobbyHookExec() {   // after FindExec: the FExec vtable slot of GEngine (ghidra 0x1522ba4)
-    static bool done = false; if (done || !g_exec || !g_execHook) return;
-    BYTE* slot = (BYTE*)GetModuleHandleW(nullptr) + (0x1522ba4 - 0x400000);
-    if (*(void**)slot != (void*)g_exec) { Log("lobby: Exec slot holds %p, not %p: no hook", *(void**)slot, g_exec); done = true; return; }
-    g_execOrig = g_exec;
-    DWORD old; VirtualProtect(slot, 4, PAGE_READWRITE, &old); *(void**)slot = (void*)h_EngineExec; VirtualProtect(slot, 4, old, &old);
-    done = true; Log("lobby: engine Exec hooked (mission start from the game's menu)");
-}
-
-// the loaded world's URL options (FURL Op, a TArray<FString> at +0x28 from Protocol, gametick.inc g_urlOff), except
-// Game=, listen and MaxPlayers: "Continue" loads TnCampaignGameSolo with its own options (save point), keep those
-static void LobbyWorldOptions(const TickObjs& t, char* out, size_t n) {
-    out[0] = 0; if (g_urlOff < 0 || t.nuworld < 1) return;
-    for (int w = 0; w < t.nuworld; w++) {
-        BYTE* world = t.uworld[w]; if (!Rd(world + g_urlOff, 0x40) || !WideIs(world + g_urlOff, L"unreal")) continue;
-        TArr* op = (TArr*)(world + g_urlOff + 0x28);
-        if (op->Num < 0 || op->Num > 40 || !Rd(op->Data, op->Num * 12)) return;
-        size_t k = 0;
-        for (int i = 0; i < op->Num; i++) {
-            char o[200]; FStrAscii((BYTE*)op->Data + i * 12, o, sizeof(o));
-            if (!o[0] || !_strnicmp(o, "Game=", 5) || !_stricmp(o, "listen") || !_strnicmp(o, "MaxPlayers=", 11)) continue;
-            k += _snprintf_s(out + k, n - k, _TRUNCATE, "?%s", o);
-        }
-        return;
-    }
-}
-
 // ---------------------------------------------------------------- per tick
 static void TickWindowSlot();
 static void TickLobby(const TickObjs& t) {
     TickWindowSlot();
     if (!g_exec) FindExec();
-    LobbyHookExec();
+
     char map[96]; MapName(t, map, sizeof(map));
     bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
     InterlockedExchange(&g_storyFront, !_strnicmp(map,"UI_FrontEnd",11));
     g_lobbyInMenu = !story && _strnicmp(map, "ESC_", 4) != 0;
     // the lobby's relay ended (the host left - Steam would hand its lobby to a guest -, or it stopped): out of the lobby
     if (g_lobbyRole && !StoryRelayLive()) {
+        ReadRelayStatus(); // read final Steam failure even on immediate process exit
         bool hostLeft = strstr(g_relayState, "host left") != nullptr;
         Log("lobby: relay gone (role %d, state '%s')", g_lobbyRole, g_relayState);
         strcpy_s(g_lobbyStatus, hostLeft ? Tr("The host closed the lobby", u8"Хост закрыл лобби") : Tr("Lobby closed", u8"Лобби закрыто"));
@@ -170,30 +113,19 @@ static void TickLobby(const TickObjs& t) {
     if (!g_lobbyRole) return;
     DWORD now = GetTickCount();
     if (g_lobbyRole == 1) {
-        // keyed on the GameInfo object (a new one per load), not on the map name: the map name was not reliable after a
-        // travel inside the running game (B29). Solo game (the menu's CHAPTER / CONTINUE) -> reopen as a session; the
+        if (!storyPlayLobby || storyPlayLobby!=g_relayLobby) return;
         // A new lobby, listen port or map invalidates the previous acknowledgement.
         static unsigned long long lobby = 0;
         static int seq = 0, port = 0, attempts = 0;
         static char sentMap[96] = "";
-        static BYTE* game = nullptr; static DWORD since = 0; static int stage = 0; static DWORD stageAt = 0; static bool reopened = false;
+        static BYTE* game = nullptr; static int stage = 0; static DWORD stageAt = 0;
         BYTE* g = t.ngame ? t.game[0] : nullptr;
         if (g != game || lobby != g_relayLobby) {
-            game = g; since = now; stage = 0; reopened = false; lobby = g_relayLobby;
+            game = g; stage = 0; lobby = g_relayLobby;
         }
         if (!g || !story) return;
         char gcls[80] = ""; ClassNameOf(g, gcls, sizeof(gcls));
         bool solo = strstr(gcls, "Solo") != nullptr;
-        if (solo && !reopened && now - since > 3000) {   // the menu loaded the map as single player: reopen it as a session
-            reopened = true;
-            char opts[300]; LobbyWorldOptions(t, opts, sizeof(opts));
-            char cn[80] = ""; if (t.ngame) ClassNameOf(t.game[0], cn, sizeof(cn));
-            Log("lobby: loaded %s with game %s options '%s'", map, cn, opts);
-            char cmd[600]; _snprintf_s(cmd, _TRUNCATE, "open %s?Game=TransContent.TnCampaignGame%s?listen?MaxPlayers=%d", map, opts, g_lobbyMax);
-            g_hostBoundPort = 0; g_captureBind = 1; g_hosting = 1;
-            Log("lobby: %s is not listening, reopening it as a session: %s", map, cmd);
-            QueueCommand(cmd); return;
-        }
         if (solo || !g_hostBoundPort) return;
         if (!lobby || strcmp(g_relayRole, "host")) return;
         if (!stage || port != g_hostBoundPort || strcmp(sentMap, map)) {
@@ -251,19 +183,6 @@ static void DrawLobbyHostPart() {
     ImGui::SetNextItemWidth(180); ImGui::SliderInt(Tr("Players", u8"Игроки"), &g_lobbyMax, 2, 5);
     if (UiButton(Tr("Create lobby", u8"Создать лобби"))) { LobbyCreate(); g_menuOpen = 0; }
     ImGui::SameLine(); ImGui::TextDisabled("%s", Tr("(no map loads; the game is not restarted)", u8"(карта не загружается, игра не перезапускается)"));
-}
-
-// test commands (foc_cmd.txt): `lobby create [max]`, `lobby join <lobbyId>`, `lobby leave`, `lobby menustart <map>`
-// (the last one goes through the hooked console Exec like the game's own menu would)
-static void LobbyCommand(const char* args) {
-    char verb[32] = "", arg[128] = ""; sscanf_s(args, "%31s %127s", verb, (unsigned)sizeof(verb), arg, (unsigned)sizeof(arg));
-    if (!strcmp(verb, "create")) { if (arg[0]) g_lobbyMax = atoi(arg); LobbyCreate(); }
-    else if (!strcmp(verb, "join")) LobbyJoin(arg, "-", "");
-    else if (!strcmp(verb, "leave")) LobbyLeave();
-    else if (!strcmp(verb, "menustart") && g_execSelf) {
-        wchar_t w[300]; _snwprintf_s(w, _TRUNCATE, L"open %hs?Game=TransContent.TnCampaignGame", arg);
-        h_EngineExec(g_execSelf, nullptr, w, g_outDev);
-    } else Log("lobby: usage lobby create [max] | join <id> | leave | menustart <map>");
 }
 
 // ---------------------------------------------------------------- test copies: keep the window in its slot

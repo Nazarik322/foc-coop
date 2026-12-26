@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = 'FoCCoopSetup-1.0.2.exe'
+NAME = 'FoCCoopSetup-1.0.3-Dev.exe'
 BOOTSTRAP = 'd22f68a43733190004c2becfce11915f9a51c4180a002fbdde793211be46e801'
 API = 'fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da'
 LOCAL_VC = r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat'
@@ -34,7 +34,7 @@ def main():
         'Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-find',r'VC\Auxiliary\Build\vcvars32.bat'],text=True).strip()
     if not vc or not Path(vc).is_file():
         raise RuntimeError('No MSVC x86 toolchain')
-    api = dependency((ROOT/'playtest'/NAME).read_bytes())
+    api = dependency((ROOT/'playtest'/'FoCCoopSetup-1.0.2.exe').read_bytes())
     with tempfile.TemporaryDirectory() as work:
         stage = Path(work)
         for directory in ['src','third_party','relay','dev']:
