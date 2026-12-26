@@ -1,7 +1,7 @@
 """Build the campaign UI from the local 0.4 movie used by Party UI 0.6.6."""
 from foc_panel import *
 
-VERSION='1.0.7 Dev'
+VERSION='1.0.8 Dev'
 
 def panel(m):
     a=Asm(m,89929)
@@ -60,32 +60,51 @@ def panel(m):
     for i in range(4):
         slot=get(clip,'slot'+str(i))
         init+=text(clip,'no'+str(i),p('0'+str(i+1)))+setv(slot,'_alpha',p(0))
-        init+=setv(slot,'onRollOver',fn(setv(r(1),'_alpha',p(25))))+setv(slot,'onRollOut',fn(setv(r(1),'_alpha',p(0))))
+        init+=setv(slot,'onRollOver',fn(setv(r(1),'_alpha',p(25))))+setv(slot,'onRollOut',fn(setv(r(1),'_alpha',p(0))))+setv(slot,'onReleaseOutside',fn(setv(r(1),'_alpha',p(0))))
         occupied=prop('countNow')+p(i)+op(103)
         init+=setv(slot,'onRelease',fn(check+iff(state(1),iff(occupied,send(p(60+i)) if i else ret,send(p(4))))))
-    init+=setv(get(clip,'launch'),'_visible',p(False))
+
     cand=prop('candidate')
     level=get(get(par,'_parent'),'gameDifficulty')
     code=add(p(10),cand)
     for i in range(4):code=iff(eq(level,p(i)),add(p(100+20*i),cand),code)
-    selectCmd=send(code)+setv(par,'candidate',p(0))
-    cancel=iff(state(1),setv(par,'candidate',p(0))+send(p(10)))
+    selectCmd=iff(eq(cmd,p(0)),send(code)+setv(par,'candidate',p(0))+setv(par,'canPlay',p(False)))
+    cancel=iff(state(1)+eq(cmd,p(0))+op(16),setv(par,'candidate',p(0))+setv(par,'canPlay',p(False))+send(p(10)))
     approve=iff(prop('metrics'),send(p(9)),iff(prop('confirmLogs')+op(52)+op(103),send(p(8))+setv(par,'confirmLogs',p(0)),setv(par,'confirmLogs',add(op(52),p(6000)))))
-    for key,body in [('confirm',iff(state(1)+cand+p(0)+op(103)+op(16),selectCmd)),('cancel',cancel),('logs',approve)]:
+    # Use the stock hint-bar background, tab and press animations. Keep the
+    # callbacks on the outer button so Back never receives a coop command.
+    def bind(key,body):
         btn=get(clip,key)
-        init+=setv(get(btn,'glow'),'_alpha',p(0))+setv(btn,'onRelease',fn(check+body))
-        init+=setv(btn,'onRollOver',fn(setv(get(r(1),'glow'),'_alpha',p(80))))+setv(btn,'onRollOut',fn(setv(get(r(1),'glow'),'_alpha',p(0))))
+        me=r(1)
+        primary=key=='enter'
+        skin=get(me,'skin')
+        def paint(active,pressed=False):
+            alpha=(100 if primary else 18) if active else 0
+            color=0xffffff if pressed else 0xbbffff if active else 0xffd05b if primary else 0x8af0ff
+            effect=setv(get(me,'glow'),'_alpha',p(alpha))+setv(get(me,'caption'),'textColor',p(color))
+            if not primary:
+                method='pressed' if pressed else 'over' if active else 'out'
+                effect+=iff(get(skin,method),call(skin,method)+op(23))
+            return effect
+        reset=paint(False)
+        result=setv(get(btn,'glow'),'_alpha',p(0))
+        if not primary:
+            child=get(btn,'skin')
+            result+=iff(get(child,'label_txt'),setv(get(child,'label_txt'),'_visible',p(False))+
+                        setv(get(btn,'fallback'),'_visible',p(False)))
+        for event,action in [('onRollOver',paint(True)),('onRollOut',reset),('onDragOut',reset),
+                             ('onReleaseOutside',reset),('onPress',paint(True,True)),('onRelease',reset+check+body)]:
+            result+=setv(btn,event,fn(action))
+        return result
+    init+=bind('confirm',iff(state(1)+cand+p(0)+op(103)+op(16),selectCmd))
+    init+=bind('cancel',cancel)+bind('logs',approve)
     init+=setv(clip,'confirmLogs',p(0))
     play=iff(prop('chapter')+p(0)+op(103)+prop('canPlay')+op(16),send(add(p(40),prop('chapter'))))
     noLobby=state(0)+state(4)+op(17)+state(8)+op(17)
     guest=iff(prop('chapter'),iff(prop('meReady'),send(p(7)),send(p(6))))
     enter=iff(noLobby,send(p(1)),iff(state(1),iff(cand+op(18),play),iff(state(2),guest,iff(state(7)+prop('pending')+op(16),send(p(3))))))
     join=iff(noLobby,send(p(2)),send(p(5)))
-    for k,action in [('enter',enter),('join',join)]:
-        btn=get(clip,k)
-        glow=lambda v:setv(get(r(1),'glow'),'_alpha',p(v))
-        init+=setv(get(btn,'glow'),'_alpha',p(0))+setv(btn,'onRollOver',fn(glow(88)))+setv(btn,'onRollOut',fn(glow(0)))
-        init+=setv(btn,'onRelease',fn(glow(0)+check+action))
+    init+=bind('enter',enter)+bind('join',join)
     ob=r(1)
     val=lambda k:get(ob,k)
     st=lambda i:eq(val('state'),p(i))
@@ -95,14 +114,22 @@ def panel(m):
     idle=st(0)+st(4)+op(17)+st(8)+op(17)
     joined=st(1)+st(2)+op(17)
     tick=iff(browse+op(18),setv(ob,'_visible',p(False))+ret)
-    tick+=iff(st(2)+st(7)+op(17),setv(ob,'candidate',p(0)))
+    tick+=iff(st(1)+op(18),setv(ob,'candidate',p(0)))
+    tick+=iff(joined+op(18),setv(ob,'confirmLogs',p(0))+setv(ob,'seenChapter',p(0)))
+    def enable(k,condition):
+        return setv(get(ob,k),'enabled',condition)+setv(get(ob,k),'_alpha',iff(condition,p(100),p(42)))
+    ready=idle+st(1)+val('canPlay')+op(16)+val('chapter')+op(16)+op(17)+st(2)+val('chapter')+op(16)+op(17)+st(7)+val('pending')+op(16)+op(17)
+    tick+=enable('enter',ready)+setv(get(ob,'status'),'textColor',p(0x8af0ff))
     tick+=hide('enter',False)+hide('confirm',True)+hide('logs',True)+hide('cancel',True)
-    tick+=hide('join',True)+hide('launch',True)+label('heading','SQUAD','ОТРЯД')
-    tick+=text(ob,'count',p(''))+text(ob,'hint',p(''))
+    tick+=hide('join',True)+label('heading','SQUAD','ОТРЯД')
+    tick+=text(ob,'count',iff(joined,add(val('countNow'),p(' / 4')),p('')))+text(ob,'hint',p(''))
     for i in range(4):
         j=str(i)
         occupied=joined+val('countNow')+p(i)+op(103)+op(16)
         nick=val('name'+j)
+        tick+=setv(get(ob,'slot'+j),'_visible',st(1) if i else p(False))
+        tick+=setv(get(ob,'who'+j),'textColor',iff(occupied,p(0xe4ffff),p(0x89b6c4)))
+        tick+=setv(get(ob,'role'+j),'textColor',iff(occupied,iff(val('ready'+j),p(0x88ffff),p(0xffd05b)) if i else p(0xffd05b),p(0x67c7d7)))
         tick+=text(ob,'who'+j,iff(occupied,iff(nick,nick,p('...')),loc('OPEN SLOT','СВОБОДНО')))
         ping=val('ping'+j)
         suffix=iff(ping+p(-1)+op(103),add(add(p('  '),ping),loc(' ms',' мс')),p(''))
@@ -110,7 +137,7 @@ def panel(m):
         role=iff(eq(val('kick'),p(i)),loc('KICK? CLICK AGAIN','ИСКЛЮЧИТЬ? ЕЩЁ РАЗ'),add(role,suffix))
         tick+=text(ob,'role'+j,iff(occupied,role if i else loc('HOST','ХОСТ'),iff(st(1),loc('INVITE VIA STEAM','ПРИГЛАСИТЬ В STEAM'),p(''))))
     tick+=iff(op(52)+val('last')+op(11)+p(2400)+op(103),
-              label('status','NO MOD RESPONSE','МОД НЕ ОТВЕЧАЕТ')+caption('enter',p('...'))+ret)
+              enable('enter',p(False))+label('status','NO MOD RESPONSE','МОД НЕ ОТВЕЧАЕТ')+caption('enter',p('...'))+ret)
     tick+=hide('join',False)+caption('join',iff(idle,loc('JOIN FRIEND','К ДРУГУ'),loc('LEAVE LOBBY','ВЫЙТИ ИЗ ЛОББИ')))
     missing=p('')
     for mask in range(2,16,2):
@@ -121,9 +148,10 @@ def panel(m):
               text(ob,'status',iff(st(4),loc('CHECK STEAM','ПРОВЕРЬТЕ STEAM'),loc('PRIVATE GAME','ЗАКРЫТАЯ ИГРА')))+ret)
     tick+=iff(st(7),label('status','STEAM INVITE','ПРИГЛАШЕНИЕ STEAM')+
               caption('enter',iff(val('pending'),loc('ACCEPT','ПРИНЯТЬ'),loc('WAITING','ОЖИДАНИЕ')))+ret)
+    tick+=iff(st(5),hide('join',True)+label('status','LOADING CHAPTER','ЗАГРУЗКА ГЛАВЫ')+caption('enter',loc('LOADING','ЗАГРУЗКА'))+ret)
     tick+=iff(joined+op(18),label('status','CONNECTING','ПОДКЛЮЧЕНИЕ')+caption('enter',p('...'))+ret)
     tick+=hide('logs',False)+caption('logs',iff(val('metrics'),loc('Stop stats','Отключить'),iff(val('confirmLogs')+op(52)+op(103),loc('I AGREE','СОГЛАСЕН'),loc('Dev Stats','Статистика'))))
-    tick+=caption('join',add(add(loc('LEAVE  ','ВЫЙТИ  '),val('countNow')),p(' / 4')))
+
     # Use the stock chapter clip, including its localized heading and preview.
     # An acknowledged selection is highlighted once, never overwrite a later hover.
     chapterIndex=val('chapter')+p(1)+op(11)
@@ -142,36 +170,79 @@ def panel(m):
     tick+=setv(get(ob,'status'),'textColor',iff(val('chapter'),p(0xffd05b),p(0x94ffff)))
     tick+=text(ob,'status',iff(val('chapter'),add(add(loc('CHAPTER ','ГЛАВА '),val('chapter')),diff),loc('SELECT CHAPTER','ВЫБОР ГЛАВЫ')))
     tick+=iff(val('confirmLogs')+op(52)+op(103),text(ob,'hint',iff(st(1),loc('Receive game stats?','Принимать статистику игры?'),loc('Send game stats to host?','Отправлять данные игры хосту?'))))
+    tick+=iff(eq(val('failed'),p(-4)),hide('enter',True)+hide('logs',True)+text(ob,'hint',loc('Reopen lobby to replay','Создайте лобби заново'))+ret)
+    tick+=iff(st(2)+val('confirmLogs')+op(52)+op(103)+op(18)+op(16),text(ob,'hint',iff(val('chapter'),iff(val('meReady'),loc('Waiting for host','Ждём старта от хоста'),loc('Confirm readiness','Подтвердите готовность')),loc('Host is choosing','Хост выбирает главу'))))
     tick+=iff(st(2),caption('enter',iff(val('chapter'),iff(val('meReady'),loc('NOT READY','НЕ ГОТОВ'),loc('READY','ГОТОВ')),loc('WAITING FOR HOST','ЖДЁМ ХОСТА')))+ret)
     tick+=setv(get(ob,'cancel'),'_visible',val('candidate')+val('chapter')+op(17))+caption('cancel',loc('Cancel','Отмена'))
     tick+=setv(get(ob,'confirm'),'_visible',val('candidate')+p(0)+op(103))+caption('confirm',loc('Confirm','Подтвердить'))
     tick+=setv(get(ob,'enter'),'_visible',val('candidate')+op(18))+caption('enter',loc('PLAY','ИГРАТЬ'))
-    tick+=iff(val('candidate'),text(ob,'status',add(loc('CHAPTER ','ГЛАВА '),val('candidate')))+text(ob,'hint',loc('Confirm below','Подтвердите выбор внизу'))+ret)
-    tick+=iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',iff(val('chapter'),iff(val('canPlay'),loc('Chapter locked in','Выбор подтверждён'),loc('Waiting for readiness','Ждём готовности')),loc('Choose a chapter','Выберите главу'))))
+    tick+=iff(val('candidate'),text(ob,'status',add(loc('CHAPTER ','ГЛАВА '),val('candidate')))+iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',loc('Confirm below','Подтвердите выбор внизу')))+ret)
+    hint=iff(val('chapter'),iff(val('canPlay'),iff(eq(val('countNow'),p(1)),loc('Solo / invite via a slot','Соло / пригласите через слот'),loc('Squad ready','Отряд готов')),loc('Waiting for readiness','Ждём готовности')),loc('Choose a chapter','Выберите главу'))
+    hint=iff(val('failed')+p(0)+op(103),add(loc('Not ready: ','Не готовы: '),missing),hint)
+    for reason,en,ru_text in [(-1,'Check Steam invites','Проверьте окно Steam'),(-2,'Connecting players','Подключение игроков'),(-3,'Syncing chapter','Синхронизация главы')]:
+        hint=iff(eq(val('failed'),p(reason)),loc(en,ru_text),hint)
+    tick+=iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',hint))
     init+=setv(clip,'onEnterFrame',fn(tick))+call(clip,'onEnterFrame')+op(23)
     code=iff(browse,init,setv(clip,'_visible',p(False)))
     return op(136,a.bytes())+code
 
+def native_skin(symbol,depth,x,y,width,height,source_width,source_height,name):
+    mat=Bits().add(1,1).coords(round(width*65536/source_width),round(height*65536/source_height))
+    mat=mat.add(0,1).coords(px(x),px(y)).data()
+    return swf_tag(26,bytes([38])+short(depth)+short(symbol)+mat+name.encode()+b'\0')
+
 def layout():
-    # Flat controls below the map, sized to match Back in chapter coordinates.
-    def small(sid,width,height,size):
-        normal=plate(sid,width,height,[(rgba(0x0d2933),polygon(0,0,width,height))])
-        hover=plate(sid+1,width,height,[(rgba(0x226578),polygon(0,0,width,height))])
-        return normal+hover+edit(sid+2,width,height,size,0x94ffff,2)+sprite(sid+3,place(sid,1,0,0)+place(sid+1,2,0,0,'glow')+place(sid+2,3,0,4,'caption'))
-    base=small(639,110,25,13)+small(643,90,23,12)+geometry()
-    # Append native button instances before the roster sprite's ShowFrame/End.
-    pos=0
-    while pos<len(base):
-        k=h(base,pos)
-        n=u(base,pos+2) if k%64==63 else k%64
-        start=pos+(6 if k%64==63 else 2)
-        end=start+n
-        if k>>6==39 and h(base,start)==636:
-            require(base[end-4:end]==STOP,'roster frame')
-            more=place(642,39,-177,436,'cancel')+place(646,40,207,503,'logs')+place(642,41,-297,436,'confirm')
-            return base[:pos]+swf_tag(39,base[start:end-4]+more+STOP)+base[end:]
-        pos=end
-    raise ValueError('roster not found')
+    # Resolve Back from the same package used by the stock chapter hint bar.
+    # No game art is included with the mod. The host clip owns the commands.
+    defs=swf_tag(71,b'../_Shared/SharedComponents.swf\0\x01\0'+short(1)+short(647)+b'mc_panelButtonSlim\0')
+    cyan=0x8af0ff
+    gold=0xffd05b
+    pale=0xd7f8ff
+    dim=0x96bac7
+    bg=plate(620,314,496,[
+        (rgba(0x38727e,210),polygon(0,0,314,496,18)),
+        (rgba(0x020e16,248),polygon(1,1,312,494,17)),
+        (rgba(0x0b3242,235),polygon(2,2,310,52,16)),
+        (rgba(0x104452,175),polygon(2,2,310,25,15)),
+        (rgba(cyan),polygon(0,0,124,3)),
+        (rgba(0x489eae),polygon(131,0,45,2)),
+        (rgba(0x326371),polygon(15,324,284,1)),
+        (rgba(cyan),polygon(255,493,58,3))])
+    defs+=bg
+    for sid,fill,edge in [(621,0x123644,gold),(622,0x0b202e,0x497984),(638,0x137082,cyan)]:
+        defs+=plate(sid,280,59,[(rgba(fill),polygon(0,0,280,59,8)),
+            (rgba(edge),polygon(0,0,2,47)),(rgba(edge,85),polygon(43,10,1,39)),
+            (rgba(edge,115),polygon(263,58,17,1))])
+    fields=[(625,196,40,26,cyan),(626,72,29,19,pale,1),
+            (627,39,33,20,gold,2),(628,39,33,19,dim,2),
+            (629,222,27,19,pale),(630,222,22,14,gold),(631,222,22,14,dim),
+            (632,252,34,22,gold,2),(633,286,26,14,dim,2),(634,280,25,16,cyan,2)]
+    defs+=b''.join(edit(*v) for v in fields)
+    # MainMenuButton uses the 229x47 bracket sprite (366) and gold/cyan text.
+    defs+=plate(623,280,49,[(rgba(0x061d28,185),polygon(0,0,280,49,8))])
+    defs+=sprite(635,place(623,1,0,0)+native_skin(366,2,0,0,280,49,229,47,'glow')+place(632,3,14,8,'caption'))
+    for sid,width,height,size in [(639,116,26,13),(643,90,23,12),(648,220,32,16)]:
+        defs+=plate(sid,width,height,[(rgba(0x0f3d4d,145),polygon(0,0,width,height))])
+        defs+=plate(sid+1,width,height,[(rgba(0x237387,170),polygon(0,0,width,height))])
+        defs+=edit(sid+2,width,height,size,cyan,2)
+        defs+=sprite(sid+3,place(sid,1,0,0,'fallback')+
+            native_skin(647,2,width//2,0,width,height,160,25,'skin')+
+            place(sid+1,3,0,0,'glow')+place(sid+2,4,0,4,'caption'))
+    defs+=sprite(652,place(638,1,0,0))
+    body=place(620,1,0,0)+place(625,2,17,8,'heading')+place(626,3,224,13,'count')
+    for i in range(4):
+        y=63+65*i
+        row=10+4*i
+        body+=place(622 if i else 621,row,17,y)
+        body+=place(628 if i else 627,row+1,19,y+15,'no'+str(i))
+        body+=place(629,row+2,73,y+4,'who'+str(i))
+        body+=place(631 if i else 630,row+3,73,y+31,'role'+str(i))
+        body+=place(652,33+i,17,y,'slot'+str(i))
+    body+=place(634,29,17,331,'status')+place(633,31,14,356,'hint')
+    body+=place(635,30,17,385,'enter')+place(651,38,47,449,'join')
+    body+=place(634,32,-786,529,'version')
+    body+=place(642,39,-177,436,'cancel')+place(646,40,207,503,'logs')+place(642,41,-305,436,'confirm')
+    return defs+sprite(636,body)+swf_tag(56,short(1)+short(636)+b'fcRosterPanel\0')
 
 def make(m):
     require(digest(m)==MOVIE4,'source movie')
@@ -188,7 +259,8 @@ def make(m):
     badge=edit(637,228,26,15,0x98ecfa).replace(bytes([13,49])+short(93),bytes([141,49])+short(93))
     badge=swf_tag(37,badge[6:]+('FoC Co-op  '+VERSION).encode()+b'\0')
     main=swf_tag(39,m[110507:110511]+swf_tag(12,main)+m[120596:124488]+place(637,36,-595,104,'fcBuild')+m[124488:124492])
-    result=m[:87089]+layout()+chapter+m[100331:110501]+badge+main+m[124492:]
+    require(h(m,100448)==366 and h(m,100466)==366,'native menu focus sprite')
+    result=m[:87089]+m[100361:100476]+layout()+chapter+m[100331:100361]+m[100476:110501]+badge+main+m[124492:]
     return result[:4]+w(len(result))+result[8:]
 
 def local_movie():

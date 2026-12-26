@@ -43,14 +43,21 @@ static const int kTexForcedBit = 8;   // Texture2D +0x7c bit 3
 static bool TexIsForced(BYTE* o) { return (*(unsigned*)(o + 0x7c) & kTexForcedBit) != 0; }
 static void TexForce(BYTE* o) { *(unsigned*)(o + 0x7c) |= kTexForcedBit; *(DWORD*)(o + 0x88) = 0; }
 // Keep only names across ticks. GObjects can change during streaming and GC.
-static const int kTexScan = 24576, kTexPackets = 5, kTexQueue = 128;
-static const DWORD kTexPeriod = 10000, kTexLifetime = 30000;
+static const int kTexScan = 12288, kTexPackets = 3, kTexQueue = 128;
+static const DWORD kTexPeriod = 5000, kTexLifetime = 30000;
+static DWORD texWarmAt;
+static bool texWarm;
+static void TexZoneChanged() {texWarmAt=GetTickCount();texWarm=true;}
 static SRWLOCK g_texLock = SRWLOCK_INIT;
 static char g_texRx[kTexQueue][1100];
 static unsigned g_texFirst, g_texCount, g_texDropped;
 static void TexSyncQueue(const char* buf, int len) {
     if (!g_texSync || len <= 6 || len >= 1100) return;
     AcquireSRWLockExclusive(&g_texLock);
+    if (g_texCount) {
+        char* last=g_texRx[(g_texFirst+g_texCount-1)%kTexQueue];
+        if (last[len]==0 && !memcmp(last,buf,len)) {ReleaseSRWLockExclusive(&g_texLock);return;}
+    }
     if (g_texCount == kTexQueue) {
         g_texDropped++;
         g_texFirst = (g_texFirst + 1) % kTexQueue;
@@ -103,10 +110,11 @@ static void TexHostBatch(const TickObjs& t, const char* map, unsigned cls, bool 
     static DWORD completed;
     static int cursor, end, players, total;
     TArr* go = GObj();
-    if (reset || players != t.npc) { end = 0; completed = now - kTexPeriod; players = t.npc; }
+    if (reset || players != t.npc) { TexZoneChanged(); end = 0; completed = now - kTexPeriod; players = t.npc; }
     if (g_syncSock == INVALID_SOCKET || !go || !go->Data) return;
     if (!end) {
-        if (now - completed < kTexPeriod) return;
+        if(texWarm && now-texWarmAt>9000) texWarm=false;
+        if (now-completed < (texWarm?1250u:kTexPeriod)) return;
         cursor = total = 0; end = go->Num;
     }
     SyncPeer peers[8]; int count = 0;
@@ -154,7 +162,8 @@ static void TexGuestBatch(const char* map, unsigned cls, bool reset, DWORD now) 
     char line[1100]; int overflow = 0;
     for (int j = 0; j < 8 && TexPop(line); ++j) {
         char* q = line + 6;
-        if (!strncmp(q, "@map ", 5)) {
+        if (strncmp(q,"@map ",5)) continue;
+        {
             char* next = strchr(q, '\n'); if (!next) continue;
             *next = 0; if (strcmp(q + 5, map)) continue;
             q = next + 1;
@@ -172,7 +181,7 @@ static void TexGuestBatch(const char* map, unsigned cls, bool reset, DWORD now) 
     if (!g_texPending) { cursor = end = 0; return; }
     TArr* go = GObj(); if (!go || !go->Data) return;
     if (!end) {
-        if (now - completed < 1000) return;
+        if (now - completed < 450) return;
         cursor = 0; end = go->Num;
         for (auto& w : g_texWanted) if (w.name[0] && now - w.at >= kTexLifetime) TexForget(w);
     }

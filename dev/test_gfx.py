@@ -46,6 +46,7 @@ int main() {
     *(unsigned*)(texture+0x14) = 12;
     for (auto& obj : objects) obj = other;
     for (int i=0;i<80;i++) enqueue("FOCT1\n@map L01\nmetal 17\n");
+    assert(g_texCount==1);
     for (int i=0;i<10;i++) {
         visits=0; TickGfxSync(guest); assert(visits<=kTexScan); clockMs+=200;
     }
@@ -64,7 +65,8 @@ int main() {
     for (int i=0;i<12;i++) { TickGfxSync(guest); clockMs+=200; }
     assert(!TexIsForced(texture) && !g_texPending);
     enqueue("FOCT1\nabsent 8\n"); TickGfxSync(guest);
-    assert(g_texPending==1);
+    assert(!g_texPending);
+    enqueue("FOCT1\n@map L02\nabsent 8\n");TickGfxSync(guest);assert(g_texPending==1);
     clockMs+=31000;
     for (int i=0;i<12;i++) { TickGfxSync(guest); clockMs+=200; }
     assert(!g_texPending);
@@ -77,6 +79,10 @@ int main() {
         clockMs+=200;
     }
     assert(packets>5);
+    for(int i=0;i<80;i++){g_syncPeers[0].seen=clockMs;TickGfxSync(host);clockMs+=200;}
+    TexZoneChanged();int before=packets;
+    for(int i=0;i<9;i++){g_syncPeers[0].seen=clockMs;TickGfxSync(host);clockMs+=200;}
+    assert(packets>before);
     DeleteCriticalSection(&g_syncCs);
     puts("PASS gfx: backlog, deduplication, delayed loads, map change, expiry, scan and send budgets");
 }

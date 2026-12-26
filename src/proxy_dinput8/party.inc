@@ -44,6 +44,8 @@ static int PartyState(DWORD now) {
     if (!g_lobbyRole || partySession!=g_relayLobby) {
         partyChoice=0; selectedLevel=-1; kickTarget=0; partyLaunch=partyInvite=0; partySession=g_relayLobby;
     }
+    if (kickTarget && (kickSlot<1 || kickSlot>=g_relayMemberN || kickSlot>=4 ||
+        partyIds[kickSlot]!=kickTarget || now-kickAt>=4500)) kickTarget=0;
     if (g_storyStarting) return 3;
     if (!g_lobbyRole && failedSlots) return 8;
     if (!g_lobbyRole) return g_relayState[0] && strncmp(g_relayState,"stopped",7) ? 4 : 0;
@@ -53,6 +55,17 @@ static int PartyState(DWORD now) {
     if (partyLaunch && now-partyLaunch<30000) return 5;
     if (storyChapter!=partyChoice || (partyChoice && selectedLevel!=partyDifficulty)) PreviewChapter();
     return 1;
+}
+// Host and guest never use the timeout field while in the active roster.
+// A positive bitset identifies missing slots. Negative values are local UI hints.
+static int PartyHint(int state,DWORD now) {
+    if(state!=1 && state!=2) return failedSlots;
+    if(g_relayGo[0]) return -4;
+    if(state==2) return 0;
+    if(partyInvite && now-partyInvite<3500) return -1;
+    if(g_relayMemberN<1 || g_relayMemberN>4 || g_relayPeers!=g_relayMemberN-1) return -2;
+    if(storyChapter!=partyChoice || (partyChoice && partyDifficulty!=selectedLevel)) return -3;
+    return partyChoice ? (((1<<g_relayMemberN)-1)&~readyMask&14) : 0;
 }
 static void PartyAction(int command,DWORD now) {
     if (!g_storyFront || !command) return;
@@ -149,9 +162,9 @@ static int PollPartyMovie(BYTE* movie,int state,int slot,bool report) {
     args[23].value=(selfSlot>0 && selfSlot<4 && (readyMask&(1<<selfSlot)))?1.f:0.f;
     args[24].value=(float)partyMetrics;
     args[25].value=(float)((kickTarget && GetTickCount()-kickAt<4500)?kickSlot:0);
-    args[26].value=(float)failedSlots;
+    args[26].value=(float)PartyHint(state,GetTickCount());
     args[27].value=(float)partyDifficulty;
-    args[28].value=(g_relayMemberN>=1 && g_relayMemberN<=4 && readyMask==(1<<g_relayMemberN)-1 && g_relayPeers==g_relayMemberN-1 && partyChoice==storyChapter && selectedLevel==partyDifficulty)?1.f:0.f;
+    args[28].value=(state==1 && !g_relayGo[0] && selfSlot==0 && partyChoice>0 && g_relayMemberN>=1 && g_relayMemberN<=4 && readyMask==(1<<g_relayMemberN)-1 && g_relayPeers==g_relayMemberN-1 && partyChoice==storyChapter && selectedLevel==partyDifficulty)?1.f:0.f;
     args[29].value=(float)((loadedMask>>slot)&1);
     DWORD arr[3]={(DWORD)(UINT_PTR)args,_countof(args),_countof(args)};
     CallThis3(base+(0x452ed0-0x400000),movie,(DWORD)(UINT_PTR)&result,(DWORD)(UINT_PTR)fstr,(DWORD)(UINT_PTR)arr);

@@ -1,4 +1,4 @@
-"""Exercise the actual 1.0.7 Scaleform action bytes with a simulated Steam peer.
+"""Exercise the actual 1.0.8 Scaleform action bytes with a simulated Steam peer.
 
 Requires the local source movie used by native_panel. No game or Steam launch.
 """
@@ -50,9 +50,16 @@ class Session(State):
         self.invoke(self.me,'attachMovie',['fcRosterPanel','fcRoster',5])
         for name in ['confirm','cancel','logs']:
             self.panel[name]=Clip(_parent=self.panel,glow=Clip(),caption={})
+        self.skin_events=[]
+        for name in ('join','confirm','cancel','logs'):
+            self.panel[name]['skin']=Clip(label_txt={'text':''},over=True,out=True,pressed=True)
+            self.panel[name]['fallback']=Clip()
         self.load()
 
     def invoke(self, obj, method, args):
+        if method in ('over','out','pressed') and obj and obj.get(method) is True:
+            self.skin_events.append(method)
+            return None
         if method=='splice' and obj is self.me['btnArray']:
             assert args[:2]==[1,0]
             obj.insert(1,args[2])
@@ -85,6 +92,15 @@ def verify(programs, ru):
     assert solo.screen['_xscale'] == 100
 
     s = Session(programs, ru)
+    assert not s.panel['join']['fallback']['_visible']
+    for action in ['onRollOver','onPress','onReleaseOutside']:
+        s.invoke(s.panel['join'],action,[])
+    assert s.skin_events[-3:]==['over','pressed','out']
+    assert s.panel['join']['glow']['_alpha']==0
+    s.invoke(s.panel['enter'],'onRollOver',[])
+    assert s.panel['enter']['glow']['_alpha']==100
+    s.invoke(s.panel['enter'],'onRollOut',[])
+    assert s.panel['enter']['glow']['_alpha']==0
     assert s.screen['_xscale'] == 65 and s.panel['_visible']
     # Neither old entry point may call the stock multiplayer lobby.
     s.invoke(s.g, 'fcPick', [])
@@ -97,6 +113,9 @@ def verify(programs, ru):
     assert s.poll(0) == 4101
     assert s.poll(1, 1, nick='Игрок') == 4100
     assert s.values()['who0'] == 'Игрок'
+    assert s.values()['count']=='1 / 4'
+    assert not s.panel['enter']['enabled']
+    assert s.panel['slot1']['_visible'] and not s.panel['slot0']['_visible']
     s.press('slot0')
     assert s.poll(1, 1) == 4100
     for i in (1, 2, 3):
@@ -135,6 +154,7 @@ def verify(programs, ru):
     assert s.poll(1,1,1,difficulty=2) == 4141
     s.poll(1,2,1,slot=1,ready=1,ping=82,play=0)
     assert '82' in s.values()['role1']
+    assert not s.panel['enter']['enabled'] and s.panel['enter']['_alpha']==42
     s.click()
     assert s.poll(1,2,1) == 4100
     s.frame(2501)
@@ -165,7 +185,16 @@ def verify(programs, ru):
     assert guest.poll(2, 2, 5, share=1) == 4108
     guest.press('logs')
     assert guest.poll(2, 2, 5) == 4109
+    assert not guest.panel['slot2']['_visible']
     assert not guest.log
+    s.poll(1,4,1,failed=10,play=0)
+    assert s.values()['hint'].endswith('2 4')
+    s.poll(1,4,1,failed=-2,play=0)
+    assert s.values()['hint']==('Подключение игроков' if ru else 'Connecting players')
+    s.poll(5,4,1)
+    assert not s.panel['join']['_visible'] and not s.panel['enter']['enabled']
+    s.poll(1,4,1,failed=-4)
+    assert not s.panel['enter']['_visible'] and s.panel['join']['_visible']
     guest.g['fcBrowse'] = False
     assert guest.poll(2, 2) == 0 and not guest.panel['_visible']
 
@@ -217,6 +246,18 @@ int main(int argc,char** argv){
 
 if __name__ == '__main__':
     import sys
+    from foc_panel import BASE,unpack
+    components=unpack((BASE/'UI_GFxShared_p.xxx').read_bytes())
+    assert b'mc_panelButtonSlim\0' in components and b'mc_buttonHintBar\0' in components
+    assert b'../_Shared/SharedComponents.swf\0\x01\0\x01\0\x87\x02mc_panelButtonSlim\0' in new
+    assert new.count(b'mc_panelButtonSlim\0')==1
+    placements={}
+    for code,start,end in tag_seq(new,21,len(new)):
+        if code!=39:continue
+        sid=h(new,start)
+        if sid not in (635,642,646,651):continue
+        placements[sid]=[h(new,a+3) for tag,a,b in tag_seq(new,start+4,end) if tag==26]
+    assert 366 in placements[635] and all(647 in placements[k] for k in (642,646,651))
     programs = decode_movie()
     if len(sys.argv)>1: play_path(programs,sys.argv[1])
     for lang in (True, False):

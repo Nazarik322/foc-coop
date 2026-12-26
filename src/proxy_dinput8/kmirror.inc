@@ -110,7 +110,7 @@ static int KMirrorInput(BYTE* op, const char* cls) {
     return -1;
 }
 static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismetLog, host, game thread
-    if (strstr(cls,"Streaming") || !strcmp(cls,"SeqAct_SetActiveCheckpoint") || !strcmp(cls,"SeqAct_Teleport")) TpStreamGuard(cls);   // SeqAct_SetStreamingState, SeqAct_LevelStreaming, ...
+    if (strstr(cls,"Streaming") || !strcmp(cls,"SeqAct_SetActiveCheckpoint") || !strcmp(cls,"SeqAct_Teleport")) {TexZoneChanged(); TpStreamGuard(cls);}   // SeqAct_SetStreamingState, SeqAct_LevelStreaming, ...
     if (!g_kMirror || g_syncSock == INVALID_SOCKET) return;
     int in = KMirrorInput(op, cls);
     if (in < 0) {

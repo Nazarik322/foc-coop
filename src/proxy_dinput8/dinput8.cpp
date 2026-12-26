@@ -228,7 +228,7 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.7 Dev"
+#define FOC_VERSION "1.0.8 Dev"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }
@@ -237,10 +237,12 @@ static bool g_cineHide = true;  // ini cinehide: guests hide other players' pawn
 static bool g_partShow = true;  // ini partshow: show other players' body parts the game hid on this copy (scene.inc, B63)
 static bool g_sceneTp = true;   // ini scenetp: after a cutscene everybody is moved to the player who triggered it (scene.inc)
 static void SyncNoteOut(SOCKET s);
+static void SyncClosed(SOCKET s);
 static bool SyncFilterIn(const char* buf, int len, const sockaddr* from);
 static int WSAAPI h_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
     int r = o_sendto(s, buf, len, flags, to, tolen);
-    SyncNoteOut(s);
+    if (r>0 && to && tolen>=sizeof(sockaddr_in) && to->sa_family==AF_INET &&
+        ((const sockaddr_in*)to)->sin_addr.s_addr==htonl(INADDR_LOOPBACK)) SyncNoteOut(s);
     if (g_traceLen && len == g_traceLen) { static volatile LONG nTr = 0; if (InterlockedIncrement(&nTr) <= 3) LogCallers("sendto len match"); }
     if (InterlockedIncrement(&g_netLines) < 4000) {
         Log("NET sendto sock=%u len=%d ret=%d", (unsigned)s,len,r);
@@ -251,9 +253,19 @@ static int WSAAPI h_sendto(SOCKET s, const char* buf, int len, int flags, const 
 static int WSAAPI h_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* from, int* fromlen) {
     int fl0 = fromlen ? *fromlen : 0;
     int r = o_recvfrom(s, buf, len, flags, from, fromlen);
-    for (int k = 0; r > 0 && k < 16 && SyncFilterIn(buf, r, from); k++) {   // our sync snapshots never reach the game
-        if (fromlen) *fromlen = fl0;
-        r = o_recvfrom(s, buf, len, flags, from, fromlen);
+    for (unsigned consumed=0; r>0 && from && fromlen && *fromlen>=sizeof(sockaddr_in) &&
+             from->sa_family==AF_INET && ((const sockaddr_in*)from)->sin_addr.s_addr==htonl(INADDR_LOOPBACK);) {
+        SyncNoteOut(s);
+        if (!SyncFilterIn(buf,r,from)) break;
+        if(flags & MSG_PEEK) {
+            *fromlen=fl0;
+            r=o_recvfrom(s,buf,len,flags & ~MSG_PEEK,from,fromlen);
+            if(r<=0) break;
+        }
+        // Yield before reading another datagram. Never forward a mod packet to UE3.
+        *fromlen=fl0;
+        if (++consumed>=32) {r=SOCKET_ERROR; WSASetLastError(WSAEWOULDBLOCK);break;}
+        r=o_recvfrom(s,buf,len,flags,from,fromlen);
     }
     InterlockedIncrement(&g_recvfromCalls);
     if (r < 0) {
@@ -337,6 +349,7 @@ static SOCKET WSAAPI h_socket(int af, int type, int proto) {
 }
 
 static int WSAAPI h_closesocket(SOCKET s) {
+    SyncClosed(s);
     Log("NET closesocket %u", (unsigned)s);
     return o_close(s);
 }

@@ -322,9 +322,23 @@ static int IsLobbyMember(uint64_t sid) {
     return 0;
 }
 static Peer* FindPeer(uint64_t sid) { for (int i = 0; i < g_npeers; i++) if (g_peers[i].id == sid) return &g_peers[i]; return NULL; }
+static SOCKET GameSocket(void) {
+    SOCKET s=socket(AF_INET,SOCK_DGRAM,IPPROTO_UDP);
+    int target=256*1024;
+    if(s!=INVALID_SOCKET) {
+        int opts[]={SO_RCVBUF,SO_SNDBUF};
+        for(int i=0;i<2;++i){
+            int size=0,len=sizeof(size);
+            if(!getsockopt(s,SOL_SOCKET,opts[i],(char*)&size,&len) && size<target &&
+               setsockopt(s,SOL_SOCKET,opts[i],(const char*)&target,sizeof(target)))
+                printf("socket buffer unchanged: %d\n",WSAGetLastError());
+        }
+    }
+    return s;
+}
 static Peer* AddPeer(uint64_t sid) {
     if (g_npeers >= MAXPEERS) return NULL;
-    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    SOCKET s = GameSocket();
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
     if (s == INVALID_SOCKET) return NULL;
     u_long nb = 1;
@@ -522,7 +536,7 @@ static void SvcCommand(const char* c) {
         uint64_t h = 0; int port = 7790; sscanf(c + 8, "%llu %d", &h, &port);
         if (g_cs == INVALID_SOCKET || port != g_localPort) {
             if (g_cs != INVALID_SOCKET) closesocket(g_cs);
-            g_cs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+            g_cs = GameSocket();
             struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((u_short)port);
             if (bind(g_cs, (struct sockaddr*)&a, sizeof(a))) { SvcEvent("connectfail port %d busy", port); closesocket(g_cs); g_cs = INVALID_SOCKET; return; }
             u_long nb = 1; ioctlsocket(g_cs, FIONBIO, &nb);
@@ -799,8 +813,11 @@ static void PumpSteam(void) {
 }
 static void PumpLocal(void) {
     char buf[2048];
+    static unsigned cursor;
     if (g_isHost || g_isSvc) {
-        for (int i = 0; i < g_npeers; i++) {
+        unsigned first=g_npeers ? cursor++ % g_npeers : 0;
+        for (int turn=0;turn<g_npeers;turn++) {
+            int i=(int)((first+turn)%g_npeers);
             int n;
             for (int j = 0; j < LOCAL_BATCH && (n = recv(g_peers[i].s, buf, sizeof(buf), 0)) > 0; j++) {
                 /* One-shot script changes must survive network loss. Leave
@@ -985,7 +1002,7 @@ int main(int argc, char** argv) {
     } else if (g_isList) {
         RequestList();
     } else {
-        g_cs = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        g_cs = GameSocket();
         struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((u_short)g_localPort);
         if (bind(g_cs, (struct sockaddr*)&a, sizeof(a))) { SetState("local port busy"); return 5; }
         u_long nb = 1; ioctlsocket(g_cs, FIONBIO, &nb);

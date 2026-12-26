@@ -56,12 +56,26 @@ static int PriPlayerId(BYTE* pc);   // scene.inc
 static void SyncInit() { InitializeCriticalSection(&g_syncCs); InitializeCriticalSection(&g_gpCs); g_gpCsInit = true; }
 
 // sendto hook: remember the game's socket
-static void SyncNoteOut(SOCKET s) { if (g_syncOn) g_syncSock = s; }
+static void SyncClosed(SOCKET s) {
+    if (!g_gpCsInit) return;
+    EnterCriticalSection(&g_syncCs);
+    if (s==g_syncSock) {
+        g_syncSock=INVALID_SOCKET; g_syncNPeers=0; g_syncRx[0]=0;
+        g_syncRxAt=0; g_syncRxSeq=0;
+    }
+    LeaveCriticalSection(&g_syncCs);
+}
+static void SyncNoteOut(SOCKET s) {
+    if (!g_syncOn || !g_gpCsInit || s==g_syncSock) return;
+    EnterCriticalSection(&g_syncCs);
+    if (g_syncSock==INVALID_SOCKET) g_syncSock=s;
+    LeaveCriticalSection(&g_syncCs);
+}
 
 // recvfrom hook: true = our snapshot (consumed, the game must not see it). Other datagrams register their sender as a
 // peer (on the host these are the guests).
 static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
-    if (!g_syncOn) return false;
+    if (!g_syncOn || !g_gpCsInit) return false;
     if (len >= 6 && !memcmp(buf, "FOCR1\n", 6)) { RecordReady(buf,len); return true; }
     if (len >= 6 && !memcmp(buf, "FOCT1\n", 6)) { TexSyncQueue(buf, len); return true; }   // host -> guest: forced texture names (gfxsync.inc)
     if (len >= 6 && !memcmp(buf, "FOCK1\n", 6)) { KMirrorQueue(buf, len); return true; }   // host -> guest: Kismet op to run (kmirror.inc)
@@ -85,8 +99,19 @@ static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
         return true;
     }
     if (len >= (int)sizeof(kSyncMagic) - 1 && !memcmp(buf, kSyncMagic, sizeof(kSyncMagic) - 1)) {
-        int n = len < (int)sizeof(g_syncRx) - 1 ? len : (int)sizeof(g_syncRx) - 1;
-        EnterCriticalSection(&g_syncCs); memcpy(g_syncRx, buf, n); g_syncRx[n] = 0; g_syncRxAt=GetTickCount(); LeaveCriticalSection(&g_syncCs);
+        if (len>=sizeof(g_syncRx) || len<11 || memcmp(buf+6,"seq=",4)) return true;
+        unsigned seq=0; int i=10;
+        while(i<len && buf[i]>='0' && buf[i]<='9'){
+            if(seq>214748364u) return true;
+            seq=10*seq+unsigned(buf[i++]-'0');
+        }
+        if(!seq || seq>2147483647u || i>=len || buf[i]!='\n') return true;
+        DWORD now=GetTickCount();
+        EnterCriticalSection(&g_syncCs);
+        if (seq>(unsigned)g_syncRxSeq || now-g_syncRxAt>=10000) {
+            memcpy(g_syncRx,buf,len); g_syncRx[len]=0; g_syncRxAt=now; g_syncRxSeq=seq;
+        }
+        LeaveCriticalSection(&g_syncCs);
         InterlockedIncrement(&g_syncRxCount);
         return true;
     }
@@ -95,8 +120,13 @@ static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
         EnterCriticalSection(&g_syncCs);
         int i = 0;
         for (; i < g_syncNPeers; i++) if (g_syncPeers[i].addr.sin_addr.s_addr == in->sin_addr.s_addr && g_syncPeers[i].addr.sin_port == in->sin_port) break;
-        if (i == g_syncNPeers && g_syncNPeers < 8) { g_syncPeers[i].addr = *in; g_syncNPeers++; }
-        if (i < 8) g_syncPeers[i].seen = GetTickCount();
+        DWORD now=GetTickCount();
+        if (i==g_syncNPeers) {
+            for(int j=0;j<g_syncNPeers;j++) if(now-g_syncPeers[j].seen>=10000){i=j;break;}
+            if (i==g_syncNPeers && i<8) ++g_syncNPeers;
+            if (i<8) g_syncPeers[i].addr=*in;
+        }
+        if (i<8) g_syncPeers[i].seen=now;
         LeaveCriticalSection(&g_syncCs);
     }
     return false;
@@ -348,7 +378,7 @@ static void SyncInstallBink() {
 // SendReady echoes the current host load identifier only on a matching story map.
 // guest -> host: "FOCP1\nx y z controllerState cine" four times a second while the guest has a pawn (host: reconcile)
 static void SendPos(const TickObjs& t) {
-    static DWORD last = 0; if (t.ngame > 0 || GetTickCount() - last < 250 || g_syncSock == INVALID_SOCKET) return;
+    static DWORD last = 0; if (t.ngame > 0 || GetTickCount() - last < 125 || g_syncSock == INVALID_SOCKET) return;
     BYTE* pc = nullptr; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) pc = t.pc[a];
     BYTE* pw = pc ? PawnOf(pc) : nullptr; if (!pw) return;
     last = GetTickCount();

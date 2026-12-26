@@ -46,7 +46,7 @@ int main(){
     assert(g_lobbyRole==1 && g_lobbyType==2 && g_lobbyMax==4);
     g_relayLobby=2345;strcpy_s(g_relayRole,"host");
     g_relayMemberN=1;
-    choose(4);assert(command=="invite");command.clear();
+    choose(4);assert(command=="invite" && PartyHint(1,20000)==-1);command.clear();
     choose(4);assert(command.empty());
     choose(13);assert(partyChoice==0);
     choose(12);assert(g_hostMapStory==1 && partyChoice==2 && travel.empty());
@@ -55,7 +55,9 @@ int main(){
     storyStatusAt=0;choose(42);assert(travel.empty());
     storyStatusAt=20000;storyChapter=1;choose(42);assert(travel.empty());
     storyChapter=2;choose(42);assert(travel.empty());
-    readyMask=3;choose(41);assert(travel.empty());choose(42);
+    readyMask=1;assert(PartyHint(1,24000)==2);
+    g_relayPeers=0;assert(PartyHint(1,24000)==-2);g_relayPeers=1;
+    readyMask=3;assert(!PartyHint(1,24000));choose(41);assert(travel.empty());choose(42);
     assert(travel=="open L02_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4");
     travel.clear();choose(42);assert(travel.empty());
     g_relayLobby=3456;choose(42);assert(travel.empty());

@@ -133,7 +133,7 @@ sealed class FoCLogs : Form {
                     w.WriteLine("Capture: "+end);
                     if(since.Year>2000)w.WriteLine("Start UTC (estimated for export): "+since.ToString("o"));
                     w.WriteLine("Game events: "+count+" / elapsed ms: "+maxMs);
-                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.7.txt"))?"1.0.7 Dev":File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
+                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.8.txt"))?"1.0.8 Dev":File.Exists(Path.Combine(relay,"dev-1.0.7.txt"))?"1.0.7 Dev":File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
                     w.WriteLine("Network samples: "+(samples.Length>0?"yes":"none"));
                     if(count==0)w.WriteLine("No current game trace. Check mod installation.");
                 }
