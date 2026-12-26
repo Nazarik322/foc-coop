@@ -66,7 +66,7 @@ int main(){
     choose(101);assert(partyChoice==1 && selectedLevel==0);
     choose(10);assert(partyChoice==0);
     choose(12);storyChapter=2;g_relayMemberN=1;g_relayPeers=0;readyMask=1;
-    choose(42);assert(!travel.empty() && StoryLaunchGuestCount()==0);
+    choose(42);assert(travel=="open L02_Test" && StoryLaunchGuestCount()==0 && !storyPlayLobby && !g_hostBoundPort && !g_hosting && !g_captureBind);
     puts("PASS: native Scaleform commands, private lobby, invitations, guest isolation, launch gating");
 }
 '''

@@ -1,7 +1,7 @@
 """Build the campaign UI from the local 0.4 movie used by Party UI 0.6.6."""
 from foc_panel import *
 
-VERSION='1.0.5 Dev'
+VERSION='1.0.6 Dev'
 
 def panel(m):
     a=Asm(m,89929)
@@ -71,7 +71,7 @@ def panel(m):
     selectCmd=send(code)+setv(par,'candidate',p(0))
     cancel=iff(state(1),setv(par,'candidate',p(0))+send(p(10)))
     approve=iff(prop('metrics'),send(p(9)),iff(prop('confirmLogs')+op(52)+op(103),send(p(8))+setv(par,'confirmLogs',p(0)),setv(par,'confirmLogs',add(op(52),p(6000)))))
-    for key,body in [('cancel',cancel),('logs',approve)]:
+    for key,body in [('confirm',iff(state(1)+cand+p(0)+op(103)+op(16),selectCmd)),('cancel',cancel),('logs',approve)]:
         btn=get(clip,key)
         init+=setv(get(btn,'glow'),'_alpha',p(0))+setv(btn,'onRelease',fn(check+body))
         init+=setv(btn,'onRollOver',fn(setv(get(r(1),'glow'),'_alpha',p(80))))+setv(btn,'onRollOut',fn(setv(get(r(1),'glow'),'_alpha',p(0))))
@@ -79,7 +79,7 @@ def panel(m):
     play=iff(prop('chapter')+p(0)+op(103)+prop('canPlay')+op(16),send(add(p(40),prop('chapter'))))
     noLobby=state(0)+state(4)+op(17)+state(8)+op(17)
     guest=iff(prop('chapter'),iff(prop('meReady'),send(p(7)),send(p(6))))
-    enter=iff(noLobby,send(p(1)),iff(state(1),iff(cand+p(0)+op(103),selectCmd,play),iff(state(2),guest,iff(state(7)+prop('pending')+op(16),send(p(3))))))
+    enter=iff(noLobby,send(p(1)),iff(state(1),iff(cand+op(18),play),iff(state(2),guest,iff(state(7)+prop('pending')+op(16),send(p(3))))))
     join=iff(noLobby,send(p(2)),send(p(5)))
     for k,action in [('enter',enter),('join',join)]:
         btn=get(clip,k)
@@ -96,7 +96,7 @@ def panel(m):
     joined=st(1)+st(2)+op(17)
     tick=iff(browse+op(18),setv(ob,'_visible',p(False))+ret)
     tick+=iff(st(2)+st(7)+op(17),setv(ob,'candidate',p(0)))
-    tick+=hide('logs',True)+hide('cancel',True)
+    tick+=hide('enter',False)+hide('confirm',True)+hide('logs',True)+hide('cancel',True)
     tick+=hide('join',True)+hide('launch',True)+label('heading','SQUAD','ОТРЯД')
     tick+=text(ob,'count',p(''))+text(ob,'hint',p(''))
     for i in range(4):
@@ -122,7 +122,7 @@ def panel(m):
     tick+=iff(st(7),label('status','STEAM INVITE','ПРИГЛАШЕНИЕ STEAM')+
               caption('enter',iff(val('pending'),loc('ACCEPT','ПРИНЯТЬ'),loc('WAITING','ОЖИДАНИЕ')))+ret)
     tick+=iff(joined+op(18),label('status','CONNECTING','ПОДКЛЮЧЕНИЕ')+caption('enter',p('...'))+ret)
-    tick+=hide('logs',False)+caption('logs',iff(val('metrics'),loc('STOP LOGS','ОТКЛЮЧИТЬ ЛОГИ'),iff(val('confirmLogs')+op(52)+op(103),loc('I AGREE','СОГЛАСЕН'),loc('SHARE STATS','ОБМЕН ЛОГАМИ'))))
+    tick+=hide('logs',False)+caption('logs',iff(val('metrics'),loc('Stop stats','Отключить'),iff(val('confirmLogs')+op(52)+op(103),loc('I AGREE','СОГЛАСЕН'),loc('Dev Stats','Статистика'))))
     tick+=caption('join',add(add(loc('LEAVE  ','ВЫЙТИ  '),val('countNow')),p(' / 4')))
     # Use the stock chapter clip, including its localized heading and preview.
     # An acknowledged selection is highlighted once, never overwrite a later hover.
@@ -143,15 +143,22 @@ def panel(m):
     tick+=text(ob,'status',iff(val('chapter'),add(add(loc('CHAPTER ','ГЛАВА '),val('chapter')),diff),loc('SELECT CHAPTER','ВЫБОР ГЛАВЫ')))
     tick+=iff(val('confirmLogs')+op(52)+op(103),text(ob,'hint',iff(st(1),loc('Receive game stats?','Принимать статистику игры?'),loc('Send game stats to host?','Отправлять данные игры хосту?'))))
     tick+=iff(st(2),caption('enter',iff(val('chapter'),iff(val('meReady'),loc('NOT READY','НЕ ГОТОВ'),loc('READY','ГОТОВ')),loc('WAITING FOR HOST','ЖДЁМ ХОСТА')))+ret)
-    tick+=setv(get(ob,'cancel'),'_visible',val('candidate')+val('chapter')+op(17))+caption('cancel',loc('CANCEL SELECTION','ОТМЕНИТЬ ВЫБОР'))
-    tick+=caption('enter',iff(val('candidate'),add(loc('CONFIRM ','ВЫБРАТЬ '),val('candidate')),loc('PLAY','ИГРАТЬ')))
+    tick+=setv(get(ob,'cancel'),'_visible',val('candidate')+val('chapter')+op(17))+caption('cancel',loc('Cancel','Отмена'))
+    tick+=setv(get(ob,'confirm'),'_visible',val('candidate')+p(0)+op(103))+caption('confirm',loc('Confirm','Подтвердить'))
+    tick+=setv(get(ob,'enter'),'_visible',val('candidate')+op(18))+caption('enter',loc('PLAY','ИГРАТЬ'))
+    tick+=iff(val('candidate'),text(ob,'status',add(loc('CHAPTER ','ГЛАВА '),val('candidate')))+text(ob,'hint',loc('Confirm below','Подтвердите выбор внизу'))+ret)
     tick+=iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',iff(val('chapter'),iff(val('canPlay'),loc('Chapter locked in','Выбор подтверждён'),loc('Waiting for readiness','Ждём готовности')),loc('Choose a chapter','Выберите главу'))))
     init+=setv(clip,'onEnterFrame',fn(tick))+call(clip,'onEnterFrame')+op(23)
     code=iff(browse,init,setv(clip,'_visible',p(False)))
     return op(136,a.bytes())+code
 
 def layout():
-    base=geometry()
+    # Flat controls below the map, sized to match Back in chapter coordinates.
+    def small(sid,width,height,size):
+        normal=plate(sid,width,height,[(rgba(0x0d2933),polygon(0,0,width,height))])
+        hover=plate(sid+1,width,height,[(rgba(0x226578),polygon(0,0,width,height))])
+        return normal+hover+edit(sid+2,width,height,size,0x94ffff,2)+sprite(sid+3,place(sid,1,0,0)+place(sid+1,2,0,0,'glow')+place(sid+2,3,0,4,'caption'))
+    base=small(639,110,25,13)+small(643,90,23,12)+geometry()
     # Append native button instances before the roster sprite's ShowFrame/End.
     pos=0
     while pos<len(base):
@@ -161,7 +168,7 @@ def layout():
         end=start+n
         if k>>6==39 and h(base,start)==636:
             require(base[end-4:end]==STOP,'roster frame')
-            more=place(635,39,17,503,'cancel')+place(635,40,-300,503,'logs')
+            more=place(642,39,-177,436,'cancel')+place(646,40,207,503,'logs')+place(642,41,-297,436,'confirm')
             return base[:pos]+swf_tag(39,base[start:end-4]+more+STOP)+base[end:]
         pos=end
     raise ValueError('roster not found')

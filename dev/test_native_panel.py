@@ -1,4 +1,4 @@
-"""Exercise the actual 1.0.5 Scaleform action bytes with a simulated Steam peer.
+"""Exercise the actual 1.0.6 Scaleform action bytes with a simulated Steam peer.
 
 Requires the local source movie used by native_panel. No game or Steam launch.
 """
@@ -48,7 +48,7 @@ class Session(State):
 
         from menu_vm import Clip
         self.invoke(self.me,'attachMovie',['fcRosterPanel','fcRoster',5])
-        for name in ['cancel','logs']:
+        for name in ['confirm','cancel','logs']:
             self.panel[name]=Clip(_parent=self.panel,glow=Clip(),caption={})
         self.load()
 
@@ -116,7 +116,9 @@ def verify(programs, ru):
         s.choose(n-1)
         assert s.poll(1, 2) == 4100
         assert s.panel['candidate'] == n
-        s.click()
+        assert s.panel['confirm']['_visible'] and not s.panel['enter']['_visible']
+        assert s.panel['confirm']['caption']['text']==('Подтвердить' if ru else 'Confirm')
+        s.press('confirm')
         assert s.poll(1, 2) == 4110+n
         s.click()
         assert s.poll(1, 2, n) == 4100
@@ -127,7 +129,7 @@ def verify(programs, ru):
     assert s.poll(1,1) == 4110
     s.screen['gameDifficulty']=2
     s.choose(0)
-    s.click()
+    s.press('confirm')
     assert s.poll(1,1,1,difficulty=2) == 4241
     s.click()
     assert s.poll(1,1,1,difficulty=2) == 4141
@@ -168,8 +170,55 @@ def verify(programs, ru):
     assert guest.poll(2, 2) == 0 and not guest.panel['_visible']
 
 
+def play_path(programs, native):
+    # Feed commands emitted by the generated AVM1 onRelease handlers directly
+    # to the compiled DLL action handler. Only the engine and Steam are stubs.
+    import subprocess, tempfile
+    from pathlib import Path
+    from test_party import STUB
+    vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat')
+    inc=Path(native).resolve()/'src/proxy_dinput8'
+    test=STUB[:STUB.index('int main(){')]+r"""
+int main(int argc,char** argv){
+    assert(argc==5);
+    int count=atoi(argv[1]);
+    choose(atoi(argv[2]));started();assert(g_lobbyRole==1);
+    g_relayLobby=2345;strcpy_s(g_relayRole,"host");
+    g_relayMemberN=count;g_relayPeers=count-1;
+    choose(atoi(argv[3]));assert(partyChoice==1 && selectedLevel==0);
+    storyChapter=1;partyDifficulty=0;readyMask=(1<<count)-1;
+    choose(atoi(argv[4]));
+    assert(travel==(count==1?"open L01_Test":"open L01_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4"));
+    assert(StoryLaunchGuestCount()==count-1);
+    assert(bool(g_captureBind)==(count>1));
+}
+"""
+    with tempfile.TemporaryDirectory() as work:
+        (Path(work)/'play.cpp').write_text(test,encoding='utf8')
+        subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc /I"{inc}" play.cpp',cwd=work,shell=True,check=True)
+        for count in range(1,5):
+            for ru in (True,False):
+                s=Session(programs,ru)
+                s.poll(0)
+                s.click()
+                create=s.poll(0)-4100
+                s.poll(1,count)
+                s.screen['gameDifficulty']=0
+                s.choose(0)
+                s.poll(1,count)
+                s.press('confirm')
+                confirm=s.poll(1,count,1,difficulty=0)-4100
+                s.click()
+                play=s.poll(1,count,1,difficulty=0)-4100
+                assert (create,confirm,play)==(1,101,41)
+                subprocess.run([Path(work)/'play.exe',*map(str,(count,create,confirm,play))],cwd=work,check=True,timeout=10)
+    print("PASS: RU/EN Create -> Confirm -> Play -> PartyAction -> captured travel, 1-4 simulated members")
+
+
 if __name__ == '__main__':
+    import sys
     programs = decode_movie()
+    if len(sys.argv)>1: play_path(programs,sys.argv[1])
     for lang in (True, False):
         verify(programs, lang)
     print('PASS: Scaleform host and guest, 13 chapters, roster, Cyrillic, stale relay, solo isolation')

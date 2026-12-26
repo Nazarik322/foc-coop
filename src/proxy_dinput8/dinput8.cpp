@@ -228,7 +228,7 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.5 Dev"
+#define FOC_VERSION "1.0.6 Dev"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }

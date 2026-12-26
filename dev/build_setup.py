@@ -41,7 +41,7 @@ def smoke(setup,game,payload,menu=None):
         stock=[f.with_name(f.name+('.foc-preview02.original' if i==0 else '.foc-ui061.original'))
                for i,f in enumerate(targets)]
         prior=[f.with_name(f.name+'.foc-dev103.previous') for f in targets]
-        saved=[f.with_name(f.name+'.foc-dev105.previous') for f in targets]
+        saved=[f.with_name(f.name+'.foc-dev106.previous') for f in targets]
         for f,backup in zip(targets,stock):
             src=menu/backup.name
             shutil.copyfile(src if src.is_file() else menu/f.name,f)
@@ -94,7 +94,7 @@ def smoke(setup,game,payload,menu=None):
         with (relay/'steam_api.dll').open('rb'):
             run('--remove',False)
         assert digest(mod)==digest(payload[0]) and digest(relay/'FoCRelay.exe')==digest(payload[1])
-        assert (relay/'dev-1.0.5.txt').exists() and not list(bin.glob('foc-setup-*'))
+        assert (relay/'dev-1.0.6.txt').exists() and not list(bin.glob('foc-setup-*'))
         mod.write_bytes(b'changed')
         run('--remove',False)
         assert mod.read_bytes()==b'changed' and (relay/'FoCRelay.exe').exists()
@@ -116,12 +116,13 @@ def smoke(setup,game,payload,menu=None):
             return old
         # Upgrade a copy of the active 1.0.4 install without executing old binaries.
         live=game.resolve().parent
-        old104=live/'foc_relay/dev-1.0.4.txt'
+        rev=105 if (live/'foc_relay/dev-1.0.5.txt').exists() else 104
+        old104=live/f'foc_relay/dev-1.0.{rev-100}.txt' 
         if old104.exists():
             for dst in [*legacy[:3],relay/old104.name]:
                 shutil.copyfile(live/dst.relative_to(bin),dst)
             for dst in targets:
-                oldsave=dst.with_name(dst.name+'.foc-dev104.previous')
+                oldsave=dst.with_name(dst.name+f'.foc-dev{rev}.previous')
                 shutil.copyfile(dst,oldsave)
                 shutil.copyfile(menu/dst.name,dst)
             with targets[1].open('rb'):
@@ -132,7 +133,7 @@ def smoke(setup,game,payload,menu=None):
             assert not (relay/old104.name).exists()
             run('--remove')
             expect(clean,None)
-            print('PASS 1.0.4 upgrade and rollback')
+            print(f'PASS 1.0.{rev-100} upgrade and rollback')
         version=setup103()
         mod.write_bytes(b'foreign')
         run(ok=False)
@@ -144,7 +145,7 @@ def smoke(setup,game,payload,menu=None):
         run('--remove')
         expect(clean,None)
         # 1.0.3 retained 0.6.6 in .previous files. Preserve that uninstall target.
-        source=[next((menu/name for name in (old.name,active.name+".foc-dev104.previous",active.name) if (menu/name).exists()))
+        source=[next((menu/name for name in (old.name,active.name+".foc-dev105.previous",active.name+".foc-dev104.previous",active.name) if (menu/name).exists()))
                 for old,active in zip(prior,targets)]
         if [digest(f) for f in source]!=clean:
             for src,dst in zip(source,prior):
@@ -186,7 +187,7 @@ def main():
     parser.add_argument('api',type=Path,help='Steamworks.NET 2025.164.1 Windows-x86 steam_api.dll')
     parser.add_argument('--test-exe',type=Path,help='TFOC.exe copied for offline install tests, never run')
     parser.add_argument('--test-menu',type=Path,help='copy stock or 0.6.6 CookedPC fixtures to an isolated test directory')
-    parser.add_argument('--out',type=Path,default=HERE/'local/FoCCoopSetup-1.0.5-Dev.exe')
+    parser.add_argument('--out',type=Path,default=HERE/'local/FoCCoopSetup-1.0.6-Dev.exe')
     args=parser.parse_args()
     root=args.native.resolve()
     payload=[root/'build/dinput8.dll',root/'relay/build/FoCRelay.exe',args.api.resolve()]

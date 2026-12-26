@@ -101,7 +101,18 @@ static void PartyAction(int command,DWORD now) {
         readyMask!=(1<<g_relayMemberN)-1 || selectedLevel!=partyDifficulty || selfSlot!=0) return;
     expectedMembers=g_relayMemberN-1; memcpy(launchIds,partyIds,sizeof(launchIds));
     const MapEntry& m=kChapters[partyChoice-1];
-    char cmd[256]; sprintf_s(cmd,"open %s?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4",m.map);
+    char cmd[256];
+    // Single-member Play is local travel. Never publish a port for a standalone world.
+    if (!expectedMembers) {
+        sprintf_s(cmd,"open %s",m.map);
+        storyPlayLobby=0; partyLaunch=now;
+        g_hostBoundPort=0; g_captureBind=0; g_hosting=0; g_hostMax=1;
+        Log("partyui: Play standalone chapter=%d difficulty=%d members=1",partyChoice,selectedLevel);
+        QueueCommand(cmd);
+        return;
+    }
+    Log("partyui: Play listen chapter=%d difficulty=%d members=%d",partyChoice,selectedLevel,expectedMembers+1);
+    sprintf_s(cmd,"open %s?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4",m.map);
     g_hostBoundPort=0; g_captureBind=1; g_hosting=1; g_hostMax=4;
     strncpy_s(g_hostTitle,m.title,_TRUNCATE); strcpy_s(g_hostModeName,"Story");
     storyPlayLobby=partySession; partyLaunch=now;

@@ -1,4 +1,4 @@
-name: Steam co-op 1.0.5 Dev checks
+name: Steam co-op 1.0.6 Dev checks
 on:
   push:
     branches: [dev/lobby-diagnostics]
@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency: steam-playtest-1-0-5
+concurrency: steam-playtest-1-0-6
 jobs:
   build:
     runs-on: windows-2022
@@ -31,15 +31,15 @@ jobs:
           $hash = (Get-FileHash dist\FoCLogs.exe).Hash.ToLowerInvariant()
           "$hash  FoCLogs.exe" | Set-Content dist\FoCLogs.exe.sha256 -Encoding ascii
           Write-Host "Verified FoCLogs.exe $hash"
-          $setup = (Get-FileHash dist\FoCCoopSetup-1.0.5-Dev.exe).Hash.ToLowerInvariant()
-          if ((Get-Content dist\FoCCoopSetup-1.0.5-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
+          $setup = (Get-FileHash dist\FoCCoopSetup-1.0.6-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopSetup-1.0.6-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
           path: dist/*.exe*
           if-no-files-found: error
   release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.5 Dev prerelease'
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.6 Dev prerelease'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -53,24 +53,24 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check FoCCoopSetup-1.0.5-Dev.exe.sha256
+          sha256sum --check FoCCoopSetup-1.0.6-Dev.exe.sha256
           sha256sum --check FoCLogs.exe.sha256
           cat > notes.md <<'END'
           **Экспериментальная сборка для Windows, Steam Build 12831. Совместное прохождение в игре не подтверждено.**
 
           Перед запуском сверьте SHA-256 с приложенными файлами и журналом сборки. Файлы не подписаны. Если защита Windows блокирует установку, не отключайте её и не восстанавливайте заблокированный файл.
 
-          Исправлен поиск объектов меню при movies=0. В foc_coop.log проверяйте partyui: Scaleform linked. Живое подключение панели пока не подтверждено.
+          При одном игроке Play запрашивает локальную загрузку карты без listen. Соберите отряд до Play для игры по сети. Для группы сохранён прежний сетевой запуск. Ошибка входа Play Online на нескольких ПК не устранена и требует живой проверки. Confirm и Cancel перенесены вниз, Dev Stats уменьшена.
 
-          Закройте игру. У всех участников должна быть одна версия. Установщик FoCCoopSetup-1.0.5-Dev.exe обновляет проверенные установки 1.0.2, 1.0.3, 1.0.4 и 0.6.6 или устанавливает мод на чистую игру. Удаление через тот же установщик восстанавливает резервные копии меню. Не удаляйте их.
+          Закройте игру. У всех участников должна быть одна версия. Установщик FoCCoopSetup-1.0.6-Dev.exe обновляет проверенные установки 1.0.2, 1.0.3, 1.0.4, 1.0.5 и 0.6.6 или устанавливает мод на чистую игру. Удаление через тот же установщик восстанавливает резервные копии меню. Не удаляйте их.
 
           В главном меню Steam-версии выберите **CO-OP** между Continue и Campaign. Хост создаёт лобби и нажимает свободный слот. Гость выбирает «К другу» и принимает приглашение. Подтвердите главу. Гости нажимают «Готов», хост нажимает «Играть». При смене главы или сложности требуется повторная готовность. Для исключения гостя нажмите его строку дважды.
 
-          Диагностика отключена по умолчанию. «Обмен логами» и «Согласен» включают обмен игровыми счётчиками на текущую сессию. Принимать и отправлять их должны согласиться обе стороны. Полные логи не пересылаются. FoCLogs.exe нужен только для дополнительного локального ZIP.
+          Диагностика отключена по умолчанию. «Статистика» (Dev Stats) и «Согласен» включают обмен игровыми счётчиками на текущую сессию. Принимать и отправлять их должны согласиться обе стороны. Полные логи не пересылаются. FoCLogs.exe нужен только для дополнительного локального ZIP.
 
           **Проверено на стенде** — обработчики Scaleform RU/EN, сетевой обмен через тестовый транспорт, 1–4 участника, готовность, отмена, таймаут 60 с, повторный вход в транспорт, согласие и отзыв, установка и откат на копиях.
 
           **Нужна проверка в игре** — связь Scaleform с DLL, открытие штатного окна Steam, фактическое применение сложности, совместная загрузка, катсцена, двери и контрольные точки. Аватары и приглашение из Esc в этой версии отсутствуют. Если панель показывает «Мод не отвечает», сохраните журнал. Запасного окна поверх игры нет.
           END
           echo "Source commit: $GITHUB_SHA" >> notes.md
-          gh release create coop-v1.0.5-dev FoCCoopSetup-1.0.5-Dev.exe FoCCoopSetup-1.0.5-Dev.exe.sha256 FoCLogs.exe FoCLogs.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.5 Dev · Party UI" --notes-file notes.md
+          gh release create coop-v1.0.6-dev FoCCoopSetup-1.0.6-Dev.exe FoCCoopSetup-1.0.6-Dev.exe.sha256 FoCLogs.exe FoCLogs.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.6 Dev · Party UI" --notes-file notes.md
