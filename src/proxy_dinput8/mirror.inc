@@ -162,7 +162,7 @@ static void MirrorApply(const TickObjs& t, const char* body) {
 // host is in cinematic mode or AnimControl and its view target is neither its pawn nor its controller, every guest
 // gets the same view target (client RPC ClientSetViewTarget(Actor, ViewTargetTransitionParams)); afterwards its own
 // pawn again. ini `camview` (default 1).
-static void MirrorSetView(BYTE* pc, BYTE* target, const char* why) {
+static bool MirrorSetView(BYTE* pc, BYTE* target, const char* why) {
     DWORD parms[16] = {0};
     parms[0] = (DWORD)(UINT_PTR)target;   // A
     float blend = 0.0f, exp = 2.0f;        // TransitionParams: BlendTime, BlendFunction (byte), BlendExp, bLockOutgoing
@@ -170,24 +170,32 @@ static void MirrorSetView(BYTE* pc, BYTE* target, const char* why) {
     bool ok = CallScript(pc, "ClientSetViewTarget", parms, sizeof(parms));
     char pn[96], tn[96]; ObjLabel(pc, pn, sizeof(pn)); ObjLabel(target, tn, sizeof(tn));
     Log("camview: %s %s.ClientSetViewTarget(%s) %s", why, pn, tn, ok ? "ok" : "failed");
+    return ok;
 }
 static void TickCamView(const TickObjs& t) {
-    static BYTE* lastWant = (BYTE*)1;
-    if (!g_camView || t.ngame < 1) { lastWant = (BYTE*)1; return; }
-    BYTE* host = nullptr; int remotes = 0;
-    for (int a = 0; a < t.npc; a++) { if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) host = t.pc[a]; else remotes++; }
-    if (!host || !remotes) { lastWant = (BYTE*)1; return; }
+    struct Camera {BYTE* pc; BYTE* view; DWORD retry;};
+    static Camera camera[16];
+    BYTE* host=nullptr;
+    if (g_camView && t.ngame && t.npc>1)
+        for (int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) host=t.pc[i];
+    if (!host) {memset(camera,0,sizeof(camera));return;}
+    for(auto& c:camera) if(c.pc && !InList(c.pc,t.pc,t.npc)) c={};
     BYTE* hp = PawnOf(host); BYTE* view = *(BYTE**)(host + 0x378);
     char st[48] = ""; StateName(host, st, sizeof(st));
     bool scene = ((*(unsigned*)(host + 0x360) & 0x20000) || !strcmp(st, "AnimControl")) && IsObjFast(view) && view != hp && view != host;
     BYTE* want = scene ? view : nullptr;   // nullptr = each guest's own pawn
-    if (want == lastWant) return;
-    lastWant = want;
-    for (int a = 0; a < t.npc; a++) {
-        BYTE* pc = t.pc[a]; if (!IsObjFast(pc) || IsLocalPC(pc)) continue;
-        BYTE* gp = PawnOf(pc);
-        if (want) MirrorSetView(pc, want, "host scene camera ->");
-        else if (gp) MirrorSetView(pc, gp, "scene over ->");
+    DWORD now=GetTickCount();
+    for (int a=0;a<t.npc;a++) {
+        BYTE* pc=t.pc[a]; if(!IsObjFast(pc)||IsLocalPC(pc)) continue;
+        Camera* slot=nullptr;
+        for(auto& c:camera) if(c.pc==pc){slot=&c;break;}
+        if(!slot) for(auto& c:camera) if(!c.pc){slot=&c;c.pc=pc;break;}
+        if(!slot || slot->view==want || (slot->retry && now-slot->retry<500)) continue;
+        BYTE* target=want?want:PawnOf(pc);
+        if(!IsObjFast(target)) continue;
+        if(MirrorSetView(pc,target,want?"scene camera":"restore own view")) {
+            slot->view=want;slot->retry=0;
+        } else slot->retry=now;
     }
 }
 

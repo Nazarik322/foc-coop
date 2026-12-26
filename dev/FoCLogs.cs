@@ -39,7 +39,7 @@ sealed class FoCLogs : Form {
     }
 
     static readonly Regex gameLine=new Regex(@"^\[\s*(\d+) ms t\d+\] (.+)$",RegexOptions.Compiled);
-    static readonly Regex keep=new Regex(@"^(?:partyui|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
+    static readonly Regex keep=new Regex(@"^(?:partyui|activity|rally|camview|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
     static readonly Regex sensitive=new Regex(@"(?i)(?:[a-z]:[\\/]|\\\\|[?&](?:name|password)=|https?://|cmdline|steamid|[^\s]+@|(?:\d{1,3}\.){3}\d{1,3})",RegexOptions.Compiled);
     static readonly Regex ids=new Regex(@"\d{15,}",RegexOptions.Compiled);
     static readonly Regex state=new Regex(@"^(?:waiting for invitation|invitation pending|incompatible lobby|creating lobby|creating the lobby failed|joining lobby|joining the lobby failed|wrong Steam AppID|Steam offline|Steam license unavailable|Steam interface unavailable|unexpected steam_appid.txt|local port busy|host left the lobby|host silent for 20 s|starting)$");
@@ -133,7 +133,7 @@ sealed class FoCLogs : Form {
                     w.WriteLine("Capture: "+end);
                     if(since.Year>2000)w.WriteLine("Start UTC (estimated for export): "+since.ToString("o"));
                     w.WriteLine("Game events: "+count+" / elapsed ms: "+maxMs);
-                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
+                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.7.txt"))?"1.0.7 Dev":File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
                     w.WriteLine("Network samples: "+(samples.Length>0?"yes":"none"));
                     if(count==0)w.WriteLine("No current game trace. Check mod installation.");
                 }
@@ -227,14 +227,14 @@ sealed class FoCLogs : Form {
             string s=Path.Combine(relay,"relay.status");
             File.WriteAllText(s,"role=join\nstate=joined: waiting\nmember=76561198000000000 Secret\npersona=Secret\npeer=76561198000000000 tx=16 rx=99\nchapter=1\nsteamGameDrops=2\n");
             string sample=Snapshot(s);
-            File.WriteAllText(Path.Combine(d,"foc_coop.log"),"[   5 ms t1122] cmdline: Secret\n[  15 ms t1122] trace: local at 2,3,4\n[ 16 ms t1122] EXCEPTION c0000005 at 00000000 in C:\\Secret\\TFOC.exe (base 00000)\n[ 21 ms t1122] lobby: host started (1|L01) -> open 127.0.0.1:7790?Name=Secret\n");
+            File.WriteAllText(Path.Combine(d,"foc_coop.log"),"[   5 ms t1122] cmdline: Secret\n[  15 ms t1122] trace: local at 2,3,4\n[ 15 ms t1122] activity: rev=1\n[ 15 ms t1122] rally: checkpoint\n[ 16 ms t1122] EXCEPTION c0000005 at 00000000 in C:\\Secret\\TFOC.exe (base 00000)\n[ 21 ms t1122] lobby: host started (1|L01) -> open 127.0.0.1:7790?Name=Secret\n");
             File.WriteAllText(Path.Combine(relay,"relay.log"),"==== 2018-01-01 10:00:00 FoCRelay join\nstate: Steam offline\n==== "+DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+" FoCRelay join\nstate: invitation pending\nSteam OK as Secret\n");
             for(int i=0;i<2;i++){
                 string file=Pack(d,d,i==0?sample:"",i==0?DateTime.UtcNow.AddSeconds(-1):DateTime.MinValue,"test");
                 string all="";
                 using(var z=new ZipArchive(File.OpenRead(file),ZipArchiveMode.Read))
                     foreach(var entry in z.Entries)using(var r=new StreamReader(entry.Open()))all+=r.ReadToEnd();
-                if(all.Contains("Secret")||all.Contains("76561198")||all.Contains("Steam offline")||!all.Contains("trace: local")||!all.Contains("TFOC.exe"))return 2;
+                if(all.Contains("Secret")||all.Contains("76561198")||all.Contains("Steam offline")||!all.Contains("activity: rev=1")||!all.Contains("rally: checkpoint")||!all.Contains("trace: local")||!all.Contains("TFOC.exe"))return 2;
                 if(i==0 && (!all.Contains("tx=16 rx=99")||!all.Contains("invitation pending")))return 3;
                 if(i==1 && all.Contains("invitation pending"))return 4;
             }

@@ -191,20 +191,56 @@ static BYTE* FindInstanceOfClass(const char* cls, BYTE** clsObj) {
     }
     return def;
 }
+// Replicate progress, never replay a pickup, camera input, switch or checkpoint.
+struct StoryActivity {
+    int revision, counts[5];
+    DWORD focusAt;
+    bool focused(DWORD now) const {return focusAt && now-focusAt<4000;}
+    void note(const char* cls) {
+        if (!strcmp(cls,"TnSeqAct_LookInversionTutorial")) focusAt=GetTickCount();
+        const char* names[]={"SeqEvent_LOS","SeqEvent_PickupStatusChange","TnSeqEvent_Interact",
+            "SeqEvent_Touch","SeqAct_SetActiveCheckpoint"};
+        for (int i=0;i<5;i++) if (!strcmp(cls,names[i])) {
+            if (i<3) focusAt=GetTickCount();
+            if (counts[i]<1000000) ++counts[i];
+            if (revision<10000000) ++revision;
+            Log("activity: rev=%d %s total=%d",revision,cls,counts[i]);
+        }
+    }
+};
+static StoryActivity storyActivity;
+static bool NewStorySnapshot(int epoch,int sequence,DWORD now) {
+    static int current=0,previous=0;
+    static DWORD stamp=0;
+    if(epoch<=0 || sequence<=0) return false;
+    if(current && now-stamp<10000 && (epoch<current || (epoch==current && sequence<=previous))) return false;
+    current=epoch; previous=sequence; stamp=now; return true;
+}
 static int HostMarkers(BYTE* m, char* out, size_t n) {
     TArr* a = (TArr*)(m + 0x28); int k = 0;
-    if (a->Num < 0 || a->Num > 64) return 0;
+    if (a->Num < 0 || a->Num > 64) return -1;
     for (int i = 0; i < a->Num; i++) {
         BYTE* e = (BYTE*)a->Data + i * 0x1c;
         BYTE* base = *(BYTE**)(e + 0xc); BYTE* type = *(BYTE**)(e + 0x18);
-        if (!IsObjFast(base) || !IsObjFast(type)) continue;
+        if (!IsObjFast(base) || !IsObjFast(type)) return -1;
         char bl[96], tc[80]; ObjLabel(base, bl, sizeof(bl)); ClassNameOf(type, tc, sizeof(tc));
-        if (!strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign")) continue;   // teammate markers: each side has its own
-        k += _snprintf_s(out + k, n - k, _TRUNCATE, "mk=%s,%s,%d\n", bl, tc, *(int*)(e + 0x10));
+        if (!strcmp(tc,"TnObjectiveMarkerTypeDownedAlly") || !strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign")) continue;   // teammate markers: each side has its own
+        int wrote = _snprintf_s(out + k, n - k, _TRUNCATE, "mk=%s,%s,%d\n", bl, tc, *(int*)(e + 0x10));
+        if(wrote<=0) return -1;
+        k+=wrote;
     }
     return k;
 }
-static void ApplyMarkers(BYTE* m, const char* body) {
+static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
+    static BYTE* owner=nullptr;
+    static int lastEpoch=-1,lastRevision=-1,expected=-1;
+    static DWORD retry=0;
+    DWORD now=GetTickCount();
+    if (owner!=m || epoch!=lastEpoch || revision!=lastRevision) {
+        owner=m; lastEpoch=epoch; lastRevision=revision; expected=-1;retry=0;
+    }
+    if (retry && now-retry<750) return;
+    retry=0;
     static char applied[1000] = "\x01";
     char want[1000] = ""; size_t w = 0;
     for (const char* p = strstr(body, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
@@ -219,7 +255,12 @@ static void ApplyMarkers(BYTE* m, const char* body) {
     auto ownKeep = [](BYTE* e) { BYTE* type = *(BYTE**)(e + 0x18); char tc[80] = ""; if (IsObjFast(type)) ClassNameOf(type, tc, sizeof(tc)); return !strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign") || !strcmp(tc, "TnObjectiveMarkerTypeDownedAlly"); };
     bool stray = false;
     for (int i = 0; i < a->Num; i++) { BYTE* e = (BYTE*)a->Data + i * 0x1c; if (*(int*)(e + 0x10) < 1000 && !ownKeep(e)) stray = true; }
-    if (!strcmp(want, applied)) {
+    int present=0;
+    for(int i=0;i<a->Num;++i) {
+        BYTE* e=(BYTE*)a->Data+i*0x1c;
+        if (*(int*)(e+0x10)>=1000 && IsObjFast(*(BYTE**)(e+0xc)) && IsObjFast(*(BYTE**)(e+0x18))) ++present;
+    }
+    if (present==expected && !strcmp(want, applied)) {
         // same host list: only drop the stray own markers in place (no object lookups: the guest's level re-adds them
         // every tick, and resolving the host markers each time froze the guest at ~1 s per tick, 2026-10-20)
         if (!stray) return;
@@ -229,15 +270,16 @@ static void ApplyMarkers(BYTE* m, const char* body) {
         a->Num = k;
         return;
     }
-    strcpy_s(applied, want);
+    retry=now;
     static BYTE tmp[64 * 0x1c]; int n = 0, dropped = 0;
     for (int i = 0; i < a->Num; i++) { BYTE* e = (BYTE*)a->Data + i * 0x1c; if (*(int*)(e + 0x10) < 1000) { if (ownKeep(e)) memcpy(tmp + 0x1c * n++, e, 0x1c); else dropped++; } }   // the guest's own teammate markers
     int mirrored = 0;
-    for (const char* p = strstr(want, "\nmk="); p && n < 64; p = strstr(p + 1, "\nmk=")) {
+    for (const char* p = strstr(want, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
+        if (n>=64) return;
         char base[96] = "", cls[80] = ""; int id = 0;
-        if (sscanf_s(p + 4, "%95[^,],%79[^,],%d", base, (unsigned)sizeof(base), cls, (unsigned)sizeof(cls), &id) != 3) continue;
+        if (sscanf_s(p + 4, "%95[^,],%79[^,],%d", base, (unsigned)sizeof(base), cls, (unsigned)sizeof(cls), &id) != 3 || id<0 || id>=1000 || strncmp(cls,"TnObjectiveMarkerType",21)) return;
         BYTE* actor = FindObjByLabel(base); BYTE* clsObj = nullptr; BYTE* type = FindInstanceOfClass(cls, &clsObj);
-        if (!actor || !type || !clsObj) { Log("sync: marker %s (%s) not mirrored: actor %p type %p", base, cls, actor, type); continue; }
+        if (!actor || !type || !clsObj) { Log("sync: marker %s (%s) not mirrored: actor %p type %p", base, cls, actor, type); return; }
         BYTE* e = tmp + 0x1c * n++; memset(e, 0, 0x1c);
         *(BYTE**)(e + 0xc) = actor; *(int*)(e + 0x10) = 1000 + id; *(BYTE**)(e + 0x14) = clsObj; *(BYTE**)(e + 0x18) = type;
         mirrored++;
@@ -245,6 +287,7 @@ static void ApplyMarkers(BYTE* m, const char* body) {
     if (n > a->Max) { void* d = GameRealloc(a->Data, n * 0x1c); if (!d) return; a->Data = (void**)d; a->Max = n; }
     if (n) memcpy(a->Data, tmp, n * 0x1c);
     a->Num = n;
+    retry=0; expected=mirrored; strcpy_s(applied,want);
     Log("sync: markers -> %d mirrored from the host, %d in total, %d own non-teammate dropped", mirrored, n, dropped);
 }
 
@@ -261,7 +304,7 @@ static void TpMarkerCommand(const char* args) {
         BYTE* e = (BYTE*)a->Data + i * 0x1c; BYTE* base = *(BYTE**)(e + 0xc); BYTE* type = *(BYTE**)(e + 0x18);
         if (!IsObjFast(base) || !IsObjFast(type)) continue;
         char tc[80]; ClassNameOf(type, tc, sizeof(tc));
-        if (!strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign")) continue;
+        if (!strcmp(tc,"TnObjectiveMarkerTypeDownedAlly") || !strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign")) continue;
         float* to = LocOf(base); float* p = LocOf(pawn);
         float dx = p[0] - to[0], dy = p[1] - to[1], d = sqrtf(dx * dx + dy * dy); if (d < 1) d = 1;
         float n[3] = {to[0] + dx / d * dist, to[1] + dy / d * dist, to[2] + 150};
@@ -692,15 +735,25 @@ static void TickSync(const TickObjs& t) {
     char map[96]; MapName(t, map, sizeof(map));
     if (now - lastLog > 10000) { lastLog = now; Log("sync: %s sent=%ld received=%ld peers=%d", t.ngame ? "host" : "guest", g_syncTx, g_syncRxCount, g_syncNPeers); }
     if (t.ngame >= 1) {   // host: send the snapshot (only in a game with guests, not in the front end)
-        if (now - last < 250 || g_syncSock == INVALID_SOCKET || t.npc < 2) return;
-        last = now;
+        static int sentRevision=-1;
+        if ((now-last<250 && (sentRevision==storyActivity.revision || now-last<50)) || g_syncSock == INVALID_SOCKET || t.npc < 2) return;
+        last = now; sentRevision=storyActivity.revision;
         BYTE* m = ObjectiveManager(t);
         char snap[1000]; int n = 0;
         static LONG seq = 0;
         n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nload=%d\nrelease=%d\nobj=%d\n", kSyncMagic, ++seq, map, g_readyEpoch, g_releaseEpoch, m ? *(int*)(m + 0x3c) : -2);
-        if (m) n += HostMarkers(m, snap + n, sizeof(snap) - n);
+        const int* counts=storyActivity.counts;
+        n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"activity=%d,%d,%d,%d,%d,%d\n",storyActivity.revision,
+            counts[0],counts[1],counts[2],counts[3],counts[4]);
         n += ChapterSnap(t, snap + n, sizeof(snap) - n);
         n += MirrorSnap(t, snap + n, sizeof(snap) - n);
+        if(m && n>0 && n+16<(int)sizeof(snap)) {
+            int markers=HostMarkers(m,snap+n,sizeof(snap)-n-12);
+            if(markers>=0) {
+                n+=markers;
+                memcpy(snap+n,"mkdone=1\n",9); n+=9;
+            }
+        }
         EnterCriticalSection(&g_syncCs);
         for (int i = 0; i < g_syncNPeers; i++) {
             if (now - g_syncPeers[i].seen > 10000) continue;
@@ -720,6 +773,7 @@ static void TickSync(const TickObjs& t) {
     if (_stricmp(hmap, map) != 0) { g_guestLoadedAt=0; return; }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);
+    if (g_lobbyGuest && !NewStorySnapshot(epoch,SyncGetInt(body,"seq",0),now)) return;
     SendReady(t,map,epoch);
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
@@ -727,7 +781,16 @@ static void TickSync(const TickObjs& t) {
     int obj = SyncGetInt(body, "obj", -2);
     BYTE* m = ObjectiveManager(t);
     if (m && obj >= -1) ApplyObjective(m, obj);
-    if (m) ApplyMarkers(m, body);
+    int rev=SyncGetInt(body,"activity",0);
+    static int seen=-1, seenLoad=-1;
+    if (epoch!=seenLoad || seen!=rev) {
+        char stats[96]={}; SyncGetStr(body,"activity",stats,sizeof(stats));
+        int a,b,c,e,f,v;
+        if (sscanf_s(stats,"%d,%d,%d,%d,%d,%d",&v,&a,&b,&c,&e,&f)==6)
+            Log("activity: host revision=%d sight=%d pickup=%d interact=%d touch=%d checkpoint=%d",v,a,b,c,e,f);
+        seenLoad=epoch; seen=rev;
+    }
+    if (m && strstr(body,"\nmkdone=1\n")) ApplyMarkers(m,body,epoch,rev);
     ChapterApply(t, body);
     MirrorApply(t, body);
 }

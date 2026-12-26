@@ -1,7 +1,7 @@
 """Build the campaign UI from the local 0.4 movie used by Party UI 0.6.6."""
 from foc_panel import *
 
-VERSION='1.0.6 Dev'
+VERSION='1.0.7 Dev'
 
 def panel(m):
     a=Asm(m,89929)

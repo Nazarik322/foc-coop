@@ -69,9 +69,11 @@ static void TickKismetLog(const TickObjs& t) {
     // all collected ops (up to 12000) one by one; a hash set now
     static std::unordered_set<BYTE*> have;
     if (t.ngame < 1) return;
+    static BYTE* game=nullptr;
+    if (game!=t.game[0]) { game=t.game[0]; lastMap[0]=0; nops=scanPos=0; have.clear(); storyActivity={}; }
     TArr* go = GObj();
     char map[96]; MapName(t, map, sizeof(map));
-    if (strcmp(map, lastMap)) { strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
+    if (strcmp(map, lastMap)) { storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
     // collect: 20000 objects per tick; drop entries whose slot was freed
     int to = scanPos + 20000; if (to > go->Num) to = go->Num;
     for (int i = scanPos; i < to && nops < 12000; i++) {
@@ -93,6 +95,7 @@ static void TickKismetLog(const TickObjs& t) {
         char cn[96] = "", on[96] = ""; ClassNameOf(o, cn, sizeof(cn)); ObjLabel(o, on, sizeof(on));
         static volatile LONG nl = 0; if (g_ptrace && InterlockedIncrement(&nl) <= 5000) Log("kismet: %s %s activated (count %d)", cn, on, c);
         if (!strcmp(cn, "TnSeqAct_DownRevive")) g_scriptDownAt = now;
+        storyActivity.note(cn);
         KMirrorHostOp(o, cn);
         SceneNoteOp(t, o, cn);   // scene.inc: who triggered it (activator of the next cutscene)
         if (!strcmp(cn, "TnSeqAct_SetChapter") && g_chapterSync) {   // B16: the chapter title for the guests (ChapterSnap sends it)

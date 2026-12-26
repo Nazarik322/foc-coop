@@ -206,7 +206,8 @@ static void TickScene(const TickObjs& t) {
     if (endAt && (LONG)(now - endAt) >= 0 && !cine) {
         endAt = 0;
         bool alive = false; for (int i = 0; i < t.npc; i++) if (t.pc[i] == sceneAct) alive = true;
-        if (sceneAct && alive) SceneGather(t, sceneAct, "after the cutscene");
+        if (sceneAct && alive && IsLocalPC(sceneAct)) SceneGather(t,sceneAct,"after the cutscene");
+        TpStreamGuard("scene end");
         sceneAct = nullptr;
     }
 }

@@ -14,6 +14,9 @@ static TickObjs g_to={2,1,{objects[0],objects[1]},{objects[0]}};
 static DWORD clockMs=10000;
 #define GetTickCount() clockMs
 static bool g_gpCsInit=false, g_rescue=true, g_tpSync=true, g_reconcile=true, blocked=true;
+struct Focus {bool busy;bool focused(DWORD){return busy;}} storyActivity;
+static bool g_waitingGuest=false,g_loadFailed=false,g_streamGuard=true;
+static bool PawnDowned(BYTE* p){return p[8]!=0;}
 static int corrections=0, moves=0;
 static CRITICAL_SECTION g_gpCs;
 struct GuestPos { int pid; float p[3]; char st[48]; int cine; DWORD at; };
@@ -43,8 +46,9 @@ int main(){
     BYTE* host=objects[2]; BYTE* guest=objects[3];
     auto h=LocOf(host), g=LocOf(guest);
     h[2]=g[2]=-64000;
+    g_gp[0].pid=2;
     for(int i=0;i<50;++i){
-        clockMs+=200;g[2]-=150;
+        clockMs+=200;h[0]+=60;g[2]-=150;g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
         TpSample(g_to);TickRescue(g_to);
     }
     assert(moves>0 && corrections==0 && g[2]==-71500);
@@ -52,7 +56,7 @@ int main(){
     blocked=false;
     // Stop injecting falls as soon as the engine accepts a landing.
     for(int i=0;i<5 && corrections==0;++i){
-        clockMs+=200;g[2]-=150;
+        clockMs+=200;h[0]+=60;g[2]-=150;g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
         TpSample(g_to);TickRescue(g_to);
     }
     assert(corrections==1 && fabs(g[2]-h[2])<100);
@@ -71,6 +75,11 @@ int main(){
     }
     assert(corrections==2 && moves==before && g[2]<-63000);
     for(int i=0;i<40;++i){clockMs+=200;h[0]+=60;TpSample(g_to);}
+    assert(!TpGuestNear(host,guest,nullptr,"stale"));
+    g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
+    g_gp[0].cine=1;assert(!TpGuestNear(host,guest,nullptr,"movie"));g_gp[0].cine=0;
+    guest[8]=1;assert(!TpGuestNear(host,guest,nullptr,"downed"));guest[8]=0;
+    storyActivity.busy=true;assert(!TpGuestNear(host,guest,nullptr,"rally"));storyActivity.busy=false;
     assert(TpGuestNear(host,guest,nullptr,"trail"));
     assert(h[0]-g[0]==360 && g[2]==h[2]+20);
     clockMs+=7000;TpSample(g_to);
@@ -91,6 +100,9 @@ def main(root):
     tick=(source/'gametick.inc').read_text(encoding='utf8')
     parts=[tp[tp.index('static int g_tpVelOff'):tp.index('static bool TpNativeSetLocation')],
            tp[tp.index('static float TpDist'):tp.index('static float TpGuestDesync')],
+           tp[tp.index('static BYTE* TpHostPawn'):tp.index('static void TpGuestCommand')],
+           tp[tp.index('static void TickRally'):tp.index('static void TickLeash')],
+           tp[tp.index('static void TpStreamGuard'):],
            tp[tp.index('static void TickReconcile'):tp.index('// streamguard (ini')],
            tick[tick.index('static const int kRescueFallSec'):tick.index('static bool TpGuestNear')],
            tick[tick.index('static void TickRescue'):tick.index('// ---------------------------------------------------------------- spawn helper')]]

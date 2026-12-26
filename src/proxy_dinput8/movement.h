@@ -37,13 +37,14 @@ struct Trail {
         return false;
     }
     // Prefer a point the anchor actually occupied on the same elevation.
-    bool previous(const float* p, unsigned now, float* out) const {
+    bool previous(const float* p, unsigned now, float* out, unsigned skip=0) const {
         if (!stable(p,now)) return false;
         for (unsigned i=0; i<count && now-at(i).at<=2400; ++i) {
             const float* q=at(i).xyz;
             float x=q[0]-p[0], y=q[1]-p[1], r=x*x+y*y;
             if (std::fabs(q[2]-p[2])>65) break;
-            if (r>=320*320 && r<=550*550) {
+            if (r>=320*320 && r<=1000*1000 && i+1<count && std::fabs(at(i+1).xyz[2]-q[2])<=45 ) {
+                if (skip) { --skip; continue; }
                 std::memcpy(out,q,3*sizeof(float)); out[2]+=20; return true;
             }
         }
