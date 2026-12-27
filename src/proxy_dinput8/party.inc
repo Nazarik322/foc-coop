@@ -22,6 +22,21 @@ static int partyChoice=0, selectedLevel=-1, expectedMembers=0, failedSlots=0;
 static unsigned long long launchIds[4], kickTarget;
 static DWORD kickAt;
 static int kickSlot;
+static unsigned long long removing;
+static DWORD removalAt;
+// Arm only after entering the requested co-op map. Front-end movies and
+// worlds can briefly reappear during streaming, so require a stable return.
+static bool PartyReturned(bool playing,bool front,DWORD now) {
+    static unsigned long long entered=0;
+    static DWORD backAt=0;
+    if(!g_lobbyRole || !g_relayLobby || entered!=g_relayLobby) { entered=0; backAt=0; }
+    if(playing && g_lobbyRole && g_relayLobby) entered=g_relayLobby;
+    if(!entered || !front || playing) { backAt=0; return false; }
+    if(!backAt) backAt=now;
+    if(now-backAt<3000) return false;
+    entered=0; backAt=0;
+    return true;
+}
 static int StoryLaunchGuestCount(){return storyPlayLobby && g_lobbyRole==1 ? expectedMembers : 0;}
 static void PreviewChapter(bool force=false) {
     static DWORD last=0;
@@ -42,14 +57,19 @@ static unsigned long long partySession=0;
 static DWORD partyLaunch=0, partyInvite=0;
 static int PartyState(DWORD now) {
     if (!g_lobbyRole || partySession!=g_relayLobby) {
-        partyChoice=0; selectedLevel=-1; kickTarget=0; partyLaunch=partyInvite=0; partySession=g_relayLobby;
+        partyChoice=0; selectedLevel=-1; kickTarget=removing=0; partyLaunch=partyInvite=0; partySession=g_relayLobby;
     }
     if (kickTarget && (kickSlot<1 || kickSlot>=g_relayMemberN || kickSlot>=4 ||
         partyIds[kickSlot]!=kickTarget || now-kickAt>=4500)) kickTarget=0;
+    if (removing) {
+        bool present=false;
+        for(int i=1;i<g_relayMemberN && i<4;i++) if(partyIds[i]==removing) present=true;
+        if(!present || now-removalAt>=4500) removing=0;
+    }
     if (g_storyStarting) return 3;
     if (!g_lobbyRole && failedSlots) return 8;
     if (!g_lobbyRole) return g_relayState[0] && strncmp(g_relayState,"stopped",7) ? 4 : 0;
-    if (!StoryRelayLive() || now-storyStatusAt>=4000 || strcmp(g_relayRole,g_lobbyRole==1?"host":"join")) return 3;
+    if (!StoryRelayLive() || !storyStatusAt || now-storyStatusAt>=4000 || strcmp(g_relayRole,g_lobbyRole==1?"host":"join")) return 3;
     if (g_lobbyRole==2) return g_relayLobby ? 2 : 7;
     if (!g_relayLobby) return 3;
     if (partyLaunch && now-partyLaunch<30000) return 5;
@@ -58,12 +78,36 @@ static int PartyState(DWORD now) {
 }
 // Host and guest never use the timeout field while in the active roster.
 // A positive bitset identifies missing slots. Negative values are local UI hints.
+static bool PartyRoster() {
+    if(g_relayMemberN<1 || g_relayMemberN>4 || g_relayPeers!=g_relayMemberN-1 || removing) return false;
+    for(int i=0;i<g_relayMemberN;++i) {
+        if(!partyIds[i]) return false;
+        for(int j=0;j<i;++j) if(partyIds[j]==partyIds[i]) return false;
+    }
+    return true;
+}
+// Resolve pre-spawn guests via Steam's actual sender and the frozen launch
+// roster. One member cannot cast a second vote by also sending a PlayerID.
+static bool PartyLoaded(int epoch,int required) {
+    if(g_lobbyRole!=1 || !storyPlayLobby || storyPlayLobby!=g_relayLobby || !PartyRoster() ||
+       !storyStatusAt || GetTickCount()-storyStatusAt>=3000 || selfSlot!=0 ||
+       required<1 || required>3 || required!=expectedMembers || required+1!=g_relayMemberN ||
+       epoch<=0 || !(loadedMask&1)) return false;
+    for(int i=1;i<=required;i++)
+        if(!launchIds[i] || partyIds[i]!=launchIds[i] || !(loadedMask&(1<<i)) || storyAckEpoch[i]!=epoch) return false;
+    return true;
+}
+static bool PartyCanPlay(int state) {
+    return state==1 && partySession && !g_relayGo[0] && selfSlot==0 && partyChoice>0 &&
+        !kickTarget && PartyRoster() && readyMask==(1<<g_relayMemberN)-1 &&
+        storyChapter==partyChoice && selectedLevel==partyDifficulty;
+}
 static int PartyHint(int state,DWORD now) {
     if(state!=1 && state!=2) return failedSlots;
     if(g_relayGo[0]) return -4;
     if(state==2) return 0;
     if(partyInvite && now-partyInvite<3500) return -1;
-    if(g_relayMemberN<1 || g_relayMemberN>4 || g_relayPeers!=g_relayMemberN-1) return -2;
+    if(!PartyRoster()) return -2;
     if(storyChapter!=partyChoice || (partyChoice && partyDifficulty!=selectedLevel)) return -3;
     return partyChoice ? (((1<<g_relayMemberN)-1)&~readyMask&14) : 0;
 }
@@ -85,7 +129,10 @@ static void PartyAction(int command,DWORD now) {
         RelayCommand(command==8?"metrics on":"metrics off"); return;
     }
     if (state==2 && (command==6 || command==7) && storyChapter && !g_relayGo[0]){
-        RelayCommand(command==6?"ready 1":"ready 0"); return;
+        if(selfSlot<=0 || selfSlot>=g_relayMemberN || selfSlot>=4 || !partyIds[selfSlot]) return;
+        char ready[72];
+        sprintf_s(ready,"ready %d %llu %u",command==6?1:0,partySession,storyChapterRev);
+        RelayCommand(ready); return;
     }
     if (state!=1 || !partySession || g_relayGo[0]) return;
     if (command==4 && g_relayMemberN>0 && g_relayMemberN<4 && (!partyInvite || now-partyInvite>1500)) {
@@ -95,7 +142,7 @@ static void PartyAction(int command,DWORD now) {
         int i=command-60;
         if (i>=g_relayMemberN || !partyIds[i])return;
         if(kickSlot==i && kickTarget==partyIds[i] && now-kickAt<4500) {
-            char k[72]; sprintf_s(k,"kick %d %llu",i,kickTarget); RelayCommand(k); kickTarget=0;
+            char k[72]; sprintf_s(k,"kick %d %llu",i,kickTarget); RelayCommand(k); removing=kickTarget; removalAt=now; kickTarget=0;
         } else {kickSlot=i; kickTarget=partyIds[i]; kickAt=now;}
         return;
     }
@@ -109,9 +156,7 @@ static void PartyAction(int command,DWORD now) {
         selectedLevel=level;
         partyChoice=command-10; g_hostMapStory=partyChoice-1; PreviewChapter(true); return;
     }
-    if (!partyChoice || command!=40+partyChoice || storyChapter!=partyChoice ||
-        g_relayMemberN<1 || g_relayMemberN!=g_relayPeers+1 || g_relayMemberN>4 ||
-        readyMask!=(1<<g_relayMemberN)-1 || selectedLevel!=partyDifficulty || selfSlot!=0) return;
+    if (command!=40+partyChoice || !PartyCanPlay(state)) return;
     expectedMembers=g_relayMemberN-1; memcpy(launchIds,partyIds,sizeof(launchIds));
     const MapEntry& m=kChapters[partyChoice-1];
     char cmd[256];
@@ -164,7 +209,7 @@ static int PollPartyMovie(BYTE* movie,int state,int slot,bool report) {
     args[25].value=(float)((kickTarget && GetTickCount()-kickAt<4500)?kickSlot:0);
     args[26].value=(float)PartyHint(state,GetTickCount());
     args[27].value=(float)partyDifficulty;
-    args[28].value=(state==1 && !g_relayGo[0] && selfSlot==0 && partyChoice>0 && g_relayMemberN>=1 && g_relayMemberN<=4 && readyMask==(1<<g_relayMemberN)-1 && g_relayPeers==g_relayMemberN-1 && partyChoice==storyChapter && selectedLevel==partyDifficulty)?1.f:0.f;
+    args[28].value=PartyCanPlay(state)?1.f:0.f;
     args[29].value=(float)((loadedMask>>slot)&1);
     DWORD arr[3]={(DWORD)(UINT_PTR)args,_countof(args),_countof(args)};
     CallThis3(base+(0x452ed0-0x400000),movie,(DWORD)(UINT_PTR)&result,(DWORD)(UINT_PTR)fstr,(DWORD)(UINT_PTR)arr);
@@ -172,17 +217,29 @@ static int PollPartyMovie(BYTE* movie,int state,int slot,bool report) {
     if ((result.type&255)!=2 || !(result.value>=4100.f && result.value<=4273.f) || result.value!=(int)result.value) return -1;
     return (int)result.value-4100;
 }
+static bool CampaignMetrics(const TickObjs&,int,bool);
 static void TickPartyUI(const TickObjs& t) {
     static DWORD poll=0, readAt=0, diagnostic=0;
     static int slot=0;
-    static bool connected=false, failed=false;
+    static bool connected=false;
+    static BYTE* failedMovie=nullptr;
+    static DWORD failedAt;
+    static int failures;
     DWORD now=GetTickCount();
     if (!g_storyStarting && g_lobbyRole && now-readAt>=500) { readAt=now; ReadRelayStatus(); }
+    bool playing=!g_storyFront && StoryCoopRunning() && StoryMapNow(t);
+    if(PartyReturned(playing,!!g_storyFront,now) && !g_loadFailed) {
+        Log("partyui: campaign ended, clearing completed session");
+        LobbyLeave();
+        g_relayGo[0]=g_relayState[0]=0;
+        g_relayLobby=0; g_relayMemberN=g_relayPeers=0;
+        readyMask=loadedMask=0; selfSlot=-1; failedSlots=0;
+    }
     if (g_loadFailed && storyPlayLobby && g_lobbyRole==1) {
         failedSlots=0;
         for(int i=1;i<=expectedMembers && i<4;i++){
             int found=0;
-            for(int j=1;j<g_relayMemberN && j<4;j++) if(partyIds[j]==launchIds[i] && (loadedMask&(1<<j)))found=1;
+            for(int j=1;j<g_relayMemberN && j<4;j++) if(partyIds[j]==launchIds[i] && (loadedMask&(1<<j)) && storyAckEpoch[j]==g_readyEpoch)found=1;
             if(!found)failedSlots|=1<<i;
         }
         if(!failedSlots)failedSlots=1;
@@ -196,27 +253,43 @@ static void TickPartyUI(const TickObjs& t) {
             Log("partyui: game role=%d udpPoll=%ld udpReceived=%ld udpErrors=%ld players=%d loadedMask=%d wait=%ld",
               g_lobbyRole,g_recvfromCalls,g_recvfromOk,g_recvfromErr,t.npc,loadedMask,g_waitingGuest);
         }
-        connected=false;
+        connected=false; failedMovie=nullptr; failures=0;
         static DWORD sentAt=0;
-        if (g_lobbyRole==2 && StoryGuestLoaded() && g_relayGo[0] && now-sentAt>1500) {
+        if (g_relayGo[0] && now-sentAt>1500) {
+            bool guest=g_lobbyRole==2 && StoryGuestLoaded();
             int seq=atoi(g_relayGo);
-            if(seq>0){char c[64];sprintf_s(c,"metrics loaded %d",seq);RelayCommand(c);sentAt=now;}
+            if(seq>0 && (guest || g_lobbyRole==1)) {
+                if(!(partyMetrics && CampaignMetrics(t,seq,guest)) && guest) {
+                    char c[64];sprintf_s(c,"metrics loaded %d %d",seq,g_guestLoadedEpoch);RelayCommand(c);
+                }
+                sentAt=now;
+            }
         }
         return;
     }
-    if (failed || now-poll<150) return;
+    if (now-poll<150) return;
     poll=now;
     int state=PartyState(now);
-    __try {
-        for (int i=t.nmovies-1;i>=0;i--) {
-            int cmd=PollPartyMovie(t.movies[i],state,slot,now-diagnostic>=15000);
-            if (cmd<0) continue;
-            if (!connected) Log("partyui: Scaleform linked version=" FOC_VERSION);
-            connected=true; slot=(slot+1)%4;
-            PartyAction(cmd,now); return;
+    // A movie can be destroyed between collection and Invoke during
+    // travel. Quarantine that instance instead of disabling the whole menu.
+    if (!t.nmovies) { failedMovie=nullptr; failures=0; }
+    for (int i=t.nmovies-1;i>=0;i--) {
+        BYTE* movie=t.movies[i];
+        if (!IsObjFast(movie) || (movie==failedMovie && (failures>=2 || now-failedAt<2000))) continue;
+        int cmd=-1;
+        __try {
+            cmd=PollPartyMovie(movie,state,slot,now-diagnostic>=15000);
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            failures=failedMovie==movie ? failures+1 : 1;
+            failedMovie=movie; failedAt=now;
+            Log("partyui: skipped unavailable movie error=%08lx",GetExceptionCode());
+            continue;
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        failed=true; Log("partyui: invoke disabled after exception %08lx",GetExceptionCode()); return;
+        if (cmd<0) continue;
+        if (movie==failedMovie) { failedMovie=nullptr; failures=0; }
+        if (!connected) Log("partyui: Scaleform linked version=" FOC_VERSION);
+        connected=true; slot=(slot+1)%4;
+        PartyAction(cmd,now); return;
     }
     if (connected) Log("partyui: panel closed");
     connected=false;

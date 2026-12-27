@@ -18,7 +18,7 @@ static bool g_syncOn=true;
 static LONG g_recvfromCalls,g_recvfromErr,g_recvfromOk,g_netLines;
 void Log(const char*,...){}
 static int textures;
-static void RecordReady(const char*,int){}
+static bool MoviePlaying(){return false;}
 static void TexSyncQueue(const char*,int){++textures;}
 static void KMirrorQueue(const char*,int){}
 static std::deque<std::string> input;
@@ -31,7 +31,7 @@ static int o_recvfrom(SOCKET,char* dest,int len,int flags,sockaddr* from,int* si
     peer->sin_addr.s_addr=htonl(INADDR_LOOPBACK);peer->sin_port=htons(7778);
     *size=sizeof(*peer);return (int)data.size();
 }
-"""+sync[sync.index("static const char kSyncMagic"):sync.index("struct GuestReady")]+sync[sync.index("struct GuestPos"):sync.index("static int PriPlayerId")]+sync[sync.index("static void SyncInit() {"):sync.index("typedef void* (__fastcall* PFN_GRealloc")]+cpp[start:cpp.index("\n}",start)+2]+r"""
+"""+sync[sync.index("static const char kSyncMagic"):sync.index("static void TexSyncQueue")]+sync[sync.index("struct GuestPos"):sync.index("static int PriPlayerId")]+sync[sync.index("static void SyncInit() {"):sync.index("typedef void* (__fastcall* PFN_GRealloc")]+cpp[start:cpp.index("\n}",start)+2]+r"""
 int main(){
     SyncInit();char data[2048];sockaddr_in addr={};int len=sizeof(addr);
     auto next=[&](int flags){return h_recvfrom(9,data,sizeof(data),flags,(sockaddr*)&addr,&len);};
@@ -42,8 +42,27 @@ int main(){
     assert(next(0)==SOCKET_ERROR && textures==64);
     assert(next(MSG_PEEK)==4 && textures==65 && input.size()==1 && g_syncRxSeq==17);
     assert(next(0)==4 && !memcmp(data,"game",4) && g_syncNPeers==1);
-    SyncClosed(8);assert(g_syncSock==9);
+    // A long wait may leave control packets as the only traffic.
+    auto feed=[&](std::string msg){return SyncFilterIn(9,msg.data(),(int)msg.size(),(sockaddr*)&addr);};
+    SyncPeer& peer=g_syncPeers[0];
+    DWORD stale=GetTickCount()-15000;peer.seen=stale;
+    addr.sin_port=htons(7779);
+    assert(feed("FOCR1\n0 20 L01\n") && g_syncNPeers==1 && peer.seen==stale && !g_ready[0].epoch);
+    addr.sin_port=htons(7778);
+    assert(feed("FOCR1\n3 20 L01 extra\n") && peer.seen==stale);
+    assert(feed("FOCR1\n3 20 L01\n") && GetTickCount()-peer.seen<1000 && g_ready[0].epoch==20);
+    peer.seen=stale;
+    assert(feed("FOCP1\n"+std::string(220,'0')) && !g_gp[0].at && peer.seen==stale);
+    assert(feed("FOCP1\n2 1 80000000 Idle 0 3\n") && peer.seen==stale);
+    assert(feed("FOCP1\n2 1 3 Idle 0 3 garbage\n") && peer.seen==stale);
+    assert(feed("FOCP1\n2 1 3 Idle 0 3\n") && GetTickCount()-peer.seen<1000 && g_gp[0].pid==3);
+    peer.seen=stale;
+    assert(feed("FOCS1\nseq=18\npartial") && g_syncRxSeq==17 && peer.seen==stale);
+    assert(feed("FOCS1\nseq=18\n") && g_syncRxSeq==18 && GetTickCount()-peer.seen<1000);
+    g_guestLoadedAt=GetTickCount();assert(StoryGuestLoaded());
+    SyncClosed(8);assert(g_syncSock==9 && g_gp[0].pid==3 && !g_syncGeneration);
     SyncClosed(9);assert(g_syncSock==INVALID_SOCKET && !g_syncRxSeq && !g_syncNPeers && !g_syncRx[0]);
+    assert(g_syncGeneration==1 && !StoryGuestLoaded() && !g_gp[0].pid && !g_ready[0].epoch);
     input.push_back("FOCS1\nseq=1\n");input.push_back("new");
     assert(next(0)==3 && g_syncRxSeq==1 && !memcmp(data,"new",3));
     puts("PASS: queue saturation, peek, stale snapshots, socket reuse");

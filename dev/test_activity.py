@@ -18,13 +18,21 @@ bool loaded=false;
 char logged[2048];
 void Log(const char* fmt,...){va_list args;va_start(args,fmt);vsnprintf(logged,sizeof(logged),fmt,args);va_end(args);}
 bool IsObjFast(BYTE* p){return p!=nullptr;}
+namespace Movement { bool Valid(const float* p){return p && p[0]>=-10000000 && p[0]<=10000000;} }
+static float* LocOf(BYTE* p){return (float*)(p+0xe4);}
+static unsigned ClassIdByName(const char* s){return !strcmp(s,"TargetPoint") ? 17u:0;}
+static void* actors[3]={obj[2],obj[6],obj[7]};
+static TArr all={actors,3,3};
+static TArr* GObj(){return &all;}
 BYTE* FindObjByLabel(const char* s){return loaded || !strcmp(s,"Door_2")?obj[2]:nullptr;}
 BYTE* FindInstanceOfClass(const char*,BYTE** cls){*cls=obj[3];return obj[4];}
 const char* markerType="TnObjectiveMarkerTypeGoal";
 const char* ownerType="TnPanel";
 void ClassNameOf(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[2]?ownerType:markerType);}
 void ObjLabel(BYTE*,char* s,size_t n){strcpy_s(s,n,"Door_1");}
-void* GameRealloc(void*,int){assert(false);return nullptr;}
+void* GameRealloc(void*,int){return nullptr;}
+struct FStr {wchar_t* Data;int Num,Max;};
+bool Rd(const void* ptr,size_t){return ptr!=nullptr;}
 struct TickObjs {int ngame,npc; BYTE* pc[4];};
 bool g_camView=true;
 bool IsLocalPC(BYTE* p){return p==obj[5];}
@@ -36,7 +44,7 @@ bool MirrorSetView(BYTE* pc,BYTE* target,const char*){
     assert(target==((*(DWORD*)(obj[5]+0x360))?obj[9]:PawnOf(pc)));
     ++views;return true;
 }
-""" +sync[sync.index("struct StoryActivity"):sync.index("static void TpMarkerCommand")]+mirror[mirror.index("static void TickCamView(const TickObjs& t) {"):mirror.index("//",mirror.index("\n}",mirror.index("static void TickCamView(const TickObjs& t) {"))+2)]+r"""
+""" +sync[sync.index("static bool SetFStr("):sync.index("// ---",sync.index("static bool SetFStr("))]+sync[sync.index("static const wchar_t* BankStr("):sync.index("static BYTE* FindObjByLabel(")]+sync[sync.index("struct StoryActivity"):sync.index("static void TpMarkerCommand")]+mirror[mirror.index("static void TickCamView(const TickObjs& t) {"):mirror.index("//",mirror.index("\n}",mirror.index("static void TickCamView(const TickObjs& t) {"))+2)]+r"""
 const char kSyncMagic[]="FOCS1\n";
 int g_readyEpoch=21,g_releaseEpoch=21,extra=0;
 BYTE* ObjectiveManager(const TickObjs&){return obj[0];}
@@ -65,12 +73,54 @@ int main(){
     assert(storyActivity.scriptedShield(8099) && !storyActivity.scriptedShield(8100));
     assert(NewStorySnapshot(22,4,10)&&!NewStorySnapshot(22,4,11)&&!NewStorySnapshot(22,3,12));
     assert(NewStorySnapshot(23,1,13)&&!NewStorySnapshot(22,5,14));
+    assert(NewStorySnapshot(5,1,15,1)&&!NewStorySnapshot(5,1,16,1));
+    // A bank can exist before its localized strings or the deferred HUD buffer.
+    FStr captions[2]={};wchar_t label[]=L"Follow",deferred[16]={};
+    *(TArr*)(obj[0]+0x48)={(void**)captions,2,2};
+    ApplyObjective(obj[0],1);assert(!*(int*)(obj[0]+0x3c));
+    captions[1]={label,7,7};ApplyObjective(obj[0],1);assert(!*(int*)(obj[0]+0x3c));
+    *(FStr*)(obj[0]+0x54)={deferred,0,16};ApplyObjective(obj[0],1);
+    assert(*(int*)(obj[0]+0x3c)==1 && !wcscmp(deferred,label));
     TArr* a=(TArr*)(obj[0]+0x28);a->Max=4;a->Data=(void**)obj[1];
     const char* text="\nmk=Door_1,TnObjectiveMarkerTypeGoal,5\nmkdone=1\n";
     ApplyMarkers(obj[0],text,22,1);assert(a->Num==0);
     loaded=true;clockMs+=800;ApplyMarkers(obj[0],text,22,1);assert(a->Num==1);
     a->Num=0;ApplyMarkers(obj[0],text,22,1);assert(a->Num==1);
+    *(BYTE**)(obj[1]+0xc)=obj[12]; // stale but still live object in a mirrored row
+    ApplyMarkers(obj[0],text,22,1);assert(*(BYTE**)(obj[1]+0xc)==obj[2]);
     char out[200]; assert(HostMarkers(obj[0],out,5)<0);
+    int ambiguous=0;
+    for(int k:{2,6}) {*(unsigned*)(obj[k]+0x14)=17;LocOf(obj[k])[0]=1500.f;}
+    assert(!MarkerActor("Door_2","TargetPoint",1501,0,0,ambiguous) && ambiguous==1);
+    LocOf(obj[6])[0]=1900.f;
+    assert(MarkerActor("Door_2","TargetPoint",1501,0,0,ambiguous)==obj[2]);
+    assert(!MarkerActor("Door_2","TnPlayerPawn",1501,0,0,ambiguous));
+    assert(!MarkerActor("Door_2","TargetPoint",2500,0,0,ambiguous));
+    ownerType="TargetPoint";assert(HostMarkers(obj[0],out,sizeof(out))>0 && strstr(out,",TargetPoint,1500,0,0"));
+    ownerType="TnPanel";
+    alignas(4) BYTE many[64*0x1c]={};
+    for(int i=0;i<64;i++) memcpy(many+i*0x1c,obj[1],0x1c);
+    TArr saved=*a; *a={(void**)many,64,64};
+    char parts[22][801]={},original[kMarkerBytes]={};
+    int target=HostMarkers(obj[0],original,sizeof(original));assert(target>1000);
+    int pages=(target+kMarkerPage-1)/kMarkerPage;
+    for(int i=0;i<pages;++i){
+        parts[i][0]='\n';
+        int size=MarkerPacket(obj[0],parts[i]+1,800,false);
+        assert(size>0 && size<800 && strstr(parts[i],"\nmkpage="));
+    }
+    assert(!CompleteMarkers("\nmkpage=1,29,400:bad\n",22,0));
+    assert(!CompleteMarkers("\nmkpage=1,0,576:bad\n",22,0));
+    // Lost first page, out-of-order receive, then socket replacement.
+    for(int i=pages-1;i>0;--i) assert(!CompleteMarkers(parts[i],22,0));
+    assert(!CompleteMarkers(parts[0],22,1));
+    for(int i=pages-1;i>1;--i) assert(!CompleteMarkers(parts[i],22,1));
+    const char* whole=CompleteMarkers(parts[1],22,1);
+    assert(whole && !strcmp(whole+1,original));
+    assert(!CompleteMarkers(parts[1],23,1));
+    *a=saved;
+    assert(MarkerPacket(obj[0],out,sizeof(out),false)>0 && strstr(out,"mkdone=1\n"));
+    puts("PASS: delayed objective, marker pages, loss, reordering, reconnect and live actor replacement");
     markerType="TnObjectiveMarkerTypeTransformerCampaign";
     assert(HostMarkers(obj[0],out,sizeof(out))>0);
     ownerType="TnPlayerPawnCampaign";assert(HostMarkers(obj[0],out,sizeof(out))==0);

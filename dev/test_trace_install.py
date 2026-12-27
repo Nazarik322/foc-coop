@@ -1,4 +1,4 @@
-"""Run Campaign Trace WinForms buttons on an isolated copy of a managed Campaign install."""
+"""Run Team WinForms buttons on an isolated copy of a managed Campaign install."""
 from test_manager import DRIVER,sha
 from pathlib import Path
 import tempfile,subprocess,sys,shutil,os
@@ -35,9 +35,9 @@ def test(manager,game):
                 assert [sha((menu/x).read_bytes()) for x in archives]==clean
             else:
                 binary=(dst/'dinput8.dll').read_bytes()
-                assert b'1.0.9 Dev Trace' in binary and b'solo_preview' in binary
+                assert b'1.0.9 Dev Team' in binary and b'solo_preview' in binary
                 assert binary in manager.read_bytes()
-        print('PASS: WinForms Campaign to Trace, repair, uninstall, reinstall, restore Steam menus')
+        print('PASS: WinForms managed update to Team, repair, uninstall, reinstall, restore Steam menus')
 
 if __name__=='__main__':
     test(*(Path(a) for a in sys.argv[1:]))

@@ -226,17 +226,17 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.9 Dev Trace"
+#define FOC_VERSION "1.0.9 Dev Team"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }
 static bool g_lightFix = true;  // ini lightfix: part meshes use their master mesh's light environment (scene.inc, B5)
-static bool g_cineHide = true;  // ini cinehide: guests hide other players' pawns during scenes (scene.inc, B5)
+static bool g_cineHide = false;  // ini cinehide: guests hide other players' pawns during scenes (scene.inc, B5)
 static bool g_partShow = true;  // ini partshow: show other players' body parts the game hid on this copy (scene.inc, B63)
 static bool g_sceneTp = true;   // ini scenetp: after a cutscene everybody is moved to the player who triggered it (scene.inc)
 static void SyncNoteOut(SOCKET s);
 static void SyncClosed(SOCKET s);
-static bool SyncFilterIn(const char* buf, int len, const sockaddr* from);
+static bool SyncFilterIn(SOCKET sock, const char* buf, int len, const sockaddr* from);
 static int WSAAPI h_sendto(SOCKET s, const char* buf, int len, int flags, const sockaddr* to, int tolen) {
     int r = o_sendto(s, buf, len, flags, to, tolen);
     if (r>0 && to && tolen>=sizeof(sockaddr_in) && to->sa_family==AF_INET &&
@@ -254,7 +254,7 @@ static int WSAAPI h_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* 
     for (unsigned consumed=0; r>0 && from && fromlen && *fromlen>=sizeof(sockaddr_in) &&
              from->sa_family==AF_INET && ((const sockaddr_in*)from)->sin_addr.s_addr==htonl(INADDR_LOOPBACK);) {
         SyncNoteOut(s);
-        if (!SyncFilterIn(buf,r,from)) break;
+        if (!SyncFilterIn(s,buf,r,from)) break;
         if(flags & MSG_PEEK) {
             *fromlen=fl0;
             r=o_recvfrom(s,buf,len,flags & ~MSG_PEEK,from,fromlen);
@@ -458,13 +458,16 @@ static int PatchHeapWide(const wchar_t* from, const wchar_t* to) {
 }
 
 static DWORD WINAPI DelayedNetDriverPatch(LPVOID) {
+    // Startup work only. Never keep walking transient allocations for
+    // two minutes after the driver was already configured.
     int total = 0;
-    for (int i = 0; i < 240; i++) {
+    for (int i = 0; i < 12; i++) {
         Sleep(500);
         int n = PatchHeapWide(L"IpDrv.TDwNetDriver", L"IpDrv.TcpNetDriver");
         if (n > 0) {
             total += n;
             Log("heap: NetworkDevice patched to IpDrv.TcpNetDriver in %d place(s) (total %d)", n, total);
+            break;
         }
     }
     return 0;
@@ -1885,8 +1888,11 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
             CONTEXT* c = ep->ContextRecord;
             Log("REGS eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx esp=%08lx", c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp, c->Esp);
             DWORD* sp = (DWORD*)c->Esp;
+            const NT_TIB* stack=(const NT_TIB*)NtCurrentTeb();
+            UINT_PTR low=(UINT_PTR)stack->StackLimit, high=(UINT_PTR)stack->StackBase;
+            size_t words=c->Esp>=low && c->Esp<high ? (high-c->Esp)/sizeof(DWORD):0;
             // a call through a null pointer: [esp] is the caller's return address, often in another module (2026-10-21)
-            if (!addr) {
+            if (!addr && words>=4) {
                 __try {
                     for (int i = 0; i < 4; i++) {
                         BYTE* r = (BYTE*)sp[i]; HMODULE rm = nullptr; char rn[MAX_PATH] = "?";
@@ -1898,7 +1904,7 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
             char line[3000]; size_t k = _snprintf_s(line, _TRUNCATE, "CRASHSTACK (ghidra VAs of return addresses):");
             int n = 0;
             __try {
-                for (int i = 0; i < 4096 && n < 50; i++) {
+                for (int i = 0; i < 4096 && (size_t)i<words && n < 50; i++) {
                     BYTE* v = (BYTE*)sp[i];
                     if (v < base + 0x1000 || v >= base + 0x1000 + 0xf5fc71) continue;
                     bool call = (v[-5] == 0xE8) || (v[-2] == 0xFF && (v[-1] & 0x38) == 0x10) || (v[-3] == 0xFF && (v[-2] & 0x38) == 0x10) || (v[-6] == 0xFF && (v[-5] & 0x38) == 0x10);
@@ -1999,7 +2005,7 @@ static void LoadConfig(const wchar_t* dir) {
         g_cineSync = GetPrivateProfileIntW(L"foc_coop", L"cinesync", 1, ini2) != 0;
         g_sceneTp = GetPrivateProfileIntW(L"foc_coop", L"scenetp", 1, ini2) != 0;
         g_partShow = GetPrivateProfileIntW(L"foc_coop", L"partshow", 1, ini2) != 0;
-        g_cineHide = GetPrivateProfileIntW(L"foc_coop", L"cinehide", 1, ini2) != 0;
+        g_cineHide = GetPrivateProfileIntW(L"foc_coop", L"cinehide", 0, ini2) != 0;
         g_lightFix = GetPrivateProfileIntW(L"foc_coop", L"lightfix", 1, ini2) != 0;
         g_borderless = GetPrivateProfileIntW(L"foc_coop", L"borderless", 1, ini2) != 0;
         { wchar_t lg[16] = L""; GetPrivateProfileStringW(L"foc_coop", L"language", L"", lg, 16, ini2); g_langRu = !_wcsnicmp(lg, L"rus", 3); }

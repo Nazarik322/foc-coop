@@ -30,6 +30,10 @@ def write(d, name, text):
     tmp.write_text(text,encoding='ascii')
     tmp.replace(d/name)
 
+def vote(d, ready=True):
+    snapshot=wait(d,lambda s:s.get('chapterRev') and s.get('lobby'))
+    write(d,'relay.cmd',f"ready {int(ready)} {snapshot['lobby']} {snapshot['chapterRev']}")
+
 def exchange(client, port, server, marker):
     for _ in range(12):
         client.sendto(marker,(LOCAL,port))
@@ -118,7 +122,7 @@ def test(root, tmp):
             write(host,'mission.cmd',f'{lobby} 1 7000 L01_Early')
             wait(host,lambda s:not (host/'mission.cmd').exists())
             assert not status(host)['go'] and not status(guest)['go']
-            write(guest,'relay.cmd','ready 1')
+            vote(guest)
             wait(host,lambda s:s.get('readyMask')=='3')
             for seq,sock in enumerate((server,second),1):
                 mapname = 'L0%d_Test'%seq

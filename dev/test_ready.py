@@ -8,6 +8,8 @@ HARNESS = r'''
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+static bool g_allDown=true; static DWORD g_scriptDownAt=1;
+static void ClearDeathTimers(){}
 static DWORD clockMs=10000, g_movieEnd=0;
 #define GetTickCount() clockMs
 static CRITICAL_SECTION g_syncCs;
@@ -17,15 +19,20 @@ static void QueueCommand(const char* c){assert(!strcmp(c,"disconnect"));++aborts
 static char guestWorldMap[96];
 static char level[96]="L01_Test";
 static bool movie=false, spawned=true;
-static BYTE objects[6][1024];
-struct TickObjs { int npc,ngame,nuworld,nworld; BYTE *pc[3], *uworld[1], *world[1]; };
-static TickObjs host={2,1,1,1,{objects[0],objects[1],objects[2]},{objects[3]},{objects[4]}};
+static BYTE objects[10][1024];
+struct TickObjs { int npc,ngame,nuworld,nworld; BYTE *pc[3], *uworld[1], *world[1], *game[2]; };
+static TickObjs host={2,1,1,1,{objects[0],objects[1],objects[2]},{objects[3]},{objects[4]},{objects[6]}};
 static BYTE** pauser=(BYTE**)(objects[4]+0x394);
 static BYTE* localPC=objects[0];
 static bool IsObjFast(BYTE* p){return p!=nullptr;}
 static bool IsLocalPC(BYTE* p){return p==localPC;}
-static BYTE* PawnOf(BYTE* p){return spawned?p:nullptr;}
-static int PriPlayerId(BYTE* pc){return pc[0];}
+static bool noLocal;
+static BYTE* PawnOf(BYTE* p){return spawned && !(noLocal && p==localPC)?p:nullptr;}
+static bool noId=false,viaSteam=false;
+static int PriPlayerId(BYTE* pc){return noId ? -1 : pc[0];}
+static const char* GuestMissionMap(){return level;}
+static void ClassNameOf(BYTE*,char* out,size_t n){strcpy_s(out,n,"TnPlayerControllerCampaign");}
+static bool PartyLoaded(int epoch,int required){return viaSteam && epoch>0 && required==2;}
 static bool MoviePlaying(){return movie;}
 static void Log(const char*,...){}
 static int ExpectedStoryGuests(){return expected;}
@@ -72,7 +79,10 @@ int main(){
     clockMs+=2100;assert(!StoryGuestLoaded());report(2);step(true); // first guest stale
     report(1);step(true);clockMs+=500;step(false);
     assert(g_releaseEpoch==g_readyEpoch);int old=g_readyEpoch;
-    host.uworld[0]=objects[5];step(true);
+    host.uworld[0]=objects[5];step(false); // streamed sublevel, no new load
+    host.ngame=2;host.game[0]=objects[7];host.game[1]=objects[6];step(false);
+    assert(g_readyEpoch==old && g_releaseEpoch==old);
+    host.ngame=1;step(true); // actual same-map restart
     assert(g_readyEpoch!=old && g_releaseEpoch==0);
     for(int i=0;i<2;++i){report(1,level,old);report(2,level,old);step(true);}
     spawned=false;
@@ -84,13 +94,18 @@ int main(){
     movie=true;clockMs+=600;step(true);
     movie=false;step(true);clockMs+=500;step(false);
     strcpy_s(level,"L03_Test");step(true);
-    clockMs+=59499;report(1);step(true);
+    old=g_readyEpoch;
+    report(1);report(2);step(true);
+    clockMs+=58500;host.game[0]=objects[8];step(true);
+    assert(g_readyEpoch!=old && g_loadReady==0);
+    *(BYTE**)(objects[0]+0x1d4)=objects[9];step(true);assert(*pauser==objects[9]);
+    clockMs+=499;report(1);step(true);
     assert(g_waitingGuest==1 && g_loadReady==1 && g_loadMissingIds[0]==22);
     clockMs+=251;TickWaitGuest(host);
     assert(*pauser && !g_waitingGuest && g_loadFailed && aborts==1 && !g_releaseEpoch);
     report(2);TickWaitGuest(host);clockMs+=500;TickWaitGuest(host);
     assert(*pauser && aborts==1 && !g_releaseEpoch);
-    strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);*pauser=nullptr;
+    strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);assert(!*pauser);
     assert(g_loadFailed && !StoryGuestLoaded());
     strcpy_s(level,"L04_Test");g_lobbyGuest=1;step(false);
     g_lobbyGuest=0;launch=0;host.npc=1;step(false); // solo
@@ -105,6 +120,29 @@ int main(){
     strcpy_s(level,"L05_Test");launch=2;expected=0;host.npc=1;step(true);
     clockMs+=60000;TickWaitGuest(host);
     assert(*pauser && aborts==2 && g_loadFailed && g_loadReady==0 && !g_releaseEpoch);
+    strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);assert(!*pauser);
+    // Never unpause a world the player had already paused.
+    strcpy_s(level,"L06_Test");*pauser=objects[9];expected=2;host.npc=3;step(true);
+    report(1);report(2);step(true);clockMs+=500;TickWaitGuest(host);
+    assert(!g_waitingGuest && g_releaseEpoch==g_readyEpoch && *pauser==objects[9]);
+    *pauser=nullptr;strcpy_s(level,"L07_Test");step(true);
+    clockMs+=350;localPC=objects[1];noId=true;packet[0]=0;
+    SendReady(host,level,g_readyEpoch);
+    assert(!packet[0] && StoryGuestLoaded());
+    noId=false;localPC=objects[0];
+    step(true);clockMs+=3300;step(true); // no proof of receipt
+    viaSteam=true;spawned=false;step(true);
+    clockMs+=3001;step(false);assert(g_releaseEpoch==g_readyEpoch);
+    spawned=true;step(false);old=g_readyEpoch;
+    objects[2][4]++;step(false);assert(g_readyEpoch==old);
+    noLocal=true;objects[1][4]++;objects[2][4]++;step(false);
+    clockMs+=500;objects[0][4]++;noLocal=false;
+    g_allDown=true;g_scriptDownAt=clockMs;
+    viaSteam=false;step(true);assert(g_readyEpoch!=old && !g_releaseEpoch && !g_loadReady);
+    assert(!g_allDown && !g_scriptDownAt);
+    report(1,level,old);report(2,level,old);step(true);assert(!g_loadReady);
+    report(1);report(2);step(true);clockMs+=500;step(false);
+    puts("PASS: delayed local PlayerID, Steam quorum, same-map checkpoint, stale restart reports");
     DeleteCriticalSection(&g_syncCs);
     puts("PASS readiness: multi-guest, map/reload, stale, pre-spawn, duplicate ID, movie, 60s abort, dropped peer, release, guest, solo");
 }

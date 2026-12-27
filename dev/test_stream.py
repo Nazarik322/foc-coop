@@ -24,6 +24,8 @@ static const char* chapter = "L01";
 static bool g_syncOn = true, g_kMirror = true, spawned = false, accept = true;
 static CRITICAL_SECTION g_syncCs;
 static int accepted, lastInput, scanned;
+static int g_guestLoadedEpoch=1;
+static LONG g_syncGeneration=0;
 static bool IsObjFast(BYTE* p) { return p != nullptr; }
 static bool IsLocalPC(BYTE*) { return true; }
 static bool PawnOf(BYTE*) { return spawned; }
@@ -89,6 +91,8 @@ int main() {
     assert(accepted == 3);
     for (int i=0; i<300; ++i) send("Toggle_1 1 L04");
     assert(g_kmHead - g_kmTail == 256);
+    ++g_guestLoadedEpoch;tick();
+    assert(g_kmHead==g_kmTail && accepted==3);
     DeleteCriticalSection(&g_syncCs);
 }
 '''

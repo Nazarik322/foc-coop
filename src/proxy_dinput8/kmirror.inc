@@ -167,10 +167,17 @@ static void TickKMirrorGuest(const TickObjs& t) {
     static KmPending pending[256];
     static int count, cursor, end;
     static DWORD scannedAt, lastTry;
+    static int appliedLoad;
+    static LONG connection;
+    const bool reset=connection!=g_syncGeneration || (appliedLoad>0 && appliedLoad!=g_guestLoadedEpoch);
+    if(reset) {
+        count=cursor=end=0; scannedAt=lastTry=0; indexedMap[0]=0; ops.clear();
+    }
+    connection=g_syncGeneration;appliedLoad=g_guestLoadedEpoch;
     KmPacket batch[16]; int received = 0;
     if (!g_syncOn) return;
     EnterCriticalSection(&g_syncCs);
-    if (!g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
+    if (reset || !g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
     while (g_kmTail != g_kmHead && received < 16) batch[received++] = g_kmRx[g_kmTail++ % 256];
     LeaveCriticalSection(&g_syncCs);
     if (!g_kMirror || t.ngame > 0) {

@@ -24,7 +24,9 @@ struct TArr { void** Data; int Num,Max; };
 static TArr names,objects;
 static TArr* GObj(){return &objects;}
 static BYTE* g_classObjById[8192];
-static bool IsObjFast(void*){return false;}
+static int objectReads;
+static bool IsObjFast(void*){++objectReads;return false;}
+"""+func((d/'gametick.inc').read_text(encoding="utf8"),'static bool ProbeObject(')+r"""
 static const unsigned kGNamesRva=0, kGObjRva=0;
 #define GetModuleHandleW(x) (&::names)
 """+func(cpp,'static bool NameAt(')+func(cpp,'static bool ObjNameStr(BYTE* obj, char* out, size_t n, unsigned* number) {')+func(cpp,'static bool ClassNameOf(BYTE* obj, char* out, size_t n) {')+(
@@ -32,6 +34,10 @@ func(cpp,'static bool NameCandidate(') if 'static bool NameCandidate(' in cpp el
 static BYTE store[108221][144], strings[6][112];
 static void* obj[108221], *entries[6];
 int main(){
+    BYTE* blocked=(BYTE*)VirtualAlloc(nullptr,4096,MEM_COMMIT | MEM_RESERVE,PAGE_NOACCESS);
+    assert(blocked && !ProbeObject(blocked) && !ProbeObject((BYTE*)0xfffffffc));
+    assert(!objectReads && !ProbeObject(store[0]) && objectReads==1);
+    VirtualFree(blocked,0,MEM_RELEASE);
     const char* labels[]={"Other","HiddenGame","BoolProperty","HiddenGameExtra","Texture2D","Class"};
     for(int j=0;j<6;++j){entries[j]=strings[j];strcpy_s((char*)strings[j]+8,104,labels[j]);}
     names={entries,6,6};objects={obj,108221,108221};

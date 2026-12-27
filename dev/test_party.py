@@ -31,7 +31,9 @@ static void QueueCommand(const char* text){travel=text;}
 static unsigned long long storyPlayLobby;
 static bool g_storyFront=true;
 static int selfSlot=0,partyDifficulty=-1,readyMask=0;
-static unsigned long long partyIds[8]={10,20};
+static unsigned storyChapterRev=7;
+static int loadedMask=0,storyAckEpoch[4];
+static unsigned long long partyIds[8]={10,20,40,50};
 #include "party.inc"
 static void choose(int cmd){PartyAction(cmd,20000);}
 static void started(){for(int i=0;i<200 && g_storyStarting;i++) Sleep(5);assert(!g_storyStarting);}
@@ -42,7 +44,10 @@ int main(){
     strcpy_s(g_relayRole,"join");pendingLobby=1234;
     choose(42);choose(4);assert(command.empty()&&travel.empty());
     choose(3);assert(command=="accept 1234");
-    command.clear();choose(5);choose(1);started();
+    g_relayLobby=1234;g_relayMemberN=2;storyChapter=1;selfSlot=1;
+    choose(6);assert(command=="ready 1 1234 7");
+    storyChapterRev++;choose(7);assert(command=="ready 0 1234 8");
+    selfSlot=0;storyChapter=0;command.clear();choose(5);choose(1);started();
     assert(g_lobbyRole==1 && g_lobbyType==2 && g_lobbyMax==4);
     g_relayLobby=2345;strcpy_s(g_relayRole,"host");
     g_relayMemberN=1;
@@ -57,15 +62,34 @@ int main(){
     storyChapter=2;choose(42);assert(travel.empty());
     readyMask=1;assert(PartyHint(1,24000)==2);
     g_relayPeers=0;assert(PartyHint(1,24000)==-2);g_relayPeers=1;
-    readyMask=3;assert(!PartyHint(1,24000));choose(41);assert(travel.empty());choose(42);
+    readyMask=3;assert(!PartyHint(1,24000));choose(41);assert(travel.empty());
+    partyIds[1]=0;choose(42);assert(travel.empty());
+    partyIds[1]=10;choose(42);assert(travel.empty());
+    partyIds[1]=20;choose(42);
     assert(travel=="open L02_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4");
     travel.clear();choose(42);assert(travel.empty());
-    g_relayLobby=3456;choose(42);assert(travel.empty());
+    storyStatusAt=GetTickCount();loadedMask=3;storyAckEpoch[1]=110;
+    assert(PartyLoaded(110,1) && !PartyLoaded(109,1));
+    partyIds[1]=30;assert(!PartyLoaded(110,1));partyIds[1]=20;
+    storyStatusAt-=3100;assert(!PartyLoaded(110,1));storyStatusAt=20000;
+    assert(!PartyReturned(true,false,21000));
+    assert(!PartyReturned(false,true,21500));
+    assert(!PartyReturned(true,false,22500)); // transient front end
+    assert(!PartyReturned(false,true,23000));
+    assert(!PartyReturned(false,true,25999));
+    assert(PartyReturned(false,true,26000));
+    assert(!PartyReturned(false,true,29000)); // only once
+    assert(!PartyReturned(true,false,30000));
+    g_relayLobby=3456;assert(!PartyReturned(false,true,34000)); // new party
+    assert(!PartyReturned(false,true,40000));
+    choose(42);assert(travel.empty());
     choose(8);assert(command=="metrics on");
     choose(9);assert(command=="metrics off");
     choose(61);assert(command=="metrics off");partyIds[1]=30;
     choose(61);assert(command=="metrics off");choose(61);assert(command=="kick 1 30");
     choose(101);assert(partyChoice==1 && selectedLevel==0);
+    storyChapter=1;partyDifficulty=0;choose(41);assert(travel.empty() && removing==30);
+    partyDifficulty=-1;
     choose(10);assert(partyChoice==0);
     choose(12);storyChapter=2;g_relayMemberN=1;g_relayPeers=0;readyMask=1;
     choose(42);assert(travel=="open L02_Test" && StoryLaunchGuestCount()==0 && !storyPlayLobby && !g_hostBoundPort && !g_hosting && !g_captureBind);

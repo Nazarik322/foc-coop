@@ -14,7 +14,7 @@ using Microsoft.Win32;
 [assembly: AssemblyProduct("FoC Co-op 1.0.9 Dev")]
 
 sealed class PlaytestSetup : Form {
-    const string TitleText = "FoC Co-op 1.0.9 • Campaign Trace";
+    const string TitleText = "FoC Co-op 1.0.9 • Team Dev";
     const string GameHash = "4ffb4d0a0cd9017bf7ddd5e4e8ba6e54b0b81cab76568710662a508e4252d8df";
     const string ApiHash = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da";
     static readonly string[] Names = { "dinput8.dll", @"foc_relay_109\FoCRelay.exe",

@@ -276,6 +276,7 @@ static void Status(void) {
     fprintf(f, "role=%s\nstate=%s\nme=%llu\nlobby=%llu\nhost=%llu\npeers=%d\ntx=%llu\nrx=%llu\ngamePort=%d\nlocalPort=%d\npid=%lu\n",
             g_isSvc ? "svc" : g_isHost ? "host" : "join", g_state, g_me, g_lobby, g_hostId, g_isHost ? g_npeers : (g_hostId ? 1 : 0), g_tx, g_rx,
             g_gamePort, g_localPort, GetCurrentProcessId());
+    fprintf(f,"writtenAt=%lu\n",GetTickCount());
     fprintf(f, "go=%s\nlobbytype=%d\n", g_go, g_lobbyType);
     fprintf(f, "pendingLobby=%llu\npendingName=%s\ninviteResult=%s\n", g_pendingLobby, g_pendingName, g_inviteResult);
     fprintf(f, "chapter=%d\ndifficulty=%d\n", g_storyChapter,g_storyDifficulty);
@@ -748,6 +749,9 @@ static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
     }
     if(m.type!='S' || m.difficulty < -1 || m.difficulty>3 || m.chapter<0 || m.chapter>13 || m.revision<g_chapterRev ||
        m.mask<0 || m.mask>15 || m.id[0]!=sid) return;
+    /* A delayed snapshot must not relight Ready after it was cancelled. */
+    if(g_snapshotAt && g_snapshot.lobby==m.lobby && m.revision==g_snapshot.revision &&
+       (LONG)(m.probe-g_snapshot.probe)<=0) return;
     g_snapshot=m;g_snapshotAt=GetTickCount();
     g_storyChapter=m.chapter;g_storyDifficulty=m.difficulty;g_chapterRev=m.revision;
     m.type='P';
@@ -758,8 +762,15 @@ static void PartyCommand(const char* c) {
     if(!strncmp(c,"metrics ",8)){ MetricsCommand(c); return; }
     PartyMsg m; memset(&m,0,sizeof(m)); m.lobby=g_lobby;
     if(!g_isHost && g_storyChapter && !g_go[0] && g_snapshotAt && GetTickCount()-g_snapshotAt<5000 &&
-       (!strcmp(c,"ready 1") || !strcmp(c,"ready 0"))){
-        m.type='R'; m.mask=c[6]-'0'; m.revision=g_chapterRev; m.chapter=g_storyChapter;
+       !strncmp(c,"ready ",6)){
+        /* The guest clicked on the chapter shown by the UI. Never apply
+           the click to a different difficulty or a newer selection. */
+        int vote; unsigned long long lobby; unsigned rev; char tail;
+        if(sscanf(c+6,"%1d %20llu %10u %c",&vote,&lobby,&rev,&tail)!=3 ||
+           (vote!=0 && vote!=1) || lobby!=g_lobby || rev!=g_chapterRev) {
+            printf("party: ignored stale ready command\n"); return;
+        }
+        m.type='R'; m.mask=vote; m.revision=rev; m.chapter=g_storyChapter;
         SendTo(g_hostId,&m,sizeof(m),SEND_RELIABLE_NONAGLE,CH_CTRL);
     }
     if(PrivateStory() && !strncmp(c,"kick ",5) && g_removedCount<16) {

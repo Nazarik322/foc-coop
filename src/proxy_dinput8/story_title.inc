@@ -148,12 +148,29 @@ static int ChapterSnap(const TickObjs& t, char* out, size_t n) {
 }
 static void ChapterApply(const TickObjs& t, const char* body) {
     if (!g_chapterSync) return;
-    static int applied = 0; static DWORD retryAt = 0;
-    int seq = SyncGetInt(body, "chapseq", 0); if (seq == applied || !seq) return;
-    if (GetTickCount() < retryAt) return;
-    int num = SyncGetInt(body, "chap", -1);
-    if (ShowChapterHud(t, (float)num, 0)) { applied = seq; Log("title: guest shows chapter %d (seq %d)", num, seq); }
-    else retryAt = GetTickCount() + 2000;   // no local controller / action yet
+    static int applied=0,load=0;
+    static LONG connection=-1;
+    static DWORD retryAt=0,visibleAt=0;
+    static BYTE* lastHud=nullptr;
+    int seq=SyncGetInt(body,"chapseq",0), epoch=SyncGetInt(body,"load",0);
+    int num=SyncGetInt(body,"chap",-1);
+    if(seq<=0 || num<1 || num>13 || epoch<=0) return;
+    if(connection!=g_syncGeneration || epoch!=load) {
+        connection=g_syncGeneration; load=epoch; applied=0; retryAt=visibleAt=0; lastHud=nullptr;
+    }
+    if(applied==seq) return;
+    BYTE* pc=nullptr;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) pc=t.pc[i];
+    BYTE* hud=pc ? *(BYTE**)(pc+0x3b4) : nullptr;
+    if(!IsObjFast(hud) || !IsObjFast(PawnOf(pc)) || MoviePlaying() || SceneScripted(pc)) {
+        visibleAt=0; return;
+    }
+    DWORD now=GetTickCount();
+    if(hud!=lastHud || !visibleAt) {lastHud=hud; visibleAt=now;return;}
+    if(now-visibleAt<500 || (retryAt && (LONG)(now-retryAt)<0)) return;
+    if(ShowChapterHud(t,(float)num,0)) {
+        applied=seq; Log("title: guest requested chapter %d on active HUD (seq %d)",num,seq);
+    } else retryAt=now+1500;
 }
 
 // ---------------------------------------------------------------- GFx probes (B16: Scaleform route)

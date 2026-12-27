@@ -7,7 +7,7 @@ import sys
 import tempfile
 import time
 
-from test_transport import udp, wait, write, status
+from test_transport import udp, wait, write, status, vote
 
 
 def test(root, tmp):
@@ -97,11 +97,11 @@ def test(root, tmp):
                 assert observed['selfSlot']==str(slot)
                 assert observed['readyMask']==('0' if chapter=='0' else '1')
             if chapter=='0':
-                write(guest,'relay.cmd','ready 1')
+                vote(guest)
                 wait(guest,lambda s:not (guest/'relay.cmd').exists())
                 continue
             for peer in (guest,overlay,fourth):
-                write(peer,'relay.cmd','ready 1')
+                vote(peer)
             for peer in (host,guest,overlay,fourth):
                 wait(peer,lambda s:s.get('readyMask')=='15' and all(int(s['ping'+str(i)])>=0 for i in range(1,4)))
         # Same chapter but different difficulty invalidates previous votes.
@@ -110,10 +110,17 @@ def test(root, tmp):
             for peer in (host,guest,overlay,fourth):
                 observed=wait(peer,lambda s:s.get('difficulty')==str(difficulty))
                 assert observed['readyMask']=='1' and observed['chapter']=='13'
-            for peer in (guest,overlay,fourth):
-                write(peer,'relay.cmd','ready 1')
+            assert int(observed['writtenAt'])>0
+            # A click left in the queue while the host changed difficulty is stale.
+            old=int(observed['chapterRev'])-1
+            write(guest,'relay.cmd',f'ready 1 {lobby} {old}')
+            wait(guest,lambda s:not (guest/'relay.cmd').exists())
+            for peer in (overlay,fourth):
+                vote(peer)
+            wait(host,lambda s:s.get('readyMask')=='13')
+            vote(guest)
             wait(host,lambda s:s.get('readyMask')=='15')
-        write(guest,'relay.cmd','ready 0')
+        vote(guest,False)
         wait(host,lambda s:s.get('readyMask')=='13')
         # No diagnostic data before opt-in. The host can receive only
         # structured counters from the particular guest that consented.
@@ -144,6 +151,36 @@ def test(root, tmp):
         write(host,'relay.cmd',f'kick 3 {guest_id+2}')
         wait(host,lambda s:s.get('peers')=='2' and s.get('readyMask')=='5')
         wait(fourth,lambda s:'removed by host' in s.get('state',''))
+        # Issue a real relay mission in this isolated mock lobby. One guest
+        # can opt in while a second remains entirely absent from the log.
+        vote(guest)
+        wait(host,lambda s:s.get('readyMask')=='7')
+        with udp() as game:
+            write(host,'mission.cmd',f'{lobby} 1 {game.getsockname()[1]} L13_Test')
+            wait(guest,lambda s:s.get('go')=='1|L13_Test')
+            write(guest,'relay.cmd','metrics frame 1 32 41 1 4 5 256 1')
+            wait(guest,lambda s:not (guest/'relay.cmd').exists())
+            assert data==log.read_text() # still disabled
+            write(guest,'relay.cmd','metrics on')
+            wait(guest,lambda s:s.get('metrics')=='1')
+            wait(host,lambda s:log.stat().st_size>len(data))
+            for invalid in ['metrics frame 2 32 42 1 4 5 256 1','metrics frame 1 32 43 1 4 99 256 1',
+                            'metrics frame 1 32 44 1 4 5 256 1 arbitrary']:
+                write(guest,'relay.cmd',invalid)
+                wait(guest,lambda s:not (guest/'relay.cmd').exists())
+            time.sleep(1.3)
+            assert 'epoch=' not in log.read_text()
+            write(guest,'relay.cmd','metrics frame 1 32 45 1 4 5 256 1')
+            row='epoch=32 seq=45 release=1 obj=2 markers=4 actions=255 flags=1'
+            wait(host,lambda s:row in log.read_text() and s.get('loadedMask')=='3' and s.get('ackEpoch1')=='32')
+            assert not list(host.glob('FoC-*-slot3-*.log'))
+            wait(host,lambda s:s.get('loadedMask')=='1',timeout=12) # no more game ACKs
+            assert 'epoch=' not in log.read_text().splitlines()[-1]
+            write(guest,'relay.cmd','metrics off')
+            wait(guest,lambda s:s.get('metrics')=='0')
+            write(guest,'relay.cmd','metrics loaded 1 77')
+            wait(host,lambda s:s.get('ackEpoch1')=='77' and s.get('loadedMask')=='3')
+            print('PASS: consent-gated progress counters, expired readiness, stale mission, invalid sample')
         assert not list(tmp.rglob('*.invite'))
         write(host,'relay.cmd','quit')
         for process in processes:

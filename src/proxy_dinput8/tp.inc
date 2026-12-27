@@ -23,6 +23,9 @@ static BYTE* doorAnchor;
 static float doorStart[3];
 static DWORD doorAt;
 static bool panelActivated;
+static unsigned routeGeneration;
+static DWORD collisionAt;
+static bool TpLoading() { return g_waitingGuest || g_loadFailed; }
 static bool TpLeaderActive(const TickObjs& t,DWORD now) {
     return rallyLeader && now-rallyLeaderAt<18000 && InList(rallyLeader,t.pc,t.npc) &&
         IsObjFast(rallyLeader) && IsObjFast(rallyPawn) && PawnOf(rallyLeader)==rallyPawn;
@@ -37,8 +40,12 @@ static TpTrack* TpFind(BYTE* pawn) {
 }
 static void TpSample(const TickObjs& t) {
     static BYTE* world = nullptr;
-    BYTE* active=t.ngame && t.npc>=2 ? t.game[0] : nullptr;
-    if (active!=world) {
+    static int epoch=-1;
+    BYTE* active=t.ngame && t.npc>=2 && !TpLoading() ? t.game[0] : nullptr;
+    if (active!=world || epoch!=g_readyEpoch) {
+        epoch=g_readyEpoch;
+        ++routeGeneration;
+        rallyLast=collisionAt=0; panelActivated=false; rallyPawn=nullptr;
         memset(tracks,0,sizeof(tracks));
         world=active; rallyPending=false; rallyLeader=nullptr; doorAnchor=nullptr; barrierChangedAt=0;
         if (g_gpCsInit) {
@@ -49,6 +56,17 @@ static void TpSample(const TickObjs& t) {
     }
     if (!active) return;
     DWORD now=GetTickCount();
+    // Match all returning pairs before filling new slots. Inserting a new
+    // controller first must not evict the trails/cooldowns of everyone else.
+    for (auto& s:tracks) if(s.pc && !InList(s.pc,t.pc,t.npc)) s={};
+    for (int i=0;i<t.npc && i<16;++i) {
+        BYTE* pc=t.pc[i]; if(!IsObjFast(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        if(tracks[i].pc==pc && tracks[i].pawn==pawn) continue;
+        for(int j=0;j<16;++j) if(tracks[j].pc==pc && tracks[j].pawn==pawn) {
+            TpTrack spare=tracks[j]; tracks[j]=tracks[i]; tracks[i]=spare; break;
+        }
+    }
     for (int i=0;i<16;++i) {
         BYTE* pc=i<t.npc && IsObjFast(t.pc[i]) ? t.pc[i] : nullptr;
         BYTE* pawn=pc ? PawnOf(pc) : nullptr;
@@ -90,7 +108,7 @@ static float TpDist(const float* a, const float* b) { float dx = a[0] - b[0], dy
 static bool TpGuestReport(BYTE*,GuestPos*);
 static bool TpTravelReady(TpTrack* s,DWORD now) {
     if (!s || !IsObjFast(s->pc) || !IsObjFast(s->pawn) || PawnOf(s->pc)!=s->pawn ||
-        PawnDowned(s->pawn) || SceneScripted(s->pc)) return false;
+        !PawnAlive(s->pc) || SceneScripted(s->pc) || TpLoading()) return false;
     if (IsLocalPC(s->pc)) return true;
     GuestPos r;
     return TpGuestReport(s->pawn,&r) && now-r.at<=800 && !r.cine &&
@@ -123,6 +141,17 @@ static bool TpDoorRoute(TpTrack* anchor,TpTrack* target,DWORD now) {
     }
     return false;
 }
+static bool TpSpotOccupied(const float* d,BYTE* target) {
+    for(const auto& other:tracks) if(other.pawn!=target && IsObjFast(other.pawn) &&
+            TpDist(d,LocOf(other.pawn))<265.f) return true;
+    return false;
+}
+static bool TpHasRescuePoint(const TpTrack* anchor,BYTE* target,DWORD now) {
+    float point[3];
+    for(unsigned i=0;anchor->trail.previous(LocOf(anchor->pawn),now,point,i,true);++i)
+        if(!TpSpotOccupied(point,target)) return true;
+    return false;
+}
 static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* why) {
     if (!IsObjFast(host) || !IsObjFast(guest) || host == guest) return false;
     if (TpAnyCinematic()) { Log("tp: %s skipped, a cutscene is running", why); return false; }
@@ -135,11 +164,25 @@ static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* w
     if (!off && (!TpStable(host) || SceneScripted(target->pc) || target->trail.cooling(stamp))) return false;
     if (!off && storyActivity.focused(stamp) && strcmp(why,"rescue")) return false;
     bool rescue=!strcmp(why,"rescue");
-    if (!off && (g_waitingGuest || g_loadFailed || !TpTravelReady(anchor,stamp))) return false;
+    if (!off && !TpTravelReady(anchor,stamp)) return false;
+    if (!off && rescue && !TpHasRescuePoint(anchor,guest,stamp)) {
+        // With three or four participants, the highest survivor can be
+        // motionless at spawn. Use another verified trail instead of a
+        // guessed offset or a landing already occupied by a prior rescue.
+        TpTrack* best=nullptr;
+        for(auto& candidate:tracks) {
+            if(&candidate==anchor || &candidate==target || !TpCanAnchor(candidate.pawn)) continue;
+            float z=LocOf(candidate.pawn)[2];
+            if(z-before[2]<1500.f || (best && z<=LocOf(best->pawn)[2])) continue;
+            if(TpHasRescuePoint(&candidate,guest,stamp)) best=&candidate;
+        }
+        if(!best) return false;
+        anchor=best; host=anchor->pawn; memcpy(h,LocOf(host),12);
+    }
     if (!off && !TpTravelReady(target,stamp)) {
         // A falling guest can lose its local map or position stream. Only
         // sustained server-side descent may relax the target report check.
-        if (!rescue || PawnOf(target->pc)!=guest || PawnDowned(guest) ||
+        if (!rescue || PawnOf(target->pc)!=guest || !PawnAlive(target->pc) ||
             h[2]-before[2]<1500.f || SceneScripted(target->pc)) return false;
         GuestPos report;
         if (TpGuestReport(guest,&report) && stamp-report.at<800 &&
@@ -149,30 +192,26 @@ static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* w
     // Use actual recent positions along the same route. A free spot at an
     // arbitrary offset can be behind a wall or over a ledge.
     int attempts=0;
-    for (unsigned i=0;i<(off?1u:32u) && attempts<3;++i) {
+    bool door=!strcmp(why,"door");
+    bool group=!strcmp(why,"rally") || !strncmp(why,"scene ",6);
+    float tried[3][3]={};
+    for (unsigned i=0;i<(off?1u:Movement::Trail::capacity) && attempts<3;++i) {
         float d[3];
         if (off) { for(int j=0;j<3;j++) d[j]=h[j]+off[j]; }
         else {
-            if (!anchor->trail.previous(h,stamp,d,i)) break;
-            if (!strcmp(why,"door")) {
-                // A previous point can be on the wrong side of the door.
-                // Keep only post-event points well beyond the activator's
-                // starting location, closer to the leader than to the laggard.
-                bool recent=false;
-                for (unsigned k=0;k<anchor->trail.count;++k) {
-                    const auto& q=anchor->trail.at(k);
-                    if (stamp-q.at>=stamp-doorAt) break;
-                    if (q.xyz[0]==d[0] && q.xyz[1]==d[1] && q.xyz[2]+20.f==d[2]) { recent=true;break; }
-                }
+            unsigned sampled=0;
+            if (!anchor->trail.previous(h,stamp,d,i,door || rescue || group,&sampled)) break;
+            if (door) {
+                bool recent=stamp-sampled<stamp-doorAt;
                 if (!recent || TpDist(d,doorStart)<280.f || TpDist(d,h)+80.f>TpDist(d,before) ||
                     TpDist(d,before)<TpDist(doorStart,before)+200.f) continue;
             }
-            bool occupied=false;
-            for (const auto& other:tracks) if (other.pawn!=guest && IsObjFast(other.pawn) &&
-                    TpDist(d,LocOf(other.pawn))<265.f) {occupied=true;break;}
+            bool occupied=TpSpotOccupied(d,guest);
+            // Waiting can leave many copies of one blocked location.
+            for(int j=0;j<attempts;++j) if(TpDist(tried[j],d)<35.f) occupied=true;
             if (occupied) continue;
         }
-        ++attempts;
+        memcpy(tried[attempts++],d,12);
         bool ret = TpNativeSetLocation(guest, d);
         float* now = LocOf(guest);
         float err = TpDist(now, d);
@@ -266,7 +305,9 @@ static void TpHostCommand(const char* args) {
 static const float kFollowJump = 2500.0f, kFollowDist = 3000.0f;
 static void TickTpFollow(const TickObjs& t) {
     static BYTE* lastPawn = nullptr; static float last[3]; static float jumpZ = 0; static DWORD pendingAt = 0, pendingSince = 0;
-    if (!g_tpFollow || !g_tpSync || t.npc < 2) { lastPawn = nullptr; pendingAt = 0; return; }
+    static unsigned generation=0;
+    if (generation!=routeGeneration) { generation=routeGeneration; lastPawn=nullptr; pendingAt=0; }
+    if (!g_tpFollow || !g_tpSync || t.npc < 2 || TpLoading()) { lastPawn = nullptr; pendingAt = 0; return; }
     BYTE* host = nullptr;
     for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) host = PawnOf(t.pc[a]);
     if (!IsObjFast(host)) { lastPawn = nullptr; pendingAt = 0; return; }
@@ -274,6 +315,12 @@ static void TickTpFollow(const TickObjs& t) {
     if (host != lastPawn) { lastPawn = host; memcpy(last, l, 12); pendingAt = 0; return; }   // new pawn (respawn, checkpoint)
     float jump = TpDist(l, last); memcpy(last, l, 12);
     DWORD now = GetTickCount();
+    TpTrack* recent=TpFind(host);
+    if ((recent && recent->trail.cooling(now)) ||
+        (TpLeaderActive(t,now) && rallyPawn!=host)) {
+        // A rescue or a move TO the guest is not a script teleport.
+        pendingAt=0; return;
+    }
     if (jump > kFollowJump) {
         Log("tpfollow: host pawn jumped %.0f uu to (%.0f,%.0f,%.0f)", jump, l[0], l[1], l[2]);
         rallyPending=true; rallyStart=rallySeen=now; pendingAt = now + 3000; pendingSince = now; jumpZ = l[2];   // 3 s on the new spot: a scene can end over a void (2026-10-20)
@@ -297,6 +344,19 @@ static void TickTpFollow(const TickObjs& t) {
 // than 300 uu for kLeashSec seconds (stuck, not just exploring) while no cutscene runs is teleported next to the host.
 static const float kLeashDist = 4000.0f;
 static const DWORD kLeashSec = 10;
+// Streaming and checkpoint events also fire during normal exploration.
+// A player running to the next pickup must not be pulled back every few
+// seconds just because the other player activated an unrelated trigger.
+static bool TpWaitingBehind(TpTrack* track,DWORD now) {
+    if(!TpCloseReady(track,now)) return false;
+    float* pos=LocOf(track->pawn);
+    for(unsigned i=0;i<track->trail.count;++i) {
+        const auto& q=track->trail.at(i);
+        if(TpDist(pos,q.xyz)>150.f) return false;
+        if(now-q.at>=1500) return true;
+    }
+    return false;
+}
 static void TickRally(const TickObjs& t) {
     if (!rallyPending) return;
     DWORD now=GetTickCount();
@@ -322,15 +382,21 @@ static void TickRally(const TickObjs& t) {
         bool door=gap<1800.f && host==doorAnchor && now-doorAt<=8000;
         if (door) {
             if (gap<720.f || !TpDoorRoute(TpFind(host),TpFind(pawn),now)) continue;
-        } else if (gap<separation) continue;
+        } else {
+            if(gap<separation) continue;
+            // Separate floors and long corridors are normal during traversal.
+            // TickRescue handles sustained falls independently.
+            if(!TpWaitingBehind(TpFind(pawn),now)) continue;
+        }
         if (TpGuestNear(host,pawn,nullptr,door?"door":"rally")) Log("rally: recovered slot index=%d",i);
     }
 }
 static void TickLeash(const TickObjs& t) {
     TickRally(t);
-    if (TpLeaderActive(t,GetTickCount())) return;
     static BYTE* lp[16]; static float lpos[16][3]; static DWORD lsince[16];
-    if (!g_leash || !g_tpSync || t.npc < 2 || TpAnyCinematic()) { memset(lp,0,sizeof(lp)); return; }
+    static unsigned generation=0;
+    if(generation!=routeGeneration) { generation=routeGeneration; memset(lp,0,sizeof(lp)); }
+    if (!g_leash || !g_tpSync || t.npc < 2 || TpLoading() || TpLeaderActive(t,GetTickCount()) || TpAnyCinematic()) { memset(lp,0,sizeof(lp)); return; }
     BYTE* host = nullptr;
     for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) host = PawnOf(t.pc[a]);
     if (!IsObjFast(host)) return;
@@ -358,7 +424,8 @@ static void TickReconcile(const TickObjs& t) {
     for (auto& s : tracks) {
         if (!IsObjFast(s.pc) || IsLocalPC(s.pc) || !IsObjFast(s.pawn)) continue;
         GuestPos r;
-        if (s.trail.cooling(now) || !TpStable(s.pawn) || !TpGuestReport(s.pawn,&r) ||
+        if (TpLoading() || !PawnAlive(s.pc) || PawnOf(s.pc)!=s.pawn ||
+            s.trail.cooling(now) || !TpStable(s.pawn) || !TpGuestReport(s.pawn,&r) ||
             now-r.at>800 || r.cine || !strcmp(r.st,"AnimControl") || !strcmp(r.st,"InputDisabled") ||
             TpAnyCinematic()) {
             s.drift={};
@@ -376,20 +443,35 @@ static void TickReconcile(const TickObjs& t) {
 // host's area unloaded, the host fell, the rescue put it next to the guest and the next scene - which moves the pawn
 // relative to where the script expects it - ended over a void). Prefer the recent panel activator, otherwise the host.
 static void TpStreamGuard(const char* opClass) {
-    if (!g_streamGuard || !g_tpSync || !g_to.ngame || g_to.npc<2) return;
+    if (!g_tpSync || !g_to.ngame || g_to.npc<2 || TpLoading()) return;
     DWORD now=GetTickCount();
+    bool collision=!strcmp(opClass,"SeqAct_ChangeCollision");
+    bool travel=!strcmp(opClass,"SeqAct_Teleport") || !strcmp(opClass,"SeqAct_FlushLevelStreaming");
+    if (collision || travel) {
+        // Pre-barrier positions may now be behind a closed door or over
+        // unloaded geometry. Keep cooldowns but never reuse these positions.
+        ++routeGeneration;
+        for(auto& track:tracks) {
+            track.trail.count=0; track.drift={};
+            if(IsObjFast(track.pawn)) track.trail.sample(LocOf(track.pawn),now);
+        }
+        collisionAt=collision?now:0; doorAnchor=nullptr;
+        if(travel) panelActivated=false;
+    }
+    if(!g_streamGuard) return;
     if(!rallyPending || now-rallySeen>18000) rallyStart=now;
     if(!strcmp(opClass,"SeqAct_ChangeCollision") || !strcmp(opClass,"SeqAct_FlushLevelStreaming"))
         barrierChangedAt=now;
-    if (!strcmp(opClass,"interaction")) panelActivated=true;
-    if (!strcmp(opClass,"SeqAct_ChangeCollision")) {
+    bool interaction=!strcmp(opClass,"interaction");
+    if (interaction) panelActivated=true;
+    // Kismet operations are polled in object-table order. In the same tick
+    // the collision may be encountered before its activating panel.
+    if (collision || (interaction && collisionAt && now-collisionAt<=100)) {
         doorAnchor=nullptr;
         if (panelActivated && TpLeaderActive(g_to,now) && now-rallyLeaderAt<=6000 && Movement::Valid(LocOf(rallyPawn))) {
             doorAnchor=rallyPawn; doorAt=now;
             memcpy(doorStart,LocOf(rallyPawn),sizeof(doorStart));
         }
-    } else if (!strcmp(opClass,"SeqAct_Teleport") || !strcmp(opClass,"SeqAct_FlushLevelStreaming")) {
-        doorAnchor=nullptr;
     }
     rallySeen=now;
     rallyPending=true;

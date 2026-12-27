@@ -12,6 +12,7 @@
 static MirrorProp g_spInstigator = {}, g_spController = {};
 static MirrorProp g_tpTrigCount = {};   // SequenceEvent.TriggerCount (trace.inc counts events with it)
 static BYTE* g_sceneActPc = nullptr; static DWORD g_sceneActAt = 0; static char g_sceneActWhy[96] = "";
+static BYTE* g_sceneActGame = nullptr; static int g_sceneActLoad = -1;
 static int g_sceneForced = -1;   // sceneact: controller index for the next scene
 
 // PlayerReplicationInfo.PlayerID of a controller (replicated: the same number on the host and on that guest); -1 unknown.
@@ -64,6 +65,7 @@ static void SceneNoteOp(const TickObjs& t, BYTE* op, const char* cls) {
     // Ambient touches must not steal a panel activation from a guest.
     if (rallyLeader && pc!=rallyLeader && GetTickCount()-rallyLeaderAt<5000) return;
     g_sceneActPc = pc; g_sceneActAt = GetTickCount();
+    g_sceneActGame=t.ngame?t.game[0]:nullptr; g_sceneActLoad=g_readyEpoch;
     char on[96]; ObjLabel(op, on, sizeof(on)); char pn[64]; ObjLabel(pc, pn, sizeof(pn));
     _snprintf_s(g_sceneActWhy, _TRUNCATE, "%s by %s", on, pn);
     static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 300) Log("scene: event %s (%s) by %s", on, cls, pn);
@@ -118,33 +120,55 @@ static bool SceneScripted(BYTE* pc) {
 // game ends only when everybody is down - TickDowned g_allDown), and every other player while one player is in a
 // scripted moment. Only the flags set here are cleared again. Ini scenetp (with the gathering).
 static MirrorProp g_spGod = {};
-static void TickProtect(const TickObjs& t) {
-    static BYTE* godPc[8]; static int ngod = 0;
-    static bool told = false;
-    if (g_spGod.off <= 0) MirrorPropFind("Controller", "_bGodMode", g_spGod);
-    if (!told) { told = true; Log("protect: Controller._bGodMode +0x%x mask %x", g_spGod.off, g_spGod.mask); }
-    if (g_spGod.off <= 0 || !g_spGod.mask) return;
-    BYTE* scripted = nullptr; for (int i = 0; i < t.npc; i++) if (PawnOf(t.pc[i]) && SceneScripted(t.pc[i])) scripted = t.pc[i];
-    for (int i = 0; i < t.npc; i++) {
-        BYTE* pc=t.pc[i]; if(!IsObjFast(pc) || !Rd(pc+g_spGod.off,4)) continue;
-        BYTE* p=PawnOf(pc);
-        bool downed = p && PawnDowned(p) && !g_allDown;
-        bool shield = p && scripted && pc != scripted && !SceneScripted(pc);
-        bool protectGuest = p && !IsLocalPC(pc) && !g_allDown && storyActivity.scriptedShield(GetTickCount());
-        bool want = downed || shield || protectGuest;
-        unsigned* w = (unsigned*)(pc + g_spGod.off);
-        int k = -1; for (int j = 0; j < ngod; j++) if (godPc[j] == pc) k = j;
-        if (want && k < 0) {
-            if (*w & g_spGod.mask) continue;   // god mode from elsewhere (cheat): not ours
-            if (ngod>=8) continue;
-            *w |= g_spGod.mask; godPc[ngod++] = pc;
-            char pn[64]; ObjLabel(pc, pn, sizeof(pn)); Log("protect: %s invulnerable (%s)", pn, downed ? "downed, waiting for a revive" : "another player's scripted moment");
-        } else if (!want && k >= 0) {
-            *w &= ~g_spGod.mask; godPc[k] = godPc[--ngod];
-            char pn[64]; ObjLabel(pc, pn, sizeof(pn)); Log("protect: %s vulnerable again", pn);
+static void TickProtect(const TickObjs& t,bool enabled=true) {
+    // A disconnected controller can be replaced at the same address during
+    // travel. Never clear a bit using only the address of an old controller.
+    struct Protected { BYTE* pc; unsigned name,cls; };
+    static Protected owned[16];
+    static DWORD retry;
+    if(g_spGod.off<=0 || !g_spGod.mask) {
+        if(!enabled || (retry && GetTickCount()-retry<3000)) return;
+        retry=GetTickCount(); g_spGod={};
+        if(!MirrorPropFind("Controller","_bGodMode",g_spGod) || !g_spGod.mask || g_spGod.off<=0) return;
+    }
+    for(auto& slot:owned) {
+        BYTE* pc=slot.pc;
+        if(!pc) continue;
+        if(!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || *(unsigned*)(pc+4)!=slot.name ||
+           (*(unsigned*)(pc+0x14)&0x1fff)!=slot.cls) slot={};
+    }
+    const bool allow=enabled && !g_allDown && t.ngame && t.npc>=2;
+    bool scripted=false;
+    if(allow) for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(IsObjFast(pc) && PawnOf(pc) && SceneScripted(pc)) { scripted=true; break; }
+    }
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc) || !Rd(pc+g_spGod.off,4)) continue;
+        Protected *slot=nullptr,*empty=nullptr;
+        for(auto& entry:owned) {
+            if(entry.pc==pc) slot=&entry;
+            if(!entry.pc) empty=&entry;
+        }
+        BYTE* p=allow?PawnOf(pc):nullptr;
+        bool downed=p && PawnDowned(p);
+        bool shield=p && scripted && !SceneScripted(pc);
+        bool guest=p && !IsLocalPC(pc) && storyActivity.scriptedShield(GetTickCount());
+        unsigned* w=(unsigned*)(pc+g_spGod.off);
+        if(downed || shield || guest) {
+            if(*w & g_spGod.mask) continue; // includes a bit set by the game
+            if(!slot) {
+                if(!empty) continue;
+                *empty={pc,*(unsigned*)(pc+4),*(unsigned*)(pc+0x14)&0x1fff};
+            }
+            *w|=g_spGod.mask;
+            Log("protect: controller=%d enabled downed=%d scene=%d guest=%d",i,downed,shield,guest);
+        } else if(slot) {
+            *w&=~g_spGod.mask; *slot={};
+            Log("protect: controller=%d restored",i);
         }
     }
-    for (int j = ngod - 1; j >= 0; j--) { bool there = false; for (int i = 0; i < t.npc; i++) if (t.pc[i] == godPc[j]) there = true; if (!there) godPc[j] = godPc[--ngod]; }
 }
 
 // ---------------------------------------------------------------- abilities (real test 2026-10-25)
@@ -182,50 +206,68 @@ static unsigned ReadActions(BYTE* p) {
 // Only L01 tutorial permissions, never a weapon/inventory reference. Require
 // two consecutive snapshots before correcting a local override after travel.
 static void TutorialActions(const TickObjs& t,int epoch,int value) {
-    static BYTE* last;
-    static int load,expected=-1;
-    static unsigned pending;
-    static DWORD at;
+    struct Pending {DWORD since; bool active,want;};
+    static Pending pending[kNAbility];
+    static BYTE *last=nullptr,*controller=nullptr;
+    static int load;
     BYTE* pc=nullptr;
-    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) pc=t.pc[i];
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        if(pc && pc!=t.pc[i]) { pc=nullptr; break; }
+        pc=t.pc[i];
+    }
     BYTE* p=pc?PawnOf(pc):nullptr;
-    if(epoch<=0 || value<0 || value>255 || !IsObjFast(p) || SceneScripted(pc) || PawnDowned(p) || !AbilityProps()) {
-        last=nullptr; pending=0; return;
+    if(t.ngame || epoch<=0 || value<0 || value>255 || !IsObjFast(p) ||
+       SceneScripted(pc) || PawnDowned(p) || !AbilityProps()) {
+        last=nullptr; return;
     }
+    if(last!=p || controller!=pc || load!=epoch) {
+        last=p; controller=pc; load=epoch; memset(pending,0,sizeof(pending));
+    }
+    // A flicker of jump/melee, or even a different tutorial flag, must not
+    // cancel an already stable request to restore shooting or transformation.
     const unsigned tutorial=(1u<<0)|(1u<<3)|(1u<<6);
-    unsigned diff=(ReadActions(p)^value)&tutorial;
+    unsigned diff=(ReadActions(p)^value)&tutorial, fixed=0;
     DWORD now=GetTickCount();
-    if(last!=p || load!=epoch || expected!=value || diff!=pending || now-at>1300) {
-        last=p; load=epoch; expected=value; pending=diff; at=now; return;
-    }
-    if(!diff || now-at<400) return;
-    for(int i=0;i<kNAbility;i++) if(diff&(1u<<i)) {
+    for(int i=0;i<kNAbility;i++) {
+        Pending& q=pending[i];
+        if(!(diff&(1u<<i))) {q={};continue;}
+        bool want=(value&(1u<<i))!=0;
+        if(!q.active || q.want!=want || now-q.since>1300) {q={now,true,want}; continue;}
+        if(now-q.since<400) continue;
         const MirrorProp& prop=g_spAbility[i];
         unsigned* w=(unsigned*)(p+prop.off);
-        if(value&(1u<<i)) *w|=prop.mask; else *w&=~prop.mask;
+        if(want) *w|=prop.mask; else *w&=~prop.mask;
+        fixed|=1u<<i; q={};
     }
-    Log("activity: tutorial permissions fixed mask=%u actions=%d load=%d",diff,value,epoch);
-    pending=0;
+    if(fixed) Log("activity: tutorial permissions fixed mask=%u actions=%d load=%d",fixed,value,epoch);
 }
-static void TickAbilities(const TickObjs& t) {
+static void TickAbilities(const TickObjs& t,bool enabled=true) {
     g_storyActions=-1;
     struct Guest {BYTE* pc; BYTE* pawn; unsigned applied;};
     static Guest known[16];
     static BYTE* world;
     static BYTE* lastHost;
     static int load;
-    if (!t.ngame || t.npc<2 || world!=t.game[0] || load!=g_readyEpoch) {
+    if (!enabled || !t.ngame || t.npc<2 || world!=t.game[0] || load!=g_readyEpoch) {
         memset(known,0,sizeof(known)); lastHost=nullptr;
         world=t.ngame?t.game[0]:nullptr; load=g_readyEpoch;
-        if(!t.ngame || t.npc<2) return;
+        if(!enabled || !t.ngame || t.npc<2) return;
     }
     for(auto& g:known) if(g.pc && !InList(g.pc,t.pc,t.npc)) g={};
     if(!AbilityProps()) return;
-    BYTE* hp = nullptr; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) hp = PawnOf(t.pc[i]);
-    if (!IsObjFast(hp) || PawnDowned(hp)) return;
+    BYTE* host=nullptr;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        if(host && host!=t.pc[i]) {host=nullptr; break;}
+        host=t.pc[i];
+    }
+    BYTE* hp=host?PawnOf(host):nullptr;
+    // Cinematics can temporarily replace a pawn's permissions. Do not copy
+    // those locks into another player's live input state. A fresh comparison
+    // on exit also catches a script that changed only the guest.
+    if(!IsObjFast(hp) || PawnDowned(hp) || SceneScripted(host)) {lastHost=nullptr; return;}
     if(lastHost!=hp) {lastHost=hp;memset(known,0,sizeof(known));}
     unsigned cur=ReadActions(hp);
-    for(int i=0;i<t.npc;i++) if(IsLocalPC(t.pc[i]) && !SceneScripted(t.pc[i])) g_storyActions=(int)cur;
+    g_storyActions=(int)cur;
     for(int a=0;a<t.npc;a++) {
         BYTE* pc=t.pc[a];
         if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
@@ -234,7 +276,7 @@ static void TickAbilities(const TickObjs& t) {
         if(!g) for(auto& entry:known) if(!entry.pc) {g=&entry;g->pc=pc;break;}
         if(!g) continue;
         BYTE* gp=PawnOf(pc);
-        if(!IsObjFast(gp) || PawnDowned(gp)) { g->pawn=nullptr; continue; }
+        if(!IsObjFast(gp) || PawnDowned(gp) || SceneScripted(pc)) { g->pawn=nullptr; continue; }
         unsigned diff=g->pawn==gp ? (cur^g->applied) : 0xffu;
         if(!diff) continue;
         int set=0;
@@ -253,34 +295,57 @@ static void TickAbilities(const TickObjs& t) {
 }
 
 static void TickScene(const TickObjs& t) {
-    static int lastCine = -1; static BYTE* sceneAct = nullptr; static DWORD endAt = 0; static BYTE* world = nullptr;
-    g_storyActions=-1;
-    if (!t.ngame || t.npc<2) TickAbilities(t);
-    if (!g_sceneTp || t.ngame < 1 || t.npc < 2 || t.nuworld < 1) { lastCine = -1; return; }
-    if (world != t.uworld[0]) { world = t.uworld[0]; lastCine = -1; sceneAct = nullptr; endAt = 0; g_sceneActPc = nullptr; }
-    bool local = false; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) local = true;
-    if (!local) return;   // a guest: the host decides
-    if (StoryMapNow(t)) { TickProtect(t); TickAbilities(t); }
-    int cine = 0; for (int i = 0; i < t.npc; i++) if (PawnOf(t.pc[i]) && SceneScripted(t.pc[i])) cine = 1;
+    static int lastCine=-1, load=-1;
+    static BYTE *sceneAct=nullptr,*game=nullptr;
+    static DWORD endAt=0;
+    bool local=false;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) local=true;
+    bool active=g_sceneTp && t.ngame && t.npc>=2 && t.nuworld && local && StoryMapNow(t);
+    // The local controller may survive the departure of the last guest.
+    // Release our protection even on the first tick with only one player.
+    TickProtect(t,active);
+    TickAbilities(t,active);
+    if(!active) {
+        lastCine=-1; sceneAct=nullptr; endAt=0; game=nullptr; g_sceneActPc=nullptr;
+        return;
+    }
+    // A sublevel replacing the first UWorld during a cutscene is not a new
+    // mission. Only the authoritative game or load can invalidate this scene.
+    if(game!=t.game[0] || load!=g_readyEpoch) {
+        game=t.game[0]; load=g_readyEpoch; lastCine=-1; sceneAct=nullptr; endAt=0;
+        if(g_sceneActGame!=game || g_sceneActLoad!=load) g_sceneActPc=nullptr;
+    }
+    int cine=0;
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(IsObjFast(pc) && PawnOf(pc) && SceneScripted(pc)) cine=1;
+    }
     DWORD now = GetTickCount();
     if (cine != lastCine) {
         if (cine && lastCine == 0) {
             if (g_sceneForced >= 0 && g_sceneForced < t.npc) { sceneAct = t.pc[g_sceneForced]; Log("scene: cutscene started, activator forced to controller %d", g_sceneForced); g_sceneForced = -1; }
-            else if (g_sceneActPc && now - g_sceneActAt < 15000) { sceneAct = g_sceneActPc; Log("scene: cutscene started, activator %s (%lu ms before)", g_sceneActWhy, now - g_sceneActAt); }
+            else if (g_sceneActPc && InList(g_sceneActPc,t.pc,t.npc) && now - g_sceneActAt < 15000) { sceneAct = g_sceneActPc; Log("scene: cutscene started, activator %s (%lu ms before)", g_sceneActWhy, now - g_sceneActAt); }
             else { sceneAct = nullptr; Log("scene: cutscene started, no player event before it (level script) - nobody will be moved"); }
+            g_sceneActPc=nullptr;
             endAt = 0;
         } else if (!cine && lastCine == 1) { endAt = now + 1500; Log("scene: cutscene ended"); }
         lastCine = cine;
     }
-    if (endAt && (LONG)(now - endAt) >= 0 && !cine) {
-        endAt = 0;
-        bool alive = false; for (int i = 0; i < t.npc; i++) if (t.pc[i] == sceneAct) alive = true;
-        if (sceneAct && alive && IsObjFast(sceneAct) && TpCanAnchor(PawnOf(sceneAct))) {
+    if(endAt && (LONG)(now-endAt)>=0 && !cine) {
+        if(sceneAct) {
+            // The guest who touched the panel can still be spawning or
+            // streaming the new floor. Retry instead of choosing the host
+            // behind the door as a replacement destination.
+            if(!InList(sceneAct,t.pc,t.npc) || !IsObjFast(sceneAct) || now-endAt>4000) {
+                Log("scene: activator unavailable after cutscene, gather cancelled");
+                endAt=0; sceneAct=nullptr; return;
+            }
+            if(!TpCanAnchor(PawnOf(sceneAct))) return;
             TpPrefer(sceneAct);
             SceneGather(t,sceneAct,"after the cutscene");
         }
+        endAt=0; sceneAct=nullptr;
         TpStreamGuard("scene end");
-        sceneAct = nullptr;
     }
 }
 static void SceneCommand(const TickObjs& t, const char* verb, const char* args) {
@@ -471,17 +536,19 @@ static void PartShowCommand(const TickObjs& t) { int n = PartShowPass(t, true); 
 // middle of the guest's scene; the guest's own pawn shows the same. While the local player is in a scene on a guest, all player pawns are hidden
 // (HiddenGame + reattach on every mesh), and shown again afterwards; partshow waits meanwhile. Ini cinehide (default 1).
 static bool g_cineHideOn = false;
-static void TickCineHide(const TickObjs& t) {
+static void TickCineHide(const TickObjs& t, bool restore=false) {
     static DWORD next = 0; DWORD now = GetTickCount();
-    if ((LONG)(now - next) < 0 || !g_cineHide) return; next = now + 250;
+    if (restore && !g_cineHideOn) return;
+    if (!restore && ((!g_cineHide && !g_cineHideOn) || (next && (LONG)(now-next)<0))) return;
+    next=now+250;
     static MirrorProp hid = {}, reat = {};
     MirrorPropFind("PrimitiveComponent", "HiddenGame", hid); MirrorPropFind("ActorComponent", "bNeedsReattach", reat);
     if (hid.off <= 0 || !hid.mask) return;
     struct HiddenPart { BYTE* mesh; BYTE* owner; unsigned name,cls; };
     static HiddenPart hidden[256]; static int nh=0;
-    BYTE* lpc = nullptr; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) lpc = t.pc[i];
+    BYTE* lpc = nullptr; for (int i = 0; i < t.npc; i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) lpc = t.pc[i];
     bool guest = t.ngame == 0;   // the host's own pawn is the real scene actor; only guests hide copies
-    bool cine = guest && lpc && StoryMapNow(t) && (*(unsigned*)(lpc + 0x360) & 0x20000);
+    bool cine = !restore && g_cineHide && guest && lpc && StoryMapNow(t) && (*(unsigned*)(lpc + 0x360) & 0x20000);
     if (cine) {
         unsigned c1 = ClassIdByName("SkeletalMeshComponent"), c2 = ClassIdByName("StaticMeshComponent");
         TArr* go = GObj(); int added = 0;
@@ -489,7 +556,10 @@ static void TickCineHide(const TickObjs& t) {
             BYTE* o = (BYTE*)go->Data[i]; if (!o) continue; unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
             if (!cid || (cid!=c1 && cid!=c2)) continue;
             BYTE* ow = *(BYTE**)(o + 0x3c); if (!IsObjFast(ow)) continue;   // own pawn too: the guest's matinee does not pose it right either (black chest)
-            if (KindOf(ow)!=K_PAWN) continue;
+            if (KindOf(ow)!=K_PAWN || ow==PawnOf(lpc) || ow==*(BYTE**)(lpc+0x378)) continue;
+            bool other=false;
+            for(int j=0;j<t.npc;++j) if(IsObjFast(t.pc[j]) && !IsLocalPC(t.pc[j]) && PawnOf(t.pc[j])==ow) other=true;
+            if(!other) continue; // never hide unpossessed cinematic stand-ins
             unsigned* w = (unsigned*)(o + hid.off); if (*w & hid.mask) continue;
             *w |= hid.mask; if (reat.off > 0 && reat.mask) *(unsigned*)(o + reat.off) |= reat.mask;
             hidden[nh++] = {o,ow,*(unsigned*)(o+4),cid}; added++;
@@ -513,8 +583,9 @@ static void TickCineHide(const TickObjs& t) {
 
 static void TickPartShow(const TickObjs& t) {
     static DWORD next = 0; DWORD now = GetTickCount();
-    if ((LONG)(now - next) < 0 || !g_partShow) return; next = now + 2000;
-    if (g_cineHideOn) return;   // TickCineHide: other players hidden during a scene
+    if ((next && (LONG)(now-next)<0) || !g_partShow) return;
+    next=now+2000;
+    if (g_cineHideOn || TpAnyCinematic()) return;
     if (!StoryMapNow(t)) return;
     int n = PartShowPass(t, false);
     static volatile LONG logged = 0; if (n && InterlockedIncrement(&logged) <= 20) Log("partshow: %d hidden body part(s) of other players shown", n);
@@ -602,7 +673,7 @@ static int LightFixPass(bool verbose) {
 }
 static void TickLightFix(const TickObjs& t) {
     static DWORD next = 0; DWORD now = GetTickCount();
-    if ((LONG)(now - next) < 0 || !g_lightFix) return; next = now + 2000;
+    if ((next && (LONG)(now - next)<0) || !g_lightFix || TpAnyCinematic()) return; next=now+2000;
     if (!StoryMapNow(t)) return;
     static volatile LONG logged = 0; bool verbose = logged < 3;
     int n = LightFixPass(verbose);

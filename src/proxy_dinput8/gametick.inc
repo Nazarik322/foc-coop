@@ -35,6 +35,14 @@ static bool IsObjFast(const void* p) {
         return idx >= 1 && idx <= (unsigned)go->Num && (BYTE*)go->Data[idx - 1] == o;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// Offsets discovered by probing may contain indices or flags, not object
+// addresses. Check the header BEFORE reading the embedded object index.
+// Known UObject fields stay on the normal fast path.
+static bool ProbeObject(BYTE* p) {
+    UINT_PTR addr=(UINT_PTR)p;
+    return addr>=0x10000 && addr<=(UINT_PTR)-1-0x1c && !(addr&3) &&
+        Rd(p,0x1c) && IsObjFast(p);
+}
 static BYTE KindOf(BYTE* o) { return g_kindById[*(unsigned*)(o + 0x14) & 0x1fff]; }
 
 static BYTE ClassKind(const char* n) {
@@ -142,23 +150,25 @@ static bool SkipShare(const char* name) {
 static bool StoryMapNow(const TickObjs& t);
 static void TickCtrlShare(const TickObjs& t) {
     if (!g_ctrlShare || t.npc < 2) return;
-    int best = -1;
-    for (int a = 0; a < t.npc && best < 0; a++) if (IsLocalPC(t.pc[a])) best = a;
-    if (best < 0) {   // no local controller: take the one with the most object pointers
-        int bestN = -1;
-        for (int a = 0; a < t.npc; a++) { int n = 0; for (int off = 0x500; off < 0x740; off += 4) if (IsObjFast(*(BYTE**)(t.pc[a] + off))) n++; if (n > bestN) { bestN = n; best = a; } }
+    static DWORD checked;
+    if(checked && GetTickCount()-checked<600) return;
+    checked=GetTickCount();
+    int best=-1;
+    for(int a=0;a<t.npc;++a) if(IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) {
+        if(best>=0) return; // transient duplicate controllers while travelling
+        best=a;
     }
-    // wait 8 s after a controller first appears: sharing during the guest's login sometimes dropped it to the menu
+    if(best<0) return;
     static BYTE* seenPc[16]; static DWORD seenAt[16];
     for (int a = 0; a < t.npc; a++) {
-        if (a == best) continue;
+        if (a==best || !IsObjFast(t.pc[a])) continue;
         int si = -1; for (int j = 0; j < 16; j++) if (seenPc[j] == t.pc[a]) si = j;
         if (si < 0) { for (int j = 0; j < 16 && si < 0; j++) if (!seenPc[j] || !InList(seenPc[j], t.pc, t.npc)) { si = j; seenPc[j] = t.pc[a]; seenAt[j] = GetTickCount(); } }
         if (si >= 0 && GetTickCount() - seenAt[si] < (DWORD)g_ctrlShareDelay) continue;
         int copied = 0; bool story = StoryMapNow(t);
         for (int off = 0x500; off < 0x740; off += 4) {
             BYTE** dst = (BYTE**)(t.pc[a] + off); BYTE* src = *(BYTE**)(t.pc[best] + off);
-            if (*dst != nullptr || !IsObjFast(src)) continue;
+            if (*dst != nullptr || !ProbeObject(src)) continue;
             char n2[80]; unsigned nn = 0; ObjNameStr(src, n2, sizeof(n2), &nn);
             // Escalation: never the host's UIController - a guest's death then showed the death banner on the host's screen
             // (owner 2026-10-21); the story keeps it (native campaign code dereferences it)
@@ -190,7 +200,7 @@ static void TickHostFirst(const TickObjs& t) {
             if (!Rd(wi, 0xc00)) continue;
             for (int off = 0x100; off < 0xc00 && !g_hfWorld; off += 4) {
                 BYTE* v = *(BYTE**)(wi + off);
-                if (!IsObjFast(v) || KindOf(v) != K_PC) continue;
+                if (!ProbeObject(v) || KindOf(v) != K_PC) continue;
                 int n = 0;
                 for (BYTE* c = v; c && n < 64 && IsObjFast(c); c = *(BYTE**)(c + 0x1dc), n++) if (c == host) { g_hfWorld = wi; g_hfOff = off; break; }
             }
@@ -375,25 +385,37 @@ static void NoteTravel(const char* cmd) {   // "open <map>?..." / "start <map>..
 // A streamed FrontEnd package is not evidence that the campaign ended.
 // Resolve once per tick, independent of TickSync (which runs only on story maps).
 static const char* GuestMissionMap();
-static char guestWorldMap[96];
+static char guestWorldMap[96],hostWorldMap[96];
+static const char* HostMissionMap();
 static void ResolveGuestWorld(const TickObjs& t) {
-    guestWorldMap[0]=0;
-    const char* mission=GuestMissionMap();
-    if (!mission || t.ngame || g_urlOff<0) return;
+    guestWorldMap[0]=hostWorldMap[0]=0;
+    const char* mission=t.ngame ? HostMissionMap() : GuestMissionMap();
+    if (!mission || g_urlOff<0) return;
+    if(t.ngame) {
+        // After Restart Level a new GameInfo can coexist with several streamed
+        // FrontEnds. Never infer the map from the relay alone or a stale pawn.
+        if(t.ngame!=1 || !IsObjFast(t.game[0])) return;
+        char cls[80]={}; ClassNameOf(t.game[0],cls,sizeof(cls));
+        if(strcmp(cls,"TnCampaignGame"))return;
+    }
     bool campaign=false;
     for(int i=0;i<t.npc;i++) {
         BYTE* pc=t.pc[i];
         if (!IsObjFast(pc) || !IsLocalPC(pc)) continue;
         char cls[80]={}; ClassNameOf(pc,cls,sizeof(cls));
-        if (strstr(cls,"FrontEnd") || strstr(cls,"Lobby")) return;
-        if (strstr(cls,"ControllerCampaign") && IsObjFast(*(BYTE**)(pc+0x1d4))) campaign=true;
+        if (campaign || !strstr(cls,"ControllerCampaign") || !IsObjFast(*(BYTE**)(pc+0x1d4))) return;
+        campaign=true;
     }
     if (!campaign) return;
     for (int i=0;i<t.nuworld;i++) {
         BYTE* world=t.uworld[i];
         if(!IsObjFast(world) || !Rd(world,0x800) || !WideIs(world+g_urlOff,L"unreal")) continue;
         char name[96]={}; FStrAscii(world+g_urlOff+0x1c,name,sizeof(name));
-        if (!_stricmp(name,mission)) {strcpy_s(guestWorldMap,name);return;}
+        if (!_stricmp(name,mission)) {
+            if(t.ngame) strcpy_s(hostWorldMap,name);
+            else strcpy_s(guestWorldMap,name);
+            return;
+        }
     }
 }
 static bool KnownMapName(const TickObjs& t, char* out, size_t n) {
@@ -414,7 +436,7 @@ static bool PcMapName(const TickObjs& t, char* out, size_t n) {
     if (g_outerOff < 0) {
         for (int off = 0x08; off <= 0x30; off += 4) {
             BYTE* q = *(BYTE**)(pc + off); char nm[64];
-            if (IsObjFast(q) && ObjNameStr(q, nm, sizeof(nm)) && !strcmp(nm, "PersistentLevel")) { g_outerOff = off; Log("tick: UObject Outer at +0x%x", off); break; }
+            if (ProbeObject(q) && ObjNameStr(q, nm, sizeof(nm)) && !strcmp(nm, "PersistentLevel")) { g_outerOff = off; Log("tick: UObject Outer at +0x%x", off); break; }
         }
         if (g_outerOff < 0) return false;
     }
@@ -427,6 +449,7 @@ static void MapName(const TickObjs& t, char* out, size_t n) {
     out[0] = 0;
     if (KnownMapName(t, out, n)) return;
     if (PcMapName(t, out, n)) return;
+    if (t.ngame==1 && hostWorldMap[0]) {strncpy_s(out,n,hostWorldMap,_TRUNCATE);return;}
     // newest world wins: a UWorld that appears with a URL is the one just travelled to (the old one lingers until GC);
     // GWorld itself was not found in the exe's data (FindGWorld logged nothing), so it stays a fallback
     {   // debug: every change of the world list (2026-10-20, lobby host stuck on "UI_FrontEnd_m")
@@ -520,7 +543,7 @@ static void StateName(BYTE* o, char* out, size_t n) {
         if ((UINT_PTR)f < 0x10000 || !Rd(f, 0x20)) continue;
         for (int j = (g_stateNodeIdx >= 0 ? g_stateNodeIdx : 0); j < (g_stateNodeIdx >= 0 ? g_stateNodeIdx + 1 : 8); j++) {
             BYTE* st = *(BYTE**)(f + j * 4);
-            if (!IsObjFast(st) || (*(unsigned*)(st + 0x14) & 0x1fff) != g_stateClassId) continue;
+            if (!(g_stateNodeIdx < 0 ? ProbeObject(st) : IsObjFast(st)) || (*(unsigned*)(st + 0x14) & 0x1fff) != g_stateClassId) continue;
             if (g_stateFrameOff < 0) { g_stateFrameOff = off; g_stateNodeIdx = j; Log("tick: state frame at +0x%x, node word %d", off, j); }
             ObjNameStr(st, out, n); SafeAscii(out); return;
         }
@@ -1118,8 +1141,9 @@ static void TickCoopDeath(const TickObjs& t) {
 // RevivalHealth, so a deep negative health does not matter. Applied to every player pawn on host and guest (HUD bar).
 static bool g_allDown = false;   // TickDowned: every player is down (scene.inc: no protection then, so they can bleed out)
 static void TickDowned(const TickObjs& t) {
-    if (!StoryMapNow(t)) return;
-    if (!g_coopDeath || t.npc < 1 || (t.ngame >= 1 && t.npc < 2)) return;
+    // Only the authoritative world changes bleed-out. Never leave a guest
+    // running a permanent local downed timer after losing the host.
+    if (!StoryMapNow(t) || !t.ngame || !g_coopDeath || t.npc<2) return;
     const float big = 1.0e9f, rate = g_downedSec > 0 ? big / (float)g_downedSec : 0.0f;
     // host: everybody down (downed or dead) for 5 s -> nobody can revive; let them bleed out within a second so the game
     // shows its normal MISSION FAILED / restart-from-checkpoint menu
@@ -1135,9 +1159,10 @@ static void TickDowned(const TickObjs& t) {
         for (int a = 0; a < t.npc; a++) { BYTE* p = PawnOf(t.pc[a]); if (PawnDowned(p) && Rd(p + 0x84c, 8)) { *(float*)(p + 0x84c) = 400.0f; *(float*)(p + 0x850) = 400.0f; } }
         return;
     }
-    for (int i = 0; i < t.npawn; i++) {
-        BYTE* p = t.pawn[i];
-        if (!Rd(p + 0x84c, 8)) continue;
+    for(int i=0;i<t.npc;++i) {
+        if(!IsObjFast(t.pc[i])) continue;
+        BYTE* p=PawnOf(t.pc[i]);
+        if(!IsObjFast(p) || !Rd(p+0x84c,8)) continue;
         float* dh = (float*)(p + 0x84c); float* dr = (float*)(p + 0x850);
         if (*dh == big && *dr == rate) continue;
         if (*dh != big && (*dh < 1.0f || *dh > 100000.0f)) continue;   // not the expected layout: leave it alone
@@ -1182,6 +1207,7 @@ static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickO
 static void TickSync(const TickObjs& t);   // sync.inc
 static void TickWaitGuest(const TickObjs& t);  // sync.inc
 static bool StoryCoopRunning();
+static void ExitStoryScene(const TickObjs& t);
 static void TickGfxDiag(const TickObjs& t);
 static void GameTick() {
     TArr* go = GObj();
@@ -1201,8 +1227,12 @@ static void GameTick() {
     if(!activeWorld || activeWorld!=lastDeathWorld) {
         ClearDeathTimers();g_allDown=false;lastDeathWorld=activeWorld;
     }
+    // Resolve the new load BEFORE any movement, input or scene correction.
+    TickWaitGuest(t);
+    static bool wasCoop=false;
+    if (wasCoop && !coop) ExitStoryScene(t);
+    wasCoop=coop;
     if (!coop) {
-        TickWaitGuest(t);
         if (story) {
             // Observation only. Never invoke gameplay or transport from this path.
             if(g_ptrace && t.ngame) TimedPart("TickSoloAudit",TickSoloAudit,t);
@@ -1226,7 +1256,7 @@ static void GameTick() {
     TickSpawnHelper(t);
     TimedPart("TickViewFix", TickViewFix, t);
     TimedPart("TickMirror", TickMirror, t);
-    TimedPart("TickTraceAll", TickTraceAll, t);
+    TickTraceAll(t);   // timed per subsystem
     TimedPart("TickGfxSync", TickGfxSync, t);
     TimedPart("TickKMirror", TickKMirror, t);
     TickPossessFix(t);

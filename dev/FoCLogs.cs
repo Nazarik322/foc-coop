@@ -39,7 +39,7 @@ sealed class FoCLogs : Form {
     }
 
     static readonly Regex gameLine=new Regex(@"^\[\s*(\d+) ms t\d+\] (.+)$",RegexOptions.Compiled);
-    static readonly Regex keep=new Regex(@"^(?:partyui|activity|rally|camview|scene|protect|downed|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
+    static readonly Regex keep=new Regex(@"^(?:partyui|activity|abilities|cinehide|chapter|rally|camview|scene|protect|downed|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
     static readonly Regex sensitive=new Regex(@"(?i)(?:[a-z]:[\\/]|\\\\|[?&](?:name|password)=|https?://|cmdline|steamid|[^\s]+@|(?:\d{1,3}\.){3}\d{1,3})",RegexOptions.Compiled);
     static readonly Regex ids=new Regex(@"\d{15,}",RegexOptions.Compiled);
     static readonly Regex state=new Regex(@"^(?:waiting for invitation|invitation pending|incompatible lobby|creating lobby|creating the lobby failed|joining lobby|joining the lobby failed|wrong Steam AppID|Steam offline|Steam license unavailable|Steam interface unavailable|unexpected steam_appid.txt|local port busy|host left the lobby|host silent for 20 s|starting)$");
@@ -87,9 +87,95 @@ sealed class FoCLogs : Form {
         string managed=Path.Combine(bin,"foc_relay_109");
         return File.Exists(Path.Combine(managed,"dev-1.0.9.txt"))?managed:Path.Combine(bin,"foc_relay");
     }
+    sealed class Report {
+        int host,sent,got,held,solo,pending,abort,restart,release,exceptions,engine,rescue,refused,inventory,ammo,wrongMap;
+        readonly string[] seen=new string[5];
+        static readonly Regex stamp=new Regex(@"sync: audit=(host|guest_accepted|guest_wait) seq=([0-9]{1,10}) epoch=([0-9]{1,10}) ");
+        static readonly Regex markers=new Regex(@"sync: markers mirrored=\d+ pending=[1-9]");
+        static readonly Regex accepted=new Regex(@" acceptedMask=[1-9a-fA-F]");
+        static readonly Regex progress=new Regex(@" epoch=([0-9]{1,10}) seq=([0-9]{1,10}) release=([01]) obj=(-?\d+) markers=(-?\d+) actions=(-?\d+) flags=([0-7])$");
+        string lastHost="-",lastGuest="-";
+        public void Add(string line){
+            if(line.Contains("sync: audit=")){
+                Match m=stamp.Match(line); if(!m.Success)return;
+                string tag=m.Groups[3].Value+"/"+m.Groups[2].Value;
+                switch(m.Groups[1].Value){
+                    case "host": host++;if(accepted.IsMatch(line))sent++;lastHost=tag;break;
+                    case "guest_wait": held++;break;
+                    case "guest_accepted": got++;lastGuest=tag;break;
+                }
+            }else if(line.Contains("activity: solo "))solo++;
+            else if(line.Contains("waitguest: abort "))abort++;
+            else if(line.Contains("waitguest: full party respawn"))restart++;
+            else if(line.Contains("waitguest: host released"))release++;
+            else if(line.Contains("sync: drop=wrong_map"))wrongMap++;
+            else if(line.Contains("activity: inventory event="))inventory++;
+            else if(line.Contains("activity: ammo picker="))ammo++;
+            else if(line.Contains("ms exception ")){exceptions++;if(line.EndsWith(" TFOC.exe",StringComparison.OrdinalIgnoreCase))engine++;}
+            else if(line.Contains("ms tp: ")){if(line.EndsWith("FAILED"))refused++;else if(line.Contains("rescue ")&&line.EndsWith("OK"))rescue++;}
+            else if(markers.IsMatch(line))pending++;
+        }
+        public void Row(int slot,string row){
+            Match m=progress.Match(row);
+            seen[slot]=row.Substring(0,20)+"  "+(m.Success?
+                String.Format("загрузка/снимок {0}/{1}  старт {2}  цель {3}  маркеры {4}  действия {5}  флаги {6}",
+                     m.Groups[1],m.Groups[2],m.Groups[3],m.Groups[4],m.Groups[5],m.Groups[6],m.Groups[7]):"без снимка игры");
+        }
+        public void Write(StreamWriter w,string build,int rows){
+            w.WriteLine("FoC Co-op  •  "+(build??"версия неизвестна"));
+            w.WriteLine("В журнале учтены события текущей записи. Ноль может означать, что запись была выключена.");
+            w.WriteLine("Хост сформировал {0} снимков. Сеть приняла к отправке хотя бы одному игроку {1}. Последняя загрузка/снимок {2}.",host,sent,lastHost);
+            w.WriteLine("Локальный гость принял {0}, ожидал старта {1}. Последняя загрузка/снимок {2}.",got,held,lastGuest);
+            if(solo>0)w.WriteLine("Есть одиночные замеры. В одиночной игре доставка другому игроку не проверяется.");
+            w.WriteLine("Стартов по команде хоста {0}, повторных сборов на чекпоинте {1}, отмен по таймауту {2}.",release,restart,abort);
+            w.WriteLine("Записей с непривязанными маркерами {0}, снимков другой карты в журнале {1}.",pending,wrongMap);
+            w.WriteLine("Событий инвентаря {0}, попыток поделиться боезапасом {1}.",inventory,ammo);
+            w.WriteLine("Успешных спасений {0}, отказов при перемещении {1}.",rescue,refused);
+            w.WriteLine("Исключений {0}, из них в TFOC.exe {1}. Игра может продолжить работу после исключения.",exceptions,engine);
+            w.WriteLine(); w.WriteLine("Замеров с согласия участников {0}. Время указано в UTC.",rows);
+            bool remote=false;
+            for(int i=0;i<seen.Length;i++)if(seen[i]!=null){
+                w.WriteLine((i==0?"Этот ПК":"Слот "+i)+"  "+seen[i]); if(i>=2)remote=true;
+            }
+            if(host>0&&!remote)w.WriteLine("Нет подтверждающих замеров гостя. По отправке хоста нельзя судить о доставке.");
+            w.WriteLine("Сравнивайте строки team.log с одним номером загрузки и снимка. Последние замеры слотов могут быть сделаны в разное время.");
+        }
+    }
+    static readonly Regex teamName=new Regex(@"^FoC-([0-9]{8}-[0-9]{6}-[0-9]{1,10})-(local0|slot[1-4])-([0-9]{1,5})\.log$");
+    static readonly Regex teamRow=new Regex(@"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) session=([0-9]{8}-[0-9]{6}-[0-9]{1,10}) player=([0-4]) part=([0-9]{1,5}) tx=[0-9]{1,10} rx=[0-9]{1,10} steamDrops=[0-9]{1,10} localDrops=[0-9]{1,10} chapter=([0-9]|1[0-3]) mission=[0-9]{1,9} loaded=[01](?: epoch=[0-9]{1,10} seq=[0-9]{1,10} release=[01] obj=-?[0-9]{1,3} markers=-?[0-9]{1,2} actions=-?[0-9]{1,3} flags=[0-7])?$");
+    static int TeamRows(string relay,DateTime since,DateTime last,StreamWriter w,Report report){
+        if(!Directory.Exists(relay)||since.Year<2001||last<since)return 0;
+        int count=0,files=0;long budget=2097152;
+        try{
+            if((File.GetAttributes(relay)&FileAttributes.ReparsePoint)!=0)return 0;
+            DateTime min=since.AddSeconds(-3),max=last.AddSeconds(3);
+            foreach(string path in Directory.EnumerateFiles(relay,"FoC-*.log")){
+                Match name=teamName.Match(Path.GetFileName(path));if(!name.Success)continue;
+                var file=new FileInfo(path);
+                if(!file.Exists||(file.Attributes&FileAttributes.ReparsePoint)!=0||file.LastWriteTimeUtc<min||file.Length>2097152)continue;
+                if(++files>128)break;
+                using(var r=Reader(path)){
+                    string row;
+                    while((row=r.ReadLine())!=null){
+                        if((budget-=row.Length+1)<0)return count;
+                        if(row.Length>480)continue;
+                        Match m=teamRow.Match(row);
+                        if(!m.Success||m.Groups[2].Value!=name.Groups[1].Value||m.Groups[4].Value!=name.Groups[3].Value||
+                           m.Groups[3].Value!=name.Groups[2].Value.Substring(4))continue;
+                        DateTime t;
+                        if(!DateTime.TryParseExact(m.Groups[1].Value,"yyyy-MM-dd'T'HH:mm:ss'Z'",System.Globalization.CultureInfo.InvariantCulture,
+                              System.Globalization.DateTimeStyles.AssumeUniversal|System.Globalization.DateTimeStyles.AdjustToUniversal,out t)||t<min||t>max)continue;
+                        report.Row(m.Groups[3].Value[0]-'0',row);w.WriteLine(row);count++;
+                    }
+                }
+            }
+        }catch(IOException){}catch(UnauthorizedAccessException){}
+        return count;
+    }
     static string Pack(string bin,string dest,string samples,DateTime start,string end){
         string game=Path.Combine(bin,"foc_coop.log"), relay=RelayPath(bin);
         string result=Path.Combine(dest,"FoC-Logs-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6)+".zip");
+        string gameBuild=null,variant=null; Report report=new Report();
         int count=0; bool hasRelay=false;long maxMs=0;
         DateTime last=File.GetLastWriteTimeUtc(game);
         if(start==DateTime.MinValue && !File.Exists(game))throw new IOException("Журнал foc_coop.log не найден. Проверьте установку мода.");
@@ -107,7 +193,12 @@ sealed class FoCLogs : Form {
                                 string clean=Filter(l); if(clean==null) continue;
                                 if(clean.Contains("lobby: created")||clean.Contains("lobby: joining"))hasRelay=true;
                                 if(++count>500000){w.WriteLine("limit reached");break;}
-                                w.WriteLine(clean);
+                                if(clean.Contains("ms partyui: build ")){
+                                    Match build=Regex.Match(clean,@"^\d+ms partyui: build (\d{1,4}\.\d{1,4}\.\d{1,4}(?: Dev)?)(?: Trace| Team)?$");
+                                    gameBuild=build.Success?build.Groups[1].Value:null;
+                                    variant=build.Success?clean.Substring(clean.IndexOf("build ",StringComparison.Ordinal)+6):null;
+                                }
+                                report.Add(clean); w.WriteLine(clean);
                             }
                         }
                     }
@@ -132,12 +223,19 @@ sealed class FoCLogs : Form {
                         } catch(IOException){w.WriteLine("relay unavailable");}
                     }
                 }
+                int rows;
+                using(var w=Writer(z,"team.log"))rows=TeamRows(relay,since,last,w,report);
+                using(var w=Writer(z,"summary-ru.txt"))report.Write(w,variant,rows);
                 using(var w=Writer(z,"session.txt")){
                     w.WriteLine("FoC Logs 1 / UTC "+DateTime.UtcNow.ToString("o"));
                     w.WriteLine("Capture: "+end);
                     if(since.Year>2000)w.WriteLine("Start UTC (estimated for export): "+since.ToString("o"));
                     w.WriteLine("Game events: "+count+" / elapsed ms: "+maxMs);
-                    w.WriteLine("Mod marker: "+(File.Exists(Path.Combine(relay,"dev-1.0.9.txt"))?"1.0.9 Dev":File.Exists(Path.Combine(relay,"dev-1.0.8.txt"))?"1.0.8 Dev":File.Exists(Path.Combine(relay,"dev-1.0.7.txt"))?"1.0.7 Dev":File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown"));
+                    string relayMarker=(File.Exists(Path.Combine(relay,"dev-1.0.9.txt"))?"1.0.9 Dev":File.Exists(Path.Combine(relay,"dev-1.0.8.txt"))?"1.0.8 Dev":File.Exists(Path.Combine(relay,"dev-1.0.7.txt"))?"1.0.7 Dev":File.Exists(Path.Combine(relay,"dev-1.0.6.txt"))?"1.0.6 Dev":File.Exists(Path.Combine(relay,"dev-1.0.5.txt"))?"1.0.5 Dev":File.Exists(Path.Combine(relay,"dev-1.0.4.txt"))?"1.0.4 Dev":File.Exists(Path.Combine(relay,"dev-1.0.3.txt"))?"1.0.3 Dev":"unknown");
+                    w.WriteLine("Mod marker: "+(gameBuild??relayMarker));
+                    w.WriteLine("Game build: "+(gameBuild??"unknown"));
+                    w.WriteLine("Game variant: "+(variant??"unknown"));
+                    w.WriteLine("Relay marker: "+relayMarker);
                     w.WriteLine("Network samples: "+(samples.Length>0?"yes":"none"));
                     if(count==0)w.WriteLine("No current game trace. Check mod installation.");
                 }
@@ -158,7 +256,7 @@ sealed class FoCLogs : Form {
         timer.Stop();save.Enabled=false;
         try{
             output=Pack(bin,Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),samples.ToString(),start,reason);
-            status.Text="Готово. Отправьте этот архив с рабочего стола:\n"+Path.GetFileName(output);
+            status.Text="Архив на рабочем столе. Откройте summary-ru.txt внутри ZIP.\n"+Path.GetFileName(output);
             open.Enabled=true;
         }catch(Exception e){status.Text="Не удалось сохранить архив. "+e.Message;save.Enabled=true;}
     }
@@ -238,6 +336,9 @@ sealed class FoCLogs : Form {
             string sample=Snapshot(s);
             File.WriteAllText(Path.Combine(d,"foc_coop.log"),"[   5 ms t1122] cmdline: Secret\n[  15 ms t1122] trace: local at 2,3,4\n[ 15 ms t1122] activity: rev=1\n[ 15 ms t1122] rally: checkpoint\n[ 16 ms t1122] EXCEPTION c0000005 at 00000000 in C:\\Secret\\TFOC.exe (base 00000)\n[ 21 ms t1122] lobby: host started (1|L01) -> open 127.0.0.1:7790?Name=Secret\n");
             File.WriteAllText(Path.Combine(relay,"relay.log"),"==== 2018-01-01 10:00:00 FoCRelay join\nstate: Steam offline\n==== "+DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")+" FoCRelay join\nstate: invitation pending\nSteam OK as Secret\n");
+            string row=DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ",System.Globalization.CultureInfo.InvariantCulture)+" session=20261010-111111-42 player=2 part=1 tx=23 rx=17 steamDrops=1 localDrops=0 chapter=1 mission=2 loaded=1 epoch=123 seq=443 release=1 obj=-1 markers=2 actions=7 flags=3";
+            File.WriteAllLines(Path.Combine(relay,"FoC-20261010-111111-42-slot2-1.log"),new[]{row,row+" Secret",row.Replace("seq=443","seq=76561198000000000"),row.Replace("player=2","player=3"),"2018-01-01T10:00:00Z"+row.Substring(20)});
+            File.AppendAllText(Path.Combine(d,"foc_coop.log"),"[ 37 ms t1] partyui: build 1.0.9 Dev Team\n[ 47 ms t1] sync: audit=host seq=443 epoch=123 release=1 attemptedMask=1 acceptedMask=1\n");
             for(int i=0;i<2;i++){
                 string file=Pack(d,d,i==0?sample:"",i==0?DateTime.UtcNow.AddSeconds(-1):DateTime.MinValue,"test");
                 string all="";
@@ -246,6 +347,7 @@ sealed class FoCLogs : Form {
                 if(all.Contains("Secret")||all.Contains("76561198")||all.Contains("Steam offline")||!all.Contains("activity: rev=1")||!all.Contains("rally: checkpoint")||!all.Contains("trace: local")||!all.Contains("TFOC.exe"))return 2;
                 if(i==0 && (!all.Contains("tx=16 rx=99")||!all.Contains("invitation pending")))return 3;
                 if(i==1 && all.Contains("invitation pending"))return 4;
+                if(!all.Contains("Слот 2")||!all.Contains("123/443")||!all.Contains("Замеров с согласия участников 1.")||!all.Contains("1.0.9 Dev Team"))return 7;
             }
             return 0;
         }finally{Directory.Delete(d,true);}

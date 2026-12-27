@@ -148,6 +148,39 @@ static void TickCrates(const TickObjs& t,DWORD now,bool preview=false) {
 
 static int KMirrorInput(BYTE*,const char*);
 static StoryActivity previewEvents;
+// Inspect equipped weapon and permission changes without replicating the
+// inventory, mutating story items or replaying one-shot level scripts.
+static void AuditEquipment(const TickObjs& t) {
+    if(!g_ptrace) return;
+    struct Seen {BYTE* pc;BYTE* pawn;BYTE* weapon;int permissions;};
+    static Seen seen[16];
+    static int off;
+    static DWORD retry,last,period;
+    DWORD now=GetTickCount();
+    if(now-last<300) return;
+    last=now;
+    if(!off && (!retry || now-retry>10000)) {retry=now;off=PawnWeaponField();}
+    bool full=!period || now-period>=5000;
+    if(full) period=now;
+    for(int i=0;i<t.npc && i<16;++i) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        bool hasField=off && IsObjFast(pawn) && Rd(pawn+off,sizeof(BYTE*));
+        BYTE* weapon=hasField?*(BYTE**)(pawn+off):nullptr;
+        if(weapon && !ProbeObject(weapon)) {weapon=nullptr;hasField=false;}
+        int permissions=IsObjFast(pawn) && AbilityProps()?ReadActions(pawn):-1;
+        Seen& old=seen[i];
+        if(!full && old.pc==pc && old.pawn==pawn && old.weapon==weapon && old.permissions==permissions) continue;
+        char cls[80]={};
+        if(weapon) ClassNameOf(weapon,cls,sizeof(cls));
+        if(strspn(cls,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=strlen(cls)) cls[0]=0;
+        Log("activity: equipment role=%s index=%d epoch=%d seq=%d local=%d pawn=%d weapon=%s actions=%d scene=%d",
+            t.ngame?"host":"guest",i,t.ngame?g_readyEpoch:g_guestLoadedEpoch,progressStamp.sequence,
+            (int)IsLocalPC(pc),(int)!!pawn,!hasField?"unknown":!weapon?"none":cls[0]?cls:"unknown",permissions,(int)SceneScripted(pc));
+        old={pc,pawn,weapon,permissions};
+    }
+}
 static void TickKismetLog(const TickObjs& t,bool preview=false) {
     static BYTE* ops[12000]; static int cnt[12000]; static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
     static DWORD lastCheck = 0;
@@ -157,7 +190,10 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     if (t.ngame < 1) return;
     static BYTE* game=nullptr;
     static bool solo;
-    if (game!=t.game[0] || solo!=preview) {
+    static int storyLoad=-1;
+    if (game!=t.game[0] || solo!=preview || (!preview && storyLoad!=g_readyEpoch)) {
+        storyLoad=g_readyEpoch;
+        if(!preview) {g_chapSeq=g_chapNum=0;g_scriptDownAt=0;}
         solo=preview; game=t.game[0]; lastMap[0]=0; nops=scanPos=ncrates=0; have.clear();
     }
     TArr* go = GObj();
@@ -167,6 +203,11 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     static BYTE* crateWorld;
     if(load!=g_readyEpoch || crateWorld!=game) {
         ncrates=0; load=g_readyEpoch; crateWorld=game;
+        crateClass=ClassIdByName("TnAmmoCratePickupFactory");
+    }
+    static DWORD crateRetry;
+    if(!crateClass && GetTickCount()-crateRetry>=10000) {
+        crateRetry=GetTickCount();
         crateClass=ClassIdByName("TnAmmoCratePickupFactory");
     }
     // collect: 20000 objects per tick; drop entries whose slot was freed
@@ -220,6 +261,12 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
             continue;
         }
         if (!strcmp(cn, "TnSeqAct_DownRevive")) g_scriptDownAt = now;
+        if(g_ptrace && (!strcmp(cn,"SeqAct_GiveInventory") || !strcmp(cn,"SeqAct_DestroyInventoryWeapons") ||
+           !strcmp(cn,"SeqAct_SetActiveCheckpoint") || !strcmp(cn,"SeqEvent_GameplayStarted") ||
+           !strcmp(cn,"SeqEvent_PickupStatusChange"))) {
+            Log("activity: inventory event=%s epoch=%d seq=%d roster=%d crates=%d classReady=%d",
+                cn,g_readyEpoch,progressStamp.sequence,t.npc,ncrates,(int)!!crateClass);
+        }
         storyActivity.note(cn);
         KMirrorHostOp(o, cn);
         SceneNoteOp(t, o, cn);   // scene.inc: who triggered it (activator of the next cutscene)
@@ -300,14 +347,54 @@ static void TickSoloAudit(const TickObjs& t) {
     PacketAudit("solo_preview",snap,n,0,0);
 }
 static void TickTraceAll(const TickObjs& t) {
-    if (g_ptrace) TickTrace(t);
-    TickKismetLog(t);   // host: always (chapter title, scripted moments); logs only with ptrace
-    TickScene(t);       // scene.inc: gather everybody at the activator after a cutscene
-    TickCineHide(t);    // scene.inc: other players' pawns hidden on guests during scenes (B5)
-    TickPartShow(t);    // scene.inc: other players' hidden body parts (B63)
-    TickLightFix(t);    // scene.inc: part meshes lit by their master's light environment (B5)
-    TickScriptDown(t);
-    TickGfxDiag(t);
+    if (g_ptrace) {
+        TimedPart("TickTrace",TickTrace,t);
+        TimedPart("AuditEquipment",AuditEquipment,t);
+    }
+    TimedPart("TickKismetLog",[](const TickObjs& v){TickKismetLog(v);},t);
+    TimedPart("TickScene",TickScene,t);
+    TimedPart("TickCineHide",[](const TickObjs& v){TickCineHide(v);},t);
+    TimedPart("TickPartShow",TickPartShow,t);
+    TimedPart("TickLightFix",TickLightFix,t);
+    TimedPart("TickScriptDown",TickScriptDown,t);
+    TimedPart("TickGfxDiag",TickGfxDiag,t);
+}
+// A small allowlisted status frame, only after the local player opted in.
+// Objective and marker count are read from this machine, not echoed from host.
+static bool CampaignMetrics(const TickObjs& t,int mission,bool guest) {
+    const ProgressStamp& p=progressStamp;
+    if(p.guest!=guest || p.epoch<=0 || p.sequence<=0 || p.connection!=g_syncGeneration ||
+       GetTickCount()-p.at>=2000 || !StoryMapNow(t)) return false;
+    int objective=-2,markers=-1,actions=-1,flags=0;
+    BYTE* m=ObjectiveManager(t);
+    if(m) {
+        int cur=*(int*)(m+0x3c);
+        if(cur>=-1 && cur<200) objective=cur;
+        TArr* list=(TArr*)(m+0x28);
+        if(list->Num>=0 && list->Num<=64 && list->Num<=list->Max && (!list->Num || list->Data))
+            markers=list->Num;
+    }
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc) || !IsLocalPC(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        if(!IsObjFast(pawn)) break;
+        flags=1 | (SceneScripted(pc)?2:0) | (PawnDowned(pawn)?4:0);
+        if(flags==1 && AbilityProps()) actions=(int)ReadActions(pawn);
+        break;
+    }
+    char msg[144];
+    sprintf_s(msg,"metrics frame %d %d %d %d %d %d %d %d",mission,p.epoch,p.sequence,
+        p.released,objective+2,markers+1,actions+1,flags);
+    RelayCommand(msg);
+    return true;
+}
+static void ExitStoryScene(const TickObjs& t) {
+    progressStamp={};
+    g_chapSeq=g_chapNum=0; g_scriptDownAt=0;
+    TickProtect(t,false);
+    TickAbilities(t,false);
+    TickCineHide(t,true);
 }
 
 // ---------------------------------------------------------------- gfxdiag (owner 2026-10-20: why shaders, light and

@@ -24,25 +24,28 @@ static int g_readyEpoch, g_releaseEpoch;
 static bool MoviePlaying();
 static DWORD g_guestLoadedAt;
 static int g_guestLoadedEpoch;
+static volatile LONG g_syncGeneration;
+static LONG g_loadedGeneration;
 static bool StoryGuestLoaded() {
-    return g_guestLoadedAt && GetTickCount()-g_guestLoadedAt<2000 && !MoviePlaying();
+    return g_loadedGeneration==g_syncGeneration && g_guestLoadedAt && GetTickCount()-g_guestLoadedAt<2000 && !MoviePlaying();
 }
-static void RecordReady(const char* buf, int len) {
-    if (len <= 6 || len >= 144) return; // consume legacy anonymous ready packets without counting them
+static bool RecordReady(const char* buf, int len) {
+    if (len <= 6 || len >= 144 || memchr(buf,0,len)) return false; // consume legacy anonymous ready packets without counting them
     char text[144], extra;
     memcpy(text,buf,len); text[len]=0;
     GuestReady r={};
     if (sscanf_s(text+6,"%d %d %95s %c",&r.pid,&r.epoch,r.map,(unsigned)sizeof(r.map),&extra,1u)!=3 ||
-        r.pid<0 || r.epoch<=0 || r.map[0]!='L' || r.map[1]<'0' || r.map[1]>'9') return;
+        r.pid<0 || r.epoch<=0 || r.map[0]!='L' || r.map[1]<'0' || r.map[1]>'9') return false;
     r.at=GetTickCount();
     EnterCriticalSection(&g_syncCs);
     int slot=0;
     for (int i=0;i<8;i++) {
         if (g_ready[i].epoch==r.epoch && g_ready[i].pid==r.pid) { slot=i; break; }
-        if (!g_ready[i].epoch || (g_ready[slot].epoch && r.at-g_ready[i].at>r.at-g_ready[slot].at)) slot=i;
+        if (g_ready[slot].epoch && (!g_ready[i].epoch || r.at-g_ready[i].at>r.at-g_ready[slot].at)) slot=i;
     }
     g_ready[slot]=r;
     LeaveCriticalSection(&g_syncCs);
+    return true;
 }
 static void TexSyncQueue(const char* buf, int len);   // gfxsync.inc
 static void KMirrorQueue(const char* buf, int len);   // kmirror.inc
@@ -62,6 +65,11 @@ static void SyncClosed(SOCKET s) {
     if (s==g_syncSock) {
         g_syncSock=INVALID_SOCKET; g_syncNPeers=0; g_syncRx[0]=0;
         g_syncRxAt=0; g_syncRxSeq=0;
+        InterlockedIncrement(&g_syncGeneration);
+        memset(g_ready,0,sizeof(g_ready));
+        EnterCriticalSection(&g_gpCs);
+        memset(g_gp,0,sizeof(g_gp));
+        LeaveCriticalSection(&g_gpCs);
     }
     LeaveCriticalSection(&g_syncCs);
 }
@@ -74,32 +82,57 @@ static void SyncNoteOut(SOCKET s) {
 
 // recvfrom hook: true = our snapshot (consumed, the game must not see it). Other datagrams register their sender as a
 // peer (on the host these are the guests).
-static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
+// Caller holds g_syncCs. A valid control message can keep an already
+// registered relay endpoint alive while gameplay traffic is paused. Never
+// create a route from a control message.
+static SyncPeer* SyncExisting(const sockaddr* from) {
+    if (!from || from->sa_family!=AF_INET) return nullptr;
+    const sockaddr_in& src=*(const sockaddr_in*)from;
+    for (int i=0;i<g_syncNPeers;++i) {
+        SyncPeer& peer=g_syncPeers[i];
+        if (peer.addr.sin_addr.s_addr==src.sin_addr.s_addr && peer.addr.sin_port==src.sin_port) return &peer;
+    }
+    return nullptr;
+}
+static bool SyncFilterIn(SOCKET sock, const char* buf, int len, const sockaddr* from) {
     if (!g_syncOn || !g_gpCsInit) return false;
-    if (len >= 6 && !memcmp(buf, "FOCR1\n", 6)) { RecordReady(buf,len); return true; }
+    if (sock!=g_syncSock) return false;
+    if (len >= 6 && !memcmp(buf, "FOCR1\n", 6)) {
+        EnterCriticalSection(&g_syncCs);
+        SyncPeer* peer=SyncExisting(from);
+        if (peer && sock==g_syncSock && RecordReady(buf,len)) peer->seen=GetTickCount();
+        LeaveCriticalSection(&g_syncCs);
+        return true;
+    }
     if (len >= 6 && !memcmp(buf, "FOCT1\n", 6)) { TexSyncQueue(buf, len); return true; }   // host -> guest: forced texture names (gfxsync.inc)
     if (len >= 6 && !memcmp(buf, "FOCK1\n", 6)) { KMirrorQueue(buf, len); return true; }   // host -> guest: Kismet op to run (kmirror.inc)
-    if (len >= 6 && len < 200 && !memcmp(buf, "FOCP1\n", 6)) {   // guest -> host: its own pawn position
+    if (len >= 6 && !memcmp(buf, "FOCP1\n", 6)) {
+        if (len>=200 || memchr(buf,0,len)) return true;
+        char extra;   // guest -> host: its own pawn position
         char tmp[200]; memcpy(tmp, buf, len); tmp[len] = 0; float x=0, y=0, z=0; char st[48] = ""; int c = 0, pid = -1;
-        int got = sscanf_s(tmp + 6, "%f %f %f %47s %d %d", &x, &y, &z, st, (unsigned)sizeof(st), &c, &pid);
+        int got = sscanf_s(tmp + 6, "%f %f %f %47s %d %d %c", &x, &y, &z, st, (unsigned)sizeof(st), &c, &pid, &extra, 1u);
         float position[3]={x,y,z};
         if (got==6 && pid>=0 && g_gpCsInit && Movement::Valid(position) && (c==0 || c==1)) {
+            EnterCriticalSection(&g_syncCs);
+            SyncPeer* peer=SyncExisting(from);
+            if (!peer || sock!=g_syncSock) { LeaveCriticalSection(&g_syncCs); return true; }
+            DWORD tick=peer->seen=GetTickCount();
             EnterCriticalSection(&g_gpCs);
-            DWORD tick=GetTickCount();
             int k=0;
             for (int i=0;i<8;i++) {
                 if (g_gp[i].at && g_gp[i].pid==pid) { k=i; break; }
-                if (!g_gp[i].at || (g_gp[k].at && tick-g_gp[i].at>tick-g_gp[k].at)) k=i;
+                if (g_gp[k].at && (!g_gp[i].at || tick-g_gp[i].at>tick-g_gp[k].at)) k=i;
             }
             GuestPos& e=g_gp[k];
             e.pid=pid; memcpy(e.p,position,sizeof(position)); strncpy_s(e.st,st,_TRUNCATE);
             e.cine=c; e.at=tick;
             LeaveCriticalSection(&g_gpCs);
+            LeaveCriticalSection(&g_syncCs);
         }
         return true;
     }
     if (len >= (int)sizeof(kSyncMagic) - 1 && !memcmp(buf, kSyncMagic, sizeof(kSyncMagic) - 1)) {
-        if (len>=sizeof(g_syncRx) || len<11 || memcmp(buf+6,"seq=",4)) return true;
+        if (len>=sizeof(g_syncRx) || len<12 || buf[len-1]!='\n' || memchr(buf,0,len) || memcmp(buf+6,"seq=",4)) return true;
         unsigned seq=0; int i=10;
         while(i<len && buf[i]>='0' && buf[i]<='9'){
             if(seq>214748364u) return true;
@@ -108,7 +141,9 @@ static bool SyncFilterIn(const char* buf, int len, const sockaddr* from) {
         if(!seq || seq>2147483647u || i>=len || buf[i]!='\n') return true;
         DWORD now=GetTickCount();
         EnterCriticalSection(&g_syncCs);
-        if (seq>(unsigned)g_syncRxSeq || now-g_syncRxAt>=10000) {
+        if (sock==g_syncSock && (seq>(unsigned)g_syncRxSeq || now-g_syncRxAt>=10000)) {
+            SyncPeer* peer=SyncExisting(from);
+            if (peer) peer->seen=now;
             memcpy(g_syncRx,buf,len); g_syncRx[len]=0; g_syncRxAt=now; g_syncRxSeq=seq;
         }
         LeaveCriticalSection(&g_syncCs);
@@ -146,7 +181,7 @@ static bool SetFStr(BYTE* at, const wchar_t* s) {
     FStr* f = (FStr*)at;
     int n = s && *s ? (int)wcslen(s) + 1 : 0;
     if (n == 0) { f->Num = 0; return true; }
-    if (f->Max < n) {
+    if (!f->Data || f->Max < n) {
         void* d = GameRealloc(f->Data, n * 2);
         if (!d) return false;
         f->Data = (wchar_t*)d; f->Max = n;
@@ -166,7 +201,8 @@ static BYTE* ObjectiveManager(const TickObjs& t) {
         BYTE* m = *(BYTE**)(w + 0x5d0);
         if (!IsObjFast(m) || !Rd(m + 0x70, 4)) continue;
         TArr* bank = (TArr*)(m + 0x48);
-        if (bank->Num > 0 && bank->Num < 200) return m;
+        if (bank->Num>0 && bank->Num<200 && bank->Num<=bank->Max &&
+            bank->Data && Rd(bank->Data,bank->Num*sizeof(FStr))) return m;
     }
     return nullptr;
 }
@@ -174,7 +210,9 @@ static const wchar_t* BankStr(BYTE* m, int i) {
     TArr* bank = (TArr*)(m + 0x48);
     if (i < 0 || i >= bank->Num) return nullptr;
     FStr* f = (FStr*)((BYTE*)bank->Data + i * 12);
-    return f->Num > 0 && f->Data ? f->Data : nullptr;
+    if(f->Num<=0 || f->Num>f->Max || f->Num>8192 || !f->Data ||
+       !Rd(f->Data,f->Num*sizeof(wchar_t)) || f->Data[f->Num-1]!=0) return nullptr;
+    return f->Data;
 }
 // the guest-side copy of TnObjectiveManager.ClientSetCurrentObjective
 static void ApplyObjective(BYTE* m, int cur) {
@@ -184,8 +222,11 @@ static void ApplyObjective(BYTE* m, int cur) {
     if (cur >= bank->Num) return;
     const wchar_t* add = cur >= 0 ? BankStr(m, cur) : nullptr;
     const wchar_t* prev = *last >= 0 ? BankStr(m, *last) : nullptr;
-    if (prev && (!add || wcscmp(prev, add) != 0)) SetFStr(m + 0x60, prev);
-    SetFStr(m + 0x54, add);
+    // The objective index can arrive before localization has streamed in.
+    // Leave the previous objective active so the next snapshot can retry it.
+    if (cur>=0 && (!add || !*add)) return;
+    if (!SetFStr(m+0x54,add)) return;
+    if (prev && (!add || wcscmp(prev, add)!=0)) SetFStr(m+0x60,prev);
     *lastDone = cur >= 0 ? cur - 1 : *last;
     *last = cur; *curObj = cur;
     char a8[200] = ""; if (add) WideCharToMultiByte(CP_UTF8, 0, add, -1, a8, sizeof(a8), nullptr, nullptr);
@@ -260,12 +301,45 @@ struct StoryActivity {
     }
 };
 static StoryActivity storyActivity;
-static bool NewStorySnapshot(int epoch,int sequence,DWORD now) {
+static bool NewStorySnapshot(int epoch,int sequence,DWORD now,LONG generation=0) {
+    static LONG connection=0;
     static int current=0,previous=0;
     static DWORD stamp=0;
     if(epoch<=0 || sequence<=0) return false;
-    if(current && now-stamp<10000 && (epoch<current || (epoch==current && sequence<=previous))) return false;
-    current=epoch; previous=sequence; stamp=now; return true;
+    if(connection==generation && current && now-stamp<10000 && (epoch<current || (epoch==current && sequence<=previous))) return false;
+    connection=generation; current=epoch; previous=sequence; stamp=now; return true;
+}
+// A streamed instance may have a different numeric suffix on the guest.
+// Only stationary map objects with an unambiguous spatial match qualify.
+// Never guess a dynamic pawn, a moving vehicle, a different class or origin.
+static bool MarkerLandmark(const char* cls) {
+    return !strcmp(cls,"Trigger") || !strcmp(cls,"TargetPoint") || !strcmp(cls,"Note") ||
+        !strcmp(cls,"StaticMeshActor") || strstr(cls,"PickupFactory") ||
+        strstr(cls,"ObjectivePoint") || strstr(cls,"InteractPoint");
+}
+static BYTE* MarkerActor(const char* label,const char* cls,int x,int y,int z,int& ambiguous) {
+    if(!cls[0]) return FindObjByLabel(label);
+    if(!MarkerLandmark(cls) || (!x && !y && !z)) return nullptr;
+    float target[3]={(float)x,(float)y,(float)z};
+    if(!Movement::Valid(target)) return nullptr;
+    unsigned cid=ClassIdByName(cls);
+    if(!cid) return nullptr;
+    TArr* all=GObj();
+    BYTE* match=nullptr;
+    for(int i=0;i<all->Num;++i) {
+        BYTE* actor=(BYTE*)all->Data[i];
+        if(!actor || (*(unsigned*)(actor+0x14)&0x1fff)!=cid || !IsObjFast(actor)) continue;
+        float* loc=LocOf(actor);
+        if(!Rd(loc,12) || !Movement::Valid(loc)) continue;
+        float a=loc[0]-target[0], b=loc[1]-target[1], c=loc[2]-target[2];
+        if(a*a+b*b+c*c>48.f*48.f) continue;
+        char actual[96]={}; ObjLabel(actor,actual,sizeof(actual));
+        if(!actual[0] || !strncmp(actual,"Default__",9)) continue;
+        if(!strcmp(actual,label)) return actor;
+        if(match) {++ambiguous;return nullptr;}
+        match=actor;
+    }
+    return match;
 }
 static int HostMarkers(BYTE* m, char* out, size_t n) {
     TArr* a = (TArr*)(m + 0x28); int k = 0;
@@ -274,21 +348,93 @@ static int HostMarkers(BYTE* m, char* out, size_t n) {
         BYTE* e = (BYTE*)a->Data + i * 0x1c;
         BYTE* base = *(BYTE**)(e + 0xc); BYTE* type = *(BYTE**)(e + 0x18);
         if (!IsObjFast(base) || !IsObjFast(type)) continue;
-        char bl[96], tc[80]; ObjLabel(base, bl, sizeof(bl)); ClassNameOf(type, tc, sizeof(tc));
+        char bl[96]={}, tc[80]={}; ObjLabel(base, bl, sizeof(bl)); ClassNameOf(type, tc, sizeof(tc));
+        if (strpbrk(bl,",\n\r") || strpbrk(tc,",\n\r")) continue;
         if (!strcmp(tc,"TnObjectiveMarkerTypeDownedAlly")) continue;
+        char ownerClass[96]={};
+        ClassNameOf(base,ownerClass,sizeof(ownerClass));
         if (!strcmp(tc,"TnObjectiveMarkerTypeTransformerCampaign")) {
-            char ownerClass[96]={};
-            ClassNameOf(base,ownerClass,sizeof(ownerClass));
             if (!ownerClass[0] || !strncmp(ownerClass,"TnPlayerPawn",12)) continue;
         }
         if (!bl[0] || strncmp(tc,"TnObjectiveMarkerType",21)) continue;
         // The wire ID is local to this complete snapshot. Engine IDs need
         // not fit our private 1000..1999 range and can be negative.
-        int wrote = _snprintf_s(out + k, n - k, _TRUNCATE, "mk=%s,%s,%d\n", bl, tc, i);
+        int wrote=0;
+        float* loc=LocOf(base);
+        if(MarkerLandmark(ownerClass) && !strpbrk(ownerClass,",\r\n") && Rd(loc,12) &&
+           Movement::Valid(loc) && ((int)loc[0] || (int)loc[1] || (int)loc[2]))
+            wrote=_snprintf_s(out+k,n-k,_TRUNCATE,"mk=%s,%s,%d,%s,%.0f,%.0f,%.0f\n",
+                              bl,tc,i,ownerClass,loc[0],loc[1],loc[2]);
+        else wrote=_snprintf_s(out+k,n-k,_TRUNCATE,"mk=%s,%s,%d\n",bl,tc,i);
         if(wrote<=0) return -1;
         k+=wrote;
     }
     return k;
+}
+// Keep each UDP snapshot below the existing datagram limit. Small sets
+// stay wire-compatible. Large sets repeat in pages so a lost packet never
+// clears the client's last complete set or its locally owned markers.
+static constexpr unsigned kMarkerBytes=64*320, kMarkerPage=576;
+static int MarkerPacket(BYTE* manager,char* out,size_t space,bool preview) {
+    struct Pages { char previous[kMarkerBytes]; unsigned serial,cursor; };
+    static Pages host[2];
+    Pages& pages=host[preview?1:0];
+    static char rows[kMarkerBytes];
+    int count=HostMarkers(manager,rows,sizeof(rows));
+    if(count<0) return 0;
+    rows[count]=0;
+    if((size_t)count+10<=space) {
+        pages.previous[0]=0;
+        memcpy(out,rows,count); memcpy(out+count,"mkdone=1\n",10);
+        return count+9;
+    }
+    if(space<kMarkerPage+48) return 0;
+    if(strcmp(rows,pages.previous)) {
+        strcpy_s(pages.previous,rows);
+        pages.serial=pages.serial>=2147483647u?1:pages.serial+1;
+        pages.cursor=0;
+    }
+    unsigned offset=pages.cursor*kMarkerPage;
+    unsigned take=(unsigned)count-offset;
+    if(take>kMarkerPage) take=kMarkerPage;
+    int n=_snprintf_s(out,space,_TRUNCATE,"mkpage=%u,%u,%d:",pages.serial,pages.cursor,count);
+    if(n<=0 || n+take+2>space) return 0;
+    memcpy(out+n,rows+offset,take);
+    out[n+take]='\n'; out[n+take+1]=0;
+    pages.cursor=offset+take==(unsigned)count ? 0 : pages.cursor+1;
+    return n+take+1;
+}
+static const char* CompleteMarkers(const char* body,int epoch,LONG generation) {
+    static char rows[kMarkerBytes+2];
+    static unsigned serial=0,total=0;
+    static unsigned long long mask=0;
+    static int load=-1;
+    static LONG connection=-1;
+    static DWORD stamp=0;
+    const char* page=strstr(body,"\nmkpage=");
+    if(!page) {
+        if(!strstr(body,"\nmkdone=1\n")) return nullptr;
+        mask=0; return body;
+    }
+    page+=8;
+    const char* sep=strchr(page,':');
+    if(!sep || sep-page>33 || strspn(page,"0123456789,")!=(size_t)(sep-page)) return nullptr;
+    unsigned set=0,index=0,bytes=0; char delim=0;
+    if(sscanf_s(page,"%10u,%2u,%5u%c",&set,&index,&bytes,&delim,1u)!=4 || delim!=':' ||
+       !set || !bytes || bytes>=kMarkerBytes || index>=(bytes+kMarkerPage-1)/kMarkerPage) return nullptr;
+    const unsigned offset=index*kMarkerPage;
+    const unsigned take=bytes-offset>kMarkerPage?kMarkerPage:bytes-offset;
+    if(strlen(sep+1)!=take+1 || sep[take+1]!='\n') return nullptr;
+    DWORD now=GetTickCount();
+    if(load!=epoch || connection!=generation || serial!=set || total!=bytes || now-stamp>10000) {
+        mask=0; serial=set; total=bytes; load=epoch; connection=generation;
+    }
+    stamp=now;
+    memcpy(rows+1+offset,sep+1,take); mask|=1ull<<index;
+    if(mask!=(1ull<<((bytes+kMarkerPage-1)/kMarkerPage))-1ull) return nullptr;
+    rows[0]='\n'; rows[1+bytes]=0;
+    if(rows[bytes]!='\n' || strncmp(rows+1,"mk=",3)) return nullptr;
+    return rows;
 }
 static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     static BYTE* owner=nullptr;
@@ -300,23 +446,30 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     }
     if (retry && now-retry<750) return;
     retry=0;
-    static char applied[1000] = "\x01";
-    char want[1000] = ""; size_t w = 0;
+    static char applied[kMarkerBytes] = "\x01";
+    static char want[kMarkerBytes]; want[0]=0; size_t w = 0; unsigned entries=0;
     for (const char* p = strstr(body, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
         const char* e = strchr(p + 1, '\n'); size_t L = e ? (size_t)(e - p) : strlen(p);
-        if (w + L + 1 < sizeof(want)) { memcpy(want + w, p, L); w += L; want[w] = 0; }
+        if (w+L>=sizeof(want) || ++entries>64) return;
+        memcpy(want+w,p,L); w+=L; want[w]=0;
     }
     TArr* a = (TArr*)(m + 0x28);
     if (a->Num<0 || a->Num>64 || a->Num>a->Max || (a->Max && !a->Data)) return;
     // Keep native local objectives, teammate and revive markers. The old
     // implementation erased them even when the host sent an empty list.
     alignas(4) static BYTE tmp[64 * 0x1c];
+    struct Shadow { BYTE *actor,*cls,*type; int id; };
+    static Shadow sent[64];
     int n=0,present=0;
+    bool same=true;
     for (int i=0;i<a->Num;i++) {
         BYTE* e=(BYTE*)a->Data+i*0x1c;
         int id=*(int*)(e+0x10);
         if(id>=1000 && id<2000) {
-            if(IsObjFast(*(BYTE**)(e+0xc)) && IsObjFast(*(BYTE**)(e+0x18))) ++present;
+            Shadow& old=sent[present];
+            if (id!=old.id || old.actor!=*(BYTE**)(e+0xc) || old.cls!=*(BYTE**)(e+0x14) ||
+                old.type!=*(BYTE**)(e+0x18) || !IsObjFast(old.actor) || !IsObjFast(old.type)) same=false;
+            ++present;
         } else memcpy(tmp+0x1c*n++,e,0x1c);
     }
     // A native marker may temporarily hide a matching host marker. When its
@@ -330,16 +483,34 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
         BYTE* row=tmp+i*0x1c;
         keys[i]={*(BYTE**)(row+0xc),*(BYTE**)(row+0x14)};
     }
-    if (present==expected && present+n==a->Num && !strcmp(want,applied) &&
+    if (same && present==expected && present+n==a->Num && !strcmp(want,applied) &&
         previousCount==locals && !memcmp(previous,keys,sizeof(LocalKey)*locals)) return;
     retry=now;
-    int mirrored=0, pending=0;
+    int mirrored=0, pending=0, unresolved=0, missingType=0, ambiguous=0;
+    struct Kind { char name[80]; BYTE* cls; BYTE* type; };
+    Kind kinds[64]; int used=0;
     for (const char* p = strstr(want, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
         if (n>=64) return;
         char base[96] = "", cls[80] = ""; int id = 0;
         if (sscanf_s(p + 4, "%95[^,],%79[^,],%d", base, (unsigned)sizeof(base), cls, (unsigned)sizeof(cls), &id) != 3 || id<0 || id>=1000 || strncmp(cls,"TnObjectiveMarkerType",21)) return;
-        BYTE* actor = FindObjByLabel(base); BYTE* clsObj = nullptr; BYTE* type = FindInstanceOfClass(cls, &clsObj);
-        if (!actor || !type || !clsObj) {++pending;continue;}
+        char anchorClass[96]={};
+        int x=0,y=0,z=0;
+        const char* tail=strchr(p+4,',');
+        tail=tail?strchr(tail+1,','):nullptr;
+        if(!tail) return;
+        const char* metadata=tail+1+strspn(tail+1,"0123456789");
+        if(*metadata==',' && sscanf_s(metadata,",%95[^,],%d,%d,%d",anchorClass,
+            (unsigned)sizeof(anchorClass),&x,&y,&z)!=4) return;
+        BYTE* actor=MarkerActor(base,anchorClass,x,y,z,ambiguous);
+        if(!actor) {++pending;++unresolved;continue;}
+        int k=0;
+        while(k<used && strcmp(kinds[k].name,cls)) ++k;
+        if(k==used) {
+            ++used; strcpy_s(kinds[k].name,cls); kinds[k].cls=nullptr;
+            kinds[k].type=FindInstanceOfClass(cls,&kinds[k].cls);
+        }
+        BYTE* clsObj=kinds[k].cls; BYTE* type=kinds[k].type;
+        if (!type || !clsObj) {++pending;++missingType;continue;}
         bool exists=false;
         for(int i=0;i<n;++i) {
             BYTE* row=tmp+i*0x1c;
@@ -356,13 +527,17 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     expected=pending?-1:mirrored;
     if(!pending) {
         retry=0; strcpy_s(applied,want);
+        for(int i=0;i<mirrored;++i) {
+            BYTE* row=tmp+(locals+i)*0x1c;
+            sent[i]={*(BYTE**)(row+0xc),*(BYTE**)(row+0x14),*(BYTE**)(row+0x18),*(int*)(row+0x10)};
+        }
         previousCount=locals;
         memcpy(previous,keys,sizeof(LocalKey)*locals);
     }
     static DWORD logged;
     if(!pending || now-logged>5000) {
         logged=now;
-        Log("sync: markers mirrored=%d pending=%d total=%d revision=%d",mirrored,pending,n,revision);
+        Log("sync: markers mirrored=%d pending=%d total=%d revision=%d actor=%d type=%d ambiguous=%d",mirrored,pending,n,revision,unresolved,missingType,ambiguous);
     }
 }
 
@@ -429,25 +604,46 @@ static void SendPos(const TickObjs& t) {
     last = GetTickCount();
     char st[48] = "-"; StateName(pc, st, sizeof(st)); if (!st[0]) strcpy_s(st, "-");
     float* l = LocOf(pw); char msg[160];
+    if (!l || !Movement::Valid(l) || PriPlayerId(pc)<0) return;
     int n = _snprintf_s(msg, _TRUNCATE, "FOCP1\n%.0f %.0f %.0f %s %d %d\n", l[0], l[1], l[2], st, (*(unsigned*)(pc + 0x360) & 0x20000) ? 1 : 0, PriPlayerId(pc));
+    if (n<=0) return;
     EnterCriticalSection(&g_syncCs);
     for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
     LeaveCriticalSection(&g_syncCs);
 }
 static void SendReady(const TickObjs& t, const char* map, int epoch) {
     static DWORD last = 0;
-    if (epoch!=g_guestLoadedEpoch) { g_guestLoadedAt=0; g_guestLoadedEpoch=epoch; }
+    if (epoch!=g_guestLoadedEpoch || g_loadedGeneration!=g_syncGeneration) {
+        g_guestLoadedAt=0; g_guestLoadedEpoch=epoch; g_loadedGeneration=g_syncGeneration;
+    }
     if (epoch<=0 || map[0]!='L' || map[1]<'0' || map[1]>'9' || MoviePlaying() ||
         GetTickCount()-g_movieEnd<=2000 || GetTickCount()-last<250 || g_syncSock==INVALID_SOCKET) return;
     // A hint in the host snapshot alone is not proof of local travel.
     char localMap[96]={};
     if (_stricmp(guestWorldMap,map) && (!PcMapName(t,localMap,sizeof(localMap)) || _stricmp(localMap,map))) { g_guestLoadedAt=0; return; }
     // A paused host may not create pawns until after the intro. Require a replicated ID, not a pawn.
-    int pid=-1;
-    for (int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
-        pid=PriPlayerId(t.pc[i]); if (pid>=0) break;
+    BYTE* pc=nullptr;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        if(pc && pc!=t.pc[i]) {g_guestLoadedAt=0;return;}
+        pc=t.pc[i];
     }
-    if (pid<0) { g_guestLoadedAt=0; return; }
+    if(!pc){g_guestLoadedAt=0;return;}
+    int pid=PriPlayerId(pc);
+    if(pid<0) {
+        // A campaign controller may wait for its PlayerID until after the
+        // opening scene. Require the selected Steam mission and local world.
+        // Never put a negative or synthesized PlayerID on the gameplay wire.
+        char cls[96]={}; ClassNameOf(pc,cls,sizeof(cls));
+        const char* mission=GuestMissionMap();
+        if(!mission || _stricmp(mission,map) || !strstr(cls,"ControllerCampaign")) {
+            g_guestLoadedAt=0;return;
+        }
+        last=GetTickCount();
+        if(!g_guestLoadedAt || last-g_guestLoadedAt>=2000)
+            Log("ready: waiting for PlayerID, Steam load ack epoch=%d",epoch);
+        g_guestLoadedAt=last;
+        return;
+    }
     char msg[144];
     int n=_snprintf_s(msg,_TRUNCATE,"FOCR1\n%d %d %s\n",pid,epoch,map);
     if (n<=0) return;
@@ -513,9 +709,69 @@ static volatile LONG g_loadFailed=0, g_loadExpected=0, g_loadReady=0;
 static int g_loadMissingIds[8]; // local game PlayerIDs, -1 if a controller never arrived
 static int ExpectedStoryGuests();
 static int StoryLaunchGuestCount();
+static bool PartyLoaded(int epoch,int required);
 static void QueueCommand(const char* cmd);
+// Own only the pauses installed here. Drop bookkeeping for unloaded worlds
+// without touching their memory. A respawn can replace the host's PRI.
+static void LoadPause(const TickObjs& t, BYTE* pri, bool hold) {
+    struct Owned { BYTE* world; BYTE* by; };
+    static Owned owned[16];
+    Owned keep[16]={};
+    int used=0;
+    for (int i=0;i<t.nworld && used<16;++i) {
+        BYTE* world=t.world[i];
+        if (!IsObjFast(world)) continue;
+        BYTE** field=(BYTE**)(world+0x394);
+        bool ours=false;
+        for (const auto& saved:owned)
+            if (saved.world==world && saved.by && saved.by==*field) { ours=true; break; }
+        if (!hold) {
+            if (ours) *field=nullptr;
+            continue;
+        }
+        if (pri && (!*field || ours)) { *field=pri; ours=true; }
+        if (ours) keep[used++]={world,*field};
+    }
+    memcpy(owned,keep,sizeof(owned));
+}
+// Restart Checkpoint may keep both GameInfo and the map name. Require
+// the local pawn to have actually disappeared and the whole roster to have
+// been replaced before beginning another load. Never trigger on a guest's
+// individual death or a different order of the controller array.
+struct PartyRespawn {
+    BYTE* pc[4]; BYTE* pawn[4]; unsigned name[4];
+    int count; DWORD gap; bool replacing;
+    bool observe(const TickObjs& t,int required,DWORD now) {
+        if(required<1 || required>3 || t.npc!=required+1) return false;
+        int local=0,live=0,replaced=0;
+        BYTE* next[4]={};
+        for(int i=0;i<t.npc;i++) {
+            if(!IsObjFast(t.pc[i])) return false;
+            for(int j=0;j<i;++j) if(t.pc[j]==t.pc[i]) return false;
+            BYTE* p=next[i]=PawnOf(t.pc[i]);
+            if(IsLocalPC(t.pc[i])) {
+                ++local;
+                if(count && !p && !replacing) {replacing=true;gap=now;}
+            }
+            if(!IsObjFast(p)) continue;
+            ++live;
+            for(int j=0;j<count;++j) if(pc[j]==t.pc[i] &&
+                (pawn[j]!=p || name[j]!=*(unsigned*)(p+4))) ++replaced;
+        }
+        if(replacing && now-gap>6000) replacing=false;
+        if(live!=t.npc || local!=1) return false;
+        bool restart=replacing && count==live && replaced==live;
+        if(replacing && !restart && now-gap<1200) return false;
+        replacing=false; count=live;
+        for(int i=0;i<count;++i) {
+            pc[i]=t.pc[i]; pawn[i]=next[i]; name[i]=*(unsigned*)(pawn[i]+4);
+        }
+        return restart;
+    }
+};
 static void TickWaitGuest(const TickObjs& t) {
-    static BYTE* worldSeen=nullptr;
+    static BYTE* gameSeen=nullptr;
+    static PartyRespawn respawn={};
     static DWORD since=0, readySince=0;
     static bool active=false, aborted=false;
     static char previousMap[96];
@@ -526,17 +782,27 @@ static void TickWaitGuest(const TickObjs& t) {
     if (!story || t.ngame>0) g_guestLoadedAt=0;
     int launch=StoryLaunchGuestCount();
     if (!story || g_lobbyGuest || (!active && launch<=0)) {
-        g_waitingGuest=0; worldSeen=nullptr; active=false; aborted=false;
+        if (active) LoadPause(t,nullptr,false);
+        g_waitingGuest=0; gameSeen=nullptr; active=false; aborted=false; respawn={};
         if (!g_loadFailed) {g_loadReady=0; g_loadExpected=0;}
         return;
     }
-    if (!active && (t.ngame<1 || t.nuworld<1)) return;
+    if (aborted) return;
     DWORD now=GetTickCount();
-    BYTE* w=t.nuworld ? t.uworld[0] : nullptr;
-    if (!active && (w!=worldSeen || strcmp(map,previousMap))) {
-        worldSeen=w; strcpy_s(previousMap,map); since=now; active=true; aborted=false;
-        required=launch; readySince=0; previousCount=0; previousReady=previousExpected=-1;
+    // UWorld order changes during streaming, even after a successful release.
+    // Keep an existing GameInfo while present. A real replacement requires new
+    // reports, but must never extend the original deadline or shrink quorum.
+    BYTE* game=t.ngame && t.nuworld ? t.game[0] : nullptr;
+    if (gameSeen && game) for(int i=1;i<t.ngame;++i) if(t.game[i]==gameSeen) game=gameSeen;
+    bool checkpoint=!active && game && game==gameSeen && respawn.observe(t,launch,now);
+    if (game && (checkpoint || game!=gameSeen || _stricmp(map,previousMap))) {
+        respawn={};
+        if(checkpoint) Log("waitguest: full party respawn, renewing checkpoint barrier");
+        if (!active) { since=now; required=launch; }
+        gameSeen=game; strcpy_s(previousMap,map); active=true;
+        readySince=0; previousCount=0; previousReady=previousExpected=-1;
         g_loadFailed=0; g_releaseEpoch=0;
+        ClearDeathTimers(); g_allDown=false; g_scriptDownAt=0;
         g_readyEpoch=g_readyEpoch>0 && g_readyEpoch<2147483647 ? g_readyEpoch+1 : 1+(int)(since & 0x3fffffff);
         EnterCriticalSection(&g_syncCs);
         memset(g_ready,0,sizeof(g_ready));
@@ -553,7 +819,7 @@ static void TickWaitGuest(const TickObjs& t) {
     EnterCriticalSection(&g_syncCs); memcpy(reports,g_ready,sizeof(reports)); LeaveCriticalSection(&g_syncCs);
     int ids[8]={}, count=0, confirmed=0, missing=0;
     int live=ExpectedStoryGuests();
-    bool complete=canPause && w==worldSeen && !strcmp(map,previousMap) && t.ngame>0 && live==required;
+    bool complete=canPause && game && game==gameSeen && !_stricmp(map,previousMap) && live==required;
     bool guestPawns=true;
     for (int& id:g_loadMissingIds) id=-1;
     for (int i=0;i<t.npc;i++) {
@@ -576,6 +842,13 @@ static void TickWaitGuest(const TickObjs& t) {
         }
         if (seen) ++confirmed; else g_loadMissingIds[missing++]=id;
     }
+    // A complete, independently authenticated roster is an alternative
+    // to the per-controller reports, never an additional vote.
+    if(complete && count==required && confirmed<required && PartyLoaded(g_readyEpoch,required)) {
+        if(previousReady!=required) Log("waitguest: Steam roster confirmed load=%d members=%d",g_readyEpoch,required);
+        confirmed=required;
+        for(int& id:g_loadMissingIds) id=-1;
+    }
     g_loadExpected=required; g_loadReady=confirmed;
     if (previousReady!=confirmed || previousExpected!=required) {
         Log("waitguest: %d/%d ready on %s",confirmed,required,map);
@@ -590,12 +863,7 @@ static void TickWaitGuest(const TickObjs& t) {
     // guest still has to report the correct local map and replicated ID for 3s.
     bool timeout=now-since>=(DWORD)g_waitGuestSec*1000u;
     bool release=!timeout && ready && now-readySince >= (guestPawns ? 500u : 3000u);
-    if (canPause) for (int i=0;i<t.nworld;i++) {
-        if (!IsObjFast(t.world[i])) continue;
-        BYTE** pauser=(BYTE**)(t.world[i]+0x394);
-        if (release) { if (*pauser==pri) *pauser=nullptr; }
-        else if (*pauser==nullptr) *pauser=pri;
-    }
+    LoadPause(t,canPause?pri:nullptr,!release);
     if (timeout) {
         aborted=true; g_loadFailed=1; g_waitingGuest=0;
         Log("waitguest: abort load=%d ready=%d/%d peers=%d controllers=%d missing=%d,%d,%d (unknown=-1)",
@@ -829,17 +1097,13 @@ static int StoryPacket(const TickObjs& t,const char* map,const StoryActivity& ev
         if(!preview) n += ChapterSnap(t, snap + n, sizeof(snap) - n);
         if(!preview) n += MirrorSnap(t, snap + n, sizeof(snap) - n);
         if(m && n>0 && n+16<(int)sizeof(snap)) {
-            int markers=HostMarkers(m,snap+n,sizeof(snap)-n-12);
-            if(markers>=0) {
-                n+=markers;
-                memcpy(snap+n,"mkdone=1\n",9); n+=9;
-            }
+            n+=MarkerPacket(m,snap+n,sizeof(snap)-n,preview);
         }
         snap[n]=0;
         return n;
 }
 static void PacketAudit(const char* role,const char* snap,int bytes,unsigned attempted,unsigned accepted) {
-    int markers=strstr(snap,"\nmkdone=1\n")?0:-1;
+    int markers=strstr(snap,"\nmkdone=1\n")?0:strstr(snap,"\nmkpage=")?-2:-1;
     if(markers==0) for(const char* p=snap;(p=strstr(p,"\nmk="))!=nullptr;++p) ++markers;
     const char* body=snap+sizeof(kSyncMagic)-2;
     char counts[96]={};SyncGetStr(body,"activity",counts,sizeof(counts));
@@ -849,8 +1113,15 @@ static void PacketAudit(const char* role,const char* snap,int bytes,unsigned att
         SyncGetInt(body,"obj",-2),markers,SyncGetInt(body,"actions",-1),SyncGetInt(body,"chap",-1),
         SyncGetInt(body,"matanim",-1),counts,bytes,attempted,accepted);
 }
+// Populated on the game thread. No names, addresses, text or input values.
+struct ProgressStamp {
+    int epoch,sequence,released;
+    LONG connection;
+    DWORD at;
+    bool guest;
+};
+static ProgressStamp progressStamp;
 static void TickSync(const TickObjs& t) {
-    TickWaitGuest(t);
     TickEscalationRules(t);
     if (!g_waitingGuest && !g_loadFailed) TickCinematic(t);
     // B11: everybody is down and the host shows MISSION FAILED: its first item is "Restart From Last Checkpoint";
@@ -890,13 +1161,14 @@ static void TickSync(const TickObjs& t) {
             }
         }
         LeaveCriticalSection(&g_syncCs);
+        progressStamp={g_readyEpoch,(int)seq,g_releaseEpoch==g_readyEpoch,g_syncGeneration,now,false};
         if(g_ptrace) PacketAudit("host",snap,n,attempted,accepted);
         return;
     }
     // guest: tell the host when ready, apply the latest snapshot
     SendPos(t);
-    char snap[1200]; DWORD receivedAt;
-    EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); receivedAt=g_syncRxAt; LeaveCriticalSection(&g_syncCs);
+    char snap[1200]; DWORD receivedAt; LONG generation;
+    EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); receivedAt=g_syncRxAt; generation=g_syncGeneration; LeaveCriticalSection(&g_syncCs);
     if (!snap[0] || now-receivedAt>=2000) { g_guestLoadedAt=0; return; }
     char hmap[96]; SyncGetStr(snap + sizeof(kSyncMagic) - 2, "map", hmap, sizeof(hmap));
     if (_stricmp(hmap, map) != 0) {
@@ -906,7 +1178,7 @@ static void TickSync(const TickObjs& t) {
     }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);
-    if (g_lobbyGuest && !NewStorySnapshot(epoch,SyncGetInt(body,"seq",0),now)) return;
+    if (generation!=g_syncGeneration || (g_lobbyGuest && !NewStorySnapshot(epoch,SyncGetInt(body,"seq",0),now,generation))) return;
     SendReady(t,map,epoch);
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
@@ -914,6 +1186,7 @@ static void TickSync(const TickObjs& t) {
         if(g_ptrace) PacketAudit("guest_wait",snap,(int)strlen(snap),0,0);
         return;
     }
+    progressStamp={epoch,SyncGetInt(body,"seq",0),1,generation,now,true};
     if(g_ptrace) PacketAudit("guest_accepted",snap,(int)strlen(snap),0,0);
     if(g_lobbyGuest && !_stricmp(map,"L01_TheExodus_BASE_m"))
         TutorialActions(t,epoch,SyncGetInt(body,"actions",-1));
@@ -929,7 +1202,10 @@ static void TickSync(const TickObjs& t) {
             Log("activity: host revision=%d sight=%d pickup=%d interact=%d touch=%d checkpoint=%d",v,a,b,c,e,f);
         seenLoad=epoch; seen=rev;
     }
-    if (m && strstr(body,"\nmkdone=1\n")) ApplyMarkers(m,body,epoch,rev);
+    if (m) {
+        const char* markers=CompleteMarkers(body,epoch,generation);
+        if (markers) ApplyMarkers(m,markers,epoch,rev);
+    }
     ChapterApply(t, body);
     MirrorApply(t, body);
 }

@@ -18,7 +18,7 @@ static MirrorProp g_mpAll = {}, g_mpMatAnim = {};
 static bool MirrorOuterIs(BYTE* o, const char* owner) {
     for (int off = 0x10; off <= 0x3c; off += 4) {
         BYTE* q = nullptr; __try { q = *(BYTE**)(o + off); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
-        if (!IsObjFast(q)) continue;
+        if (!ProbeObject(q)) continue;
         char on[80]; unsigned num = 0;
         if (ObjNameStr(q, on, sizeof(on), &num) && num == 0 && !strcmp(on, owner)) return true;
     }
@@ -82,7 +82,7 @@ static void PropAtCommand(const char* args) {
         if (off != want || (wmask && mask != wmask)) continue;
         char nm[80] = ""; ObjNameStr(o, nm, sizeof(nm));
         char outer[80] = "?";
-        for (int h = 0x10; h <= 0x3c; h += 4) { BYTE* q = nullptr; __try { q = *(BYTE**)(o + h); } __except (EXCEPTION_EXECUTE_HANDLER) { break; } if (IsObjFast(q)) { char qc[80] = ""; ClassNameOf(q, qc, sizeof(qc)); if (!strcmp(qc, "Class") || !strcmp(qc, "ScriptStruct") || !strcmp(qc, "State")) { ObjNameStr(q, outer, sizeof(outer)); break; } } }
+        for (int h = 0x10; h <= 0x3c; h += 4) { BYTE* q = nullptr; __try { q = *(BYTE**)(o + h); } __except (EXCEPTION_EXECUTE_HANDLER) { break; } if (ProbeObject(q)) { char qc[80] = ""; ClassNameOf(q, qc, sizeof(qc)); if (!strcmp(qc, "Class") || !strcmp(qc, "ScriptStruct") || !strcmp(qc, "State")) { ObjNameStr(q, outer, sizeof(outer)); break; } } }
         Log("propat: +0x%x %s %s mask 0x%x outer %s", off, cn, nm, mask, outer); n++;
     }
     Log("propat: %d propert(ies) at +0x%x", n, want);

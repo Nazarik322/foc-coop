@@ -97,6 +97,12 @@ static const char* GuestMissionMap() {
     const char* sep=strchr(g_relayGo,'|');
     return sep && sep[1]=='L' && sep[2]>='0' && sep[2]<='9' ? sep+1 : nullptr;
 }
+static const char* HostMissionMap() {
+    if(g_lobbyRole!=1 || !storyPlayLobby || storyPlayLobby!=g_relayLobby ||
+       strcmp(g_relayRole,"host") || !StoryRelayLive()) return nullptr;
+    const char* sep=strchr(g_relayGo,'|');
+    return sep && sep[1]=='L' && sep[2]>='0' && sep[2]<='9' ? sep+1 : nullptr;
+}
 static bool StoryCoopRunning() {
     return (g_lobbyRole==1 && storyPlayLobby) || (g_lobbyRole==2 && g_relayGo[0]);
 }
@@ -117,6 +123,11 @@ static void TickLobby(const TickObjs& t) {
         bool hostLeft = strstr(g_relayState, "host left") != nullptr;
         Log("lobby: relay gone (role %d, state '%s')", g_lobbyRole, g_relayState);
         strcpy_s(g_lobbyStatus, hostLeft ? Tr("The host closed the lobby", u8"Хост закрыл лобби") : Tr("Lobby closed", u8"Лобби закрыто"));
+        // The relay can disappear while the game still ticks a replicated
+        // world. Hand it back to the normal front end instead of stranding
+        // the guest in an orphaned checkpoint or in the downed state.
+        if (story && StoryCoopRunning()) QueueCommand("disconnect");
+        storyPlayLobby=0; g_relayGo[0]=g_lobbyGoDone[0]=0;
         g_lobbyRole = 0; g_lobbyClosedAt = GetTickCount();
     }
     g_lobbyGuest = g_lobbyRole == 2;
@@ -171,7 +182,7 @@ static void TickLobby(const TickObjs& t) {
         for (char* c = name; *c; c++) if (*c == '?' || *c == '=' || *c == ' ' || *c == '"' || *c == ',' || *c == '#' || (unsigned char)*c < 0x20) *c = '_';
         char cmd[160]; _snprintf_s(cmd, _TRUNCATE, "open 127.0.0.1:%d?Name=%s", RelayLocalPort(), name);
         strcpy_s(g_lobbyStatus, Tr("the host started the mission: joining", u8"хост запустил миссию: входим"));
-        Log("lobby: host started (%s) -> %s", g_relayGo, cmd);
+        Log("lobby: host started (%s)",g_relayGo);
         QueueCommand(cmd);
     }
 }

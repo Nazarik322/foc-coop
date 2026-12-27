@@ -5,7 +5,12 @@ on:
     paths:
       - .github/workflows/steam-playtest.yml
       - dev/ci_playtest.py
-      - dev/test_invite.py
+      - dev/test_*.py
+      - dev/PlaytestSetup.cs
+      - dev/FoCLogs.cs
+      - dev/build_setup.py
+      - src/proxy_dinput8/**
+      - relay/**
   workflow_dispatch:
 permissions:
   contents: read
@@ -25,50 +30,17 @@ jobs:
       - name: Build and verify the companion log collector
         shell: pwsh
         run: |
-          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:dist\FoCLogs-Manager.exe dev\FoCLogs.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:dist\FoCLogs-Team.exe dev\FoCLogs.cs
           if ($LASTEXITCODE) { throw 'Compilation failed' }
-          $test = Start-Process -FilePath "$PWD\dist\FoCLogs-Manager.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+          $test = Start-Process -FilePath "$PWD\dist\FoCLogs-Team.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
           if ($test.ExitCode) { throw "Self-test failed $($test.ExitCode)" }
-          $hash = (Get-FileHash dist\FoCLogs-Manager.exe).Hash.ToLowerInvariant()
-          "$hash  FoCLogs-Manager.exe" | Set-Content dist\FoCLogs-Manager.exe.sha256 -Encoding ascii
-          Write-Host "Verified FoCLogs-Manager.exe $hash"
-          $setup = (Get-FileHash dist\FoCCoopTrace-1.0.9-Dev.exe).Hash.ToLowerInvariant()
-          if ((Get-Content dist\FoCCoopTrace-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
+          $hash = (Get-FileHash dist\FoCLogs-Team.exe).Hash.ToLowerInvariant()
+          "$hash  FoCLogs-Team.exe" | Set-Content dist\FoCLogs-Team.exe.sha256 -Encoding ascii
+          Write-Host "Verified FoCLogs-Team.exe $hash"
+          $setup = (Get-FileHash dist\FoCCoopTeam-1.0.9-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopTeam-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
           path: dist/*.exe*
           if-no-files-found: error
-  release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish solo and network trace for Campaign 1.0.9 Dev'
-    needs: build
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: windows-dev
-      - name: Attach isolated manager to existing 1.0.9 Dev release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          sha256sum --check FoCCoopTrace-1.0.9-Dev.exe.sha256
-          sha256sum --check FoCLogs-Manager.exe.sha256
-          tag=coop-v1.0.9-dev
-          repo="$GITHUB_REPOSITORY"
-          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "d0f5aff238cd6476cbeaea32388c83bd0ea72e75"
-          gh release view "$tag" --repo "$repo" --json body --jq .body > original.md
-          cat > notes.md <<'END'
-          **[FoCCoopTrace-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopTrace-1.0.9-Dev.exe)** — менеджер Campaign Trace с локальной диагностикой. Сверьте SHA-256, закройте игру и нажмите «Установить / исправить». Для возврата к предыдущей сборке запустите FoCCoopCampaign-1.0.9-Dev.exe. Штатный вход Steam.
-
-          В одиночной игре solo_preview показывает потенциальное содержимое пакета. Для проверки реальной доставки сравните host и guest_accepted по главе, epoch и seq. Успех отправки в локальный сокет не подтверждает доставку. Сборщик FoCLogs-Manager.exe сохраняет строки диагностики в game.log. Новые события пишутся локально, автоматической пересылки журналов нет. Для отключения подробной диагностики используется ptrace=0 в разделе [foc_coop] файла Binaries/foc_coop.ini. Подтверждения живой игры на нескольких ПК пока нет.
-
-          END
-          echo "Trace source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
-          echo >> notes.md
-          echo "### Предыдущая сборка Campaign Dev" >> notes.md
-          cat original.md >> notes.md
-          gh release upload "$tag" FoCCoopTrace-1.0.9-Dev.exe{,.sha256} --repo "$repo"
-          gh release edit "$tag" --repo "$repo" --notes-file notes.md
