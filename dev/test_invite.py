@@ -78,7 +78,10 @@ def test(root, tmp):
             fake = tmp/'foc_mock_steam'/'lobbies'/f'{wrong}.txt'
             fake.write_text(f'owner={host_id}\nmember={host_id}\nfoccoop={tag}\nmode={mode}\n', 'ascii')
             event(overlay,333,wrong)
-            wait(overlay,lambda s:s.get('state')=='incompatible lobby' and s.get('lobby')=='0')
+            # The two rejections have identical status. Wait for this attempt's
+            # completion after LeaveLobby, not the preceding status snapshot.
+            wait(overlay,lambda s:s.get('state')=='incompatible lobby' and s.get('lobby')=='0'
+                 and (overlay/'relay.log').read_text(errors='replace').count('state: incompatible lobby')>=i+1)
             assert f'member={guest_id+1}' not in fake.read_text()
         event(overlay,333,lobby)
         wait(overlay,lambda s:s.get('lobby')==lobby)

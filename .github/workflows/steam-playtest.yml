@@ -5,6 +5,7 @@ on:
     paths:
       - .github/workflows/steam-playtest.yml
       - dev/ci_playtest.py
+      - dev/test_invite.py
   workflow_dispatch:
 permissions:
   contents: read
