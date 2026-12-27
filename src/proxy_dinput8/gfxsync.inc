@@ -17,25 +17,37 @@ static void NetSpeedRaise(BYTE* o, MirrorProp& p, const char* what) {
     *v = kNetSpeed;
 }
 static void TickNetSpeed(const TickObjs& t) {
-    static DWORD last = 0; static unsigned cDrv = 0, cDrv2 = 0, cConn = 0;
-    if (!g_netSpeed || GetTickCount() - last < 5000) return;
-    last = GetTickCount();
-    // a full pass only while something can still change: the first 60 s of a map and when the player count changes
-    static char lastMap[96] = ""; static DWORD mapAt = 0; static int lastNpc = -1; char m[96]; MapName(t, m, sizeof(m));
-    if (strcmp(m, lastMap)) { strncpy_s(lastMap, m, _TRUNCATE); mapAt = GetTickCount(); }
-    if (GetTickCount() - mapAt > 60000 && t.npc == lastNpc) return;
-    lastNpc = t.npc;
-    if (!cDrv) { cDrv = ClassIdByName("TcpNetDriver"); cDrv2 = ClassIdByName("IpNetDriver"); cConn = ClassIdByName("TcpipConnection"); }
-    MirrorPropFind("NetDriver", "MaxClientRate", g_mpMaxClient);
-    MirrorPropFind("NetDriver", "MaxInternetClientRate", g_mpMaxInet);
-    MirrorPropFind("NetConnection", "CurrentNetSpeed", g_mpNetSpeed);
-    TArr* go = GObj();
-    for (int i = 0; i < go->Num; i++) {
-        BYTE* o = (BYTE*)go->Data[i]; if (!o) continue;
+    if (!g_netSpeed) return;
+    static DWORD last, mapAt;
+    static unsigned cDrv, cDrv2, cConn;
+    static int cursor,end,lastNpc=-1;
+    static char lastMap[96];
+    DWORD now=GetTickCount();
+    TArr* go=GObj();
+    if (!go || !go->Data) return;
+    if (!end) {
+        if (now-last<5000 && t.npc==lastNpc) return;
+        last=now;
+        char m[96]; MapName(t,m,sizeof(m));
+        if (strcmp(m,lastMap)) {strncpy_s(lastMap,m,_TRUNCATE); mapAt=now;}
+        if (now-mapAt>60000 && t.npc==lastNpc) return;
+        lastNpc=t.npc;
+        if (!cDrv) cDrv=ClassIdByName("TcpNetDriver");
+        if (!cDrv2) cDrv2=ClassIdByName("IpNetDriver");
+        if (!cConn) cConn=ClassIdByName("TcpipConnection");
+        MirrorPropFind("NetDriver","MaxClientRate",g_mpMaxClient);
+        MirrorPropFind("NetDriver","MaxInternetClientRate",g_mpMaxInet);
+        MirrorPropFind("NetConnection","CurrentNetSpeed",g_mpNetSpeed);
+        cursor=0; end=go->Num;
+    }
+    int budget=8192;
+    while (cursor<end && cursor<go->Num && budget-->0) {
+        BYTE* o=(BYTE*)go->Data[cursor++]; if(!o) continue;
         unsigned c = *(unsigned*)(o + 0x14) & 0x1fff;
         if (c && (c == cDrv || c == cDrv2)) { NetSpeedRaise(o, g_mpMaxClient, "MaxClientRate"); NetSpeedRaise(o, g_mpMaxInet, "MaxInternetClientRate"); }
         else if (c && c == cConn) NetSpeedRaise(o, g_mpNetSpeed, "CurrentNetSpeed");
     }
+    if (cursor>=end || cursor>=go->Num) end=0;
 }
 
 // ---------------------------------------------------------------- texsync
@@ -136,7 +148,7 @@ static void TexHostBatch(const TickObjs& t, const char* map, unsigned cls, bool 
     int budget = kTexScan;
     while (cursor < end && cursor < go->Num && budget-- > 0) {
         BYTE* o = (BYTE*)go->Data[cursor++];
-        if (!o || !IsObjFast(o) || (*(unsigned*)(o + 0x14) & 0x1fff) != cls ||
+        if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cls || !IsObjFast(o) ||
             !Rd(o + 0x7c, 0x10) || !TexIsForced(o)) continue;
         char nm[96], entry[112]; unsigned num = 0;
         if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
@@ -188,7 +200,7 @@ static void TexGuestBatch(const char* map, unsigned cls, bool reset, DWORD now) 
     int budget = kTexScan;
     while (g_texPending && cursor < end && cursor < go->Num && budget-- > 0) {
         BYTE* o = (BYTE*)go->Data[cursor++];
-        if (!o || !IsObjFast(o) || (*(unsigned*)(o + 0x14) & 0x1fff) != cls || !Rd(o + 0x7c, 0x10)) continue;
+        if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cls || !IsObjFast(o) || !Rd(o + 0x7c, 0x10)) continue;
         char nm[96]; unsigned num = 0;
         if (!ObjNameStr(o, nm, sizeof(nm), &num)) continue;
         int k = TexFind(nm, num, false, now);

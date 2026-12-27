@@ -50,13 +50,10 @@ static bool MirrorPropFind(const char* owner, const char* name, MirrorProp& p) {
     p.done = true;
     TArr* go = GObj();
     int bestOff = 0; unsigned bestMask = 0; bool bestOuter = false;
-    static signed char isProp[8192];   // per class id: a *Property class (cheap check before the name lookup)
-    for (int i = 0; i < go->Num; i++) {
-        BYTE* o = (BYTE*)go->Data[i];
-        if (!o) continue;
-        unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
-        if (!isProp[cid]) { char c[80] = ""; ClassNameOf(o, c, sizeof(c)); isProp[cid] = c[0] ? (strstr(c, "Property") ? 1 : -1) : 0; }
-        if (isProp[cid] != 1) continue;
+    const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
+    for (int i=0;i<go->Num;i++) {
+        BYTE* o=(BYTE*)go->Data[i];
+        if (!o || !NameCandidate(names,o,name,0)) continue;
         char nm[80]; unsigned num = 0;
         if (!ObjNameStr(o, nm, sizeof(nm), &num) || num != 0 || strcmp(nm, name)) continue;
         char cn[80] = ""; ClassNameOf(o, cn, sizeof(cn));

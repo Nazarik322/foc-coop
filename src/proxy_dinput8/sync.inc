@@ -200,9 +200,20 @@ static void ApplyObjective(BYTE* m, int cur) {
 // (id 1000 + host id).
 static BYTE* FindObjByLabel(const char* label) {
     TArr* go = GObj();
+    const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
+    char stem[96];strncpy_s(stem,label,_TRUNCATE);
+    unsigned number=0;
+    char* suffix=strrchr(stem,'_');
+    if(suffix && suffix[1]) {
+        char* end=nullptr;
+        unsigned long parsed=strtoul(suffix+1,&end,10);
+        if (!*end && parsed<16383) {number=parsed+1;*suffix=0;}
+    }
     for (int i = 0; i < go->Num; i++) {
-        BYTE* o = (BYTE*)go->Data[i];
+        BYTE* o=(BYTE*)go->Data[i];
         if (!o) continue;
+        if (!NameCandidate(names,o,stem,0,number) &&
+            (!number || !NameCandidate(names,o,label,0))) continue;
         char l[96]; ObjLabel(o, l, sizeof(l));
         if (!strcmp(l, label)) return o;
     }
@@ -224,9 +235,17 @@ static BYTE* FindInstanceOfClass(const char* cls, BYTE** clsObj) {
 // Replicate progress, never replay a pickup, camera input, switch or checkpoint.
 struct StoryActivity {
     int revision, counts[5];
-    DWORD focusAt;
+    DWORD focusAt, shieldAt;
+    bool scriptedShield(DWORD now) const {return shieldAt && now-shieldAt<8000;}
     bool focused(DWORD now) const {return focusAt && now-focusAt<4000;}
     void note(const char* cls) {
+        if (!strcmp(cls,"SeqAct_TnObjectiveMarker") || !strcmp(cls,"SeqAct_TnSetCurrentObjective")) {
+            if (revision<10000000) ++revision;
+        }
+        if (!strcmp(cls,"SeqAct_TogglePseudoGodMode")) {
+            shieldAt=GetTickCount();
+            Log("activity: scripted low-health guard armed");
+        }
         if (!strcmp(cls,"TnSeqAct_LookInversionTutorial")) focusAt=GetTickCount();
         const char* names[]={"SeqEvent_LOS","SeqEvent_PickupStatusChange","TnSeqEvent_Interact",
             "SeqEvent_Touch","SeqAct_SetActiveCheckpoint"};
@@ -248,14 +267,22 @@ static bool NewStorySnapshot(int epoch,int sequence,DWORD now) {
 }
 static int HostMarkers(BYTE* m, char* out, size_t n) {
     TArr* a = (TArr*)(m + 0x28); int k = 0;
-    if (a->Num < 0 || a->Num > 64) return -1;
+    if (a->Num<0 || a->Num>64 || a->Num>a->Max || (a->Num && !a->Data)) return -1;
     for (int i = 0; i < a->Num; i++) {
         BYTE* e = (BYTE*)a->Data + i * 0x1c;
         BYTE* base = *(BYTE**)(e + 0xc); BYTE* type = *(BYTE**)(e + 0x18);
-        if (!IsObjFast(base) || !IsObjFast(type)) return -1;
+        if (!IsObjFast(base) || !IsObjFast(type)) continue;
         char bl[96], tc[80]; ObjLabel(base, bl, sizeof(bl)); ClassNameOf(type, tc, sizeof(tc));
-        if (!strcmp(tc,"TnObjectiveMarkerTypeDownedAlly") || !strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign")) continue;   // teammate markers: each side has its own
-        int wrote = _snprintf_s(out + k, n - k, _TRUNCATE, "mk=%s,%s,%d\n", bl, tc, *(int*)(e + 0x10));
+        if (!strcmp(tc,"TnObjectiveMarkerTypeDownedAlly")) continue;
+        if (!strcmp(tc,"TnObjectiveMarkerTypeTransformerCampaign")) {
+            char ownerClass[96]={};
+            ClassNameOf(base,ownerClass,sizeof(ownerClass));
+            if (!ownerClass[0] || !strncmp(ownerClass,"TnPlayerPawn",12)) continue;
+        }
+        if (!bl[0] || strncmp(tc,"TnObjectiveMarkerType",21)) continue;
+        // The wire ID is local to this complete snapshot. Engine IDs need
+        // not fit our private 1000..1999 range and can be negative.
+        int wrote = _snprintf_s(out + k, n - k, _TRUNCATE, "mk=%s,%s,%d\n", bl, tc, i);
         if(wrote<=0) return -1;
         k+=wrote;
     }
@@ -278,38 +305,45 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
         if (w + L + 1 < sizeof(want)) { memcpy(want + w, p, L); w += L; want[w] = 0; }
     }
     TArr* a = (TArr*)(m + 0x28);
-    if (a->Num < 0 || a->Num > 64) return;
-    // owner 2026-10-20 (battery marker stayed on the guest after the host took it): the guest keeps only its own
-    // teammate markers; every other marker is the host's list. The guest's level adds markers of its own (pickups),
-    // so they are removed whenever they show up, not only when the host's list changes.
-    auto ownKeep = [](BYTE* e) { BYTE* type = *(BYTE**)(e + 0x18); char tc[80] = ""; if (IsObjFast(type)) ClassNameOf(type, tc, sizeof(tc)); return !strcmp(tc, "TnObjectiveMarkerTypeTransformerCampaign") || !strcmp(tc, "TnObjectiveMarkerTypeDownedAlly"); };
-    bool stray = false;
-    for (int i = 0; i < a->Num; i++) { BYTE* e = (BYTE*)a->Data + i * 0x1c; if (*(int*)(e + 0x10) < 1000 && !ownKeep(e)) stray = true; }
-    int present=0;
-    for(int i=0;i<a->Num;++i) {
+    if (a->Num<0 || a->Num>64 || a->Num>a->Max || (a->Max && !a->Data)) return;
+    // Keep native local objectives, teammate and revive markers. The old
+    // implementation erased them even when the host sent an empty list.
+    alignas(4) static BYTE tmp[64 * 0x1c];
+    int n=0,present=0;
+    for (int i=0;i<a->Num;i++) {
         BYTE* e=(BYTE*)a->Data+i*0x1c;
-        if (*(int*)(e+0x10)>=1000 && IsObjFast(*(BYTE**)(e+0xc)) && IsObjFast(*(BYTE**)(e+0x18))) ++present;
+        int id=*(int*)(e+0x10);
+        if(id>=1000 && id<2000) {
+            if(IsObjFast(*(BYTE**)(e+0xc)) && IsObjFast(*(BYTE**)(e+0x18))) ++present;
+        } else memcpy(tmp+0x1c*n++,e,0x1c);
     }
-    if (present==expected && !strcmp(want, applied)) {
-        // same host list: only drop the stray own markers in place (no object lookups: the guest's level re-adds them
-        // every tick, and resolving the host markers each time froze the guest at ~1 s per tick, 2026-10-20)
-        if (!stray) return;
-        int k = 0;
-        for (int i = 0; i < a->Num; i++) { BYTE* e = (BYTE*)a->Data + i * 0x1c; if (*(int*)(e + 0x10) < 1000 && !ownKeep(e)) continue; if (k != i) memcpy((BYTE*)a->Data + k * 0x1c, e, 0x1c); k++; }
-        static DWORD lastLog = 0; if (GetTickCount() - lastLog > 10000) { lastLog = GetTickCount(); Log("sync: markers -> dropped %d own non-teammate marker(s) again", a->Num - k); }
-        a->Num = k;
-        return;
+    // A native marker may temporarily hide a matching host marker. When its
+    // actor/class changes, re-evaluate even if the host snapshot is identical.
+    struct LocalKey {BYTE* actor; BYTE* cls;};
+    static LocalKey previous[64];
+    static int previousCount=-1;
+    LocalKey keys[64];
+    const int locals=n;
+    for(int i=0;i<locals;++i) {
+        BYTE* row=tmp+i*0x1c;
+        keys[i]={*(BYTE**)(row+0xc),*(BYTE**)(row+0x14)};
     }
+    if (present==expected && present+n==a->Num && !strcmp(want,applied) &&
+        previousCount==locals && !memcmp(previous,keys,sizeof(LocalKey)*locals)) return;
     retry=now;
-    static BYTE tmp[64 * 0x1c]; int n = 0, dropped = 0;
-    for (int i = 0; i < a->Num; i++) { BYTE* e = (BYTE*)a->Data + i * 0x1c; if (*(int*)(e + 0x10) < 1000) { if (ownKeep(e)) memcpy(tmp + 0x1c * n++, e, 0x1c); else dropped++; } }   // the guest's own teammate markers
-    int mirrored = 0;
+    int mirrored=0, pending=0;
     for (const char* p = strstr(want, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
         if (n>=64) return;
         char base[96] = "", cls[80] = ""; int id = 0;
         if (sscanf_s(p + 4, "%95[^,],%79[^,],%d", base, (unsigned)sizeof(base), cls, (unsigned)sizeof(cls), &id) != 3 || id<0 || id>=1000 || strncmp(cls,"TnObjectiveMarkerType",21)) return;
         BYTE* actor = FindObjByLabel(base); BYTE* clsObj = nullptr; BYTE* type = FindInstanceOfClass(cls, &clsObj);
-        if (!actor || !type || !clsObj) { Log("sync: marker %s (%s) not mirrored: actor %p type %p", base, cls, actor, type); return; }
+        if (!actor || !type || !clsObj) {++pending;continue;}
+        bool exists=false;
+        for(int i=0;i<n;++i) {
+            BYTE* row=tmp+i*0x1c;
+            if (*(BYTE**)(row+0xc)==actor && *(BYTE**)(row+0x14)==clsObj) {exists=true;break;}
+        }
+        if (exists) continue;
         BYTE* e = tmp + 0x1c * n++; memset(e, 0, 0x1c);
         *(BYTE**)(e + 0xc) = actor; *(int*)(e + 0x10) = 1000 + id; *(BYTE**)(e + 0x14) = clsObj; *(BYTE**)(e + 0x18) = type;
         mirrored++;
@@ -317,8 +351,17 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     if (n > a->Max) { void* d = GameRealloc(a->Data, n * 0x1c); if (!d) return; a->Data = (void**)d; a->Max = n; }
     if (n) memcpy(a->Data, tmp, n * 0x1c);
     a->Num = n;
-    retry=0; expected=mirrored; strcpy_s(applied,want);
-    Log("sync: markers -> %d mirrored from the host, %d in total, %d own non-teammate dropped", mirrored, n, dropped);
+    expected=pending?-1:mirrored;
+    if(!pending) {
+        retry=0; strcpy_s(applied,want);
+        previousCount=locals;
+        memcpy(previous,keys,sizeof(LocalKey)*locals);
+    }
+    static DWORD logged;
+    if(!pending || now-logged>5000) {
+        logged=now;
+        Log("sync: markers mirrored=%d pending=%d total=%d revision=%d",mirrored,pending,n,revision);
+    }
 }
 
 // `tpmarker [dist]` (foc_cmd.txt, either side, game thread): put the local pawn `dist` uu (default 300) short of the
@@ -396,7 +439,7 @@ static void SendReady(const TickObjs& t, const char* map, int epoch) {
         GetTickCount()-g_movieEnd<=2000 || GetTickCount()-last<250 || g_syncSock==INVALID_SOCKET) return;
     // A hint in the host snapshot alone is not proof of local travel.
     char localMap[96]={};
-    if (!PcMapName(t,localMap,sizeof(localMap)) || _stricmp(localMap,map)) { g_guestLoadedAt=0; return; }
+    if (_stricmp(guestWorldMap,map) && (!PcMapName(t,localMap,sizeof(localMap)) || _stricmp(localMap,map))) { g_guestLoadedAt=0; return; }
     // A paused host may not create pawns until after the intro. Require a replicated ID, not a pawn.
     int pid=-1;
     for (int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
@@ -412,7 +455,11 @@ static void SendReady(const TickObjs& t, const char* map, int epoch) {
     for (int i=0;i<g_syncNPeers;i++) if (GetTickCount()-g_syncPeers[i].seen<10000 &&
         o_sendto(g_syncSock,msg,n,0,(const sockaddr*)&g_syncPeers[i].addr,sizeof(sockaddr_in))==n) delivered=true;
     LeaveCriticalSection(&g_syncCs);
-    if (delivered) g_guestLoadedAt=last;
+    if (delivered) {
+        if (!g_guestLoadedAt || last-g_guestLoadedAt>=2000)
+            Log("sync: guest load confirmed epoch=%d pid=%d map=%s",epoch,pid,map);
+        g_guestLoadedAt=last;
+    }
 }
 
 // ---------------------------------------------------------------- Escalation: the second scoring rule (host)
@@ -673,30 +720,40 @@ static bool CallScript(BYTE* obj, const char* name, void* parms, int parmsCap) {
 // so that "off" brings the HUD back. Tested (cine3): guest cine=1 during the host's cutscene, HUD gone, back after.
 // Not done: hiding the guest's pawn. Actor.SetHidden / TnPawn.SetHidden have no Function objects either, and writing
 // Actor.bHidden (+0x84 bit 4) does not change what is drawn (the components are not updated).
+static bool StoryGuestCine(BYTE* pc,int* cine);
 static void TickCinematic(const TickObjs& t) {
-    static int last = -1; static int lastRemotes = 0;
-    if (!g_cineSync || t.ngame < 1) { last = -1; return; }
-    BYTE* host = nullptr; int remotes = 0;
-    for (int a = 0; a < t.npc; a++) { if (IsLocalPC(t.pc[a])) host = t.pc[a]; else remotes++; }
-    if (!host || !remotes) { last = -1; return; }
-    int cine = (*(unsigned*)(host + 0x360) & 0x20000) ? 1 : 0;
-    if (cine == last && remotes == lastRemotes) return;
-    if (last < 0 && !cine) { last = 0; lastRemotes = remotes; return; }   // start of the map, nothing to undo
-    last = cine; lastRemotes = remotes;
-    for (int a = 0; a < t.npc; a++) {
-        BYTE* pc = t.pc[a]; if (IsLocalPC(pc) || !IsObjFast(pc)) continue;
-        DWORD parms[16] = {(DWORD)cine, 1, 1, 1, 1, 0};   // affects flags stay 1, else "off" leaves the HUD hidden
-        bool ok = CallScript(pc, "ClientSetCinematicMode", parms, sizeof(parms));
-        char pn[96]; ObjLabel(pc, pn, sizeof(pn));
-        Log("cinesync: host cinematic mode %s -> %s.ClientSetCinematicMode(%d) %s", cine ? "on" : "off", pn, cine, ok ? "ok" : "failed");
+    // Delivery and controller lifetime are independent for each guest.
+    struct Delivery { BYTE* pc; int desired, attempts; DWORD last; bool done; };
+    static Delivery clients[16];
+    static BYTE* world;
+    BYTE* active=t.ngame && g_cineSync ? t.game[0] : nullptr;
+    if (active!=world) { memset(clients,0,sizeof(clients)); world=active; }
+    if (!active) return;
+    BYTE* host=nullptr;
+    for(int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) host=t.pc[i];
+    for(auto& d:clients) if (d.pc && !InList(d.pc,t.pc,t.npc)) d={};
+    if (!host) return;
+    int cine=(*(unsigned*)(host+0x360)&0x20000)!=0;
+    DWORD now=GetTickCount();
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
+        Delivery* slot=nullptr;
+        for(auto& d:clients) if(d.pc==pc) slot=&d;
+        if(!slot) for(auto& d:clients) if(!d.pc) {slot=&d;d={pc,0,0,now,true};break;}
+        if(!slot) continue;
+        if(slot->desired!=cine) *slot={pc,cine,0,0,false};
+        if(slot->attempts>=4 || (slot->attempts && now-slot->last<900)) continue;
+        if(slot->done) {
+            int reported;
+            if(!slot->attempts || now-slot->last>6500 || !StoryGuestCine(pc,&reported) || reported==cine) continue;
+        }
+        DWORD parms[16]={(DWORD)cine,1,1,1,1};
+        slot->last=now; ++slot->attempts;
+        slot->done=CallScript(pc,"ClientSetCinematicMode",parms,sizeof(parms));
+        Log("cinesync: target=%d mode=%d attempt=%d ok=%d",i,cine,slot->attempts,(int)slot->done);
     }
 }
-
-// ---------------------------------------------------------------- player names
-// Each game takes the player name from its own profile ("Default" when Demonware is offline), so both players could
-// show the same name. Once the local pawn exists, the local controller runs `SetName <name>` (PlayerController exec ->
-// ServerChangeName, so the host's copy is renamed too) through UObject::ScriptConsoleExec (ghidra 0xbf1f70). Name: the
-// ?Name= option of our URL (the guest's join URL carries the Steam name), else the Steam name from relay.status.
 static char g_relayPersona[64] = "";   // the player's Steam name (relay.status persona=, read by overlay.inc)
 typedef BOOL(__fastcall* PFN_SCE)(void* self, void* edx, const wchar_t* str, void* ar, void* executor);
 static void* g_sceOut[2];   // an FOutputDevice whose vtable entries do nothing (set up in TickNames)
@@ -799,7 +856,6 @@ static void TickSync(const TickObjs& t) {
     EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); receivedAt=g_syncRxAt; LeaveCriticalSection(&g_syncCs);
     if (!snap[0] || now-receivedAt>=2000) { g_guestLoadedAt=0; return; }
     char hmap[96]; SyncGetStr(snap + sizeof(kSyncMagic) - 2, "map", hmap, sizeof(hmap));
-    if (hmap[0] && t.ngame == 0) { strncpy_s(g_hostMapHint, hmap, _TRUNCATE); g_hostMapAt = GetTickCount(); }   // client: the host's map is ours (MapName)
     if (_stricmp(hmap, map) != 0) { g_guestLoadedAt=0; return; }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);

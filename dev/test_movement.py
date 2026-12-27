@@ -27,7 +27,7 @@ static bool IsLocalPC(BYTE* p){return p==objects[0];}
 static BYTE* PawnOf(BYTE* p){return objects[IsLocalPC(p)?2:3];}
 static int PriPlayerId(BYTE* p){return IsLocalPC(p)?1:2;}
 static float* LocOf(BYTE* p){return (float*)(p+0xe4);}
-static bool InList(BYTE* p,BYTE** list,int n){while(n--)if(list[n]==p)return true;return false;}
+static bool InList(BYTE* p,BYTE* const* list,int n){while(n--)if(list[n]==p)return true;return false;}
 static void Log(const char*,...){}
 static bool SceneScripted(BYTE* p){return p[0x360]!=0;}
 static bool TpNativeSetLocation(BYTE* p,float* dest){
@@ -54,9 +54,11 @@ int main(){
     assert(moves>0 && corrections==0 && g[2]==-71500);
     assert(*(float*)(guest+0x134)==0);
     blocked=false;
+    // Reproduce the long fall with desync=-1: no more position reports.
+    g_gp[0].at=0;
     // Stop injecting falls as soon as the engine accepts a landing.
     for(int i=0;i<5 && corrections==0;++i){
-        clockMs+=200;h[0]+=60;g[2]-=150;g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
+        clockMs+=200;h[0]+=60;g[2]-=150;
         TpSample(g_to);TickRescue(g_to);
     }
     assert(corrections==1 && fabs(g[2]-h[2])<100);
@@ -76,6 +78,7 @@ int main(){
     assert(corrections==2 && moves==before && g[2]<-63000);
     for(int i=0;i<40;++i){clockMs+=200;h[0]+=60;TpSample(g_to);}
     assert(!TpGuestNear(host,guest,nullptr,"stale"));
+    assert(!TpGuestNear(host,guest,nullptr,"rescue"));
     g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
     g_gp[0].cine=1;assert(!TpGuestNear(host,guest,nullptr,"movie"));g_gp[0].cine=0;
     guest[8]=1;assert(!TpGuestNear(host,guest,nullptr,"downed"));guest[8]=0;
@@ -89,6 +92,15 @@ int main(){
     h[2]=std::numeric_limits<float>::quiet_NaN();
     assert(!Movement::Valid(h));
     g_to.ngame=0;TpSample(g_to);assert(!TpFind(guest));
+    // Guest is the activator. Host waits until the guest's position is fresh.
+    g_to.ngame=1;h[0]=0;g[0]=800;h[2]=g[2]=100;
+    for(int i=0;i<12;i++){clockMs+=200;g[0]+=60;TpSample(g_to);}
+    TpPrefer(g_to.pc[1]);TpStreamGuard("SeqAct_ChangeCollision");
+    for(int i=0;i<4;i++){clockMs+=200;TpSample(g_to);}
+    TickRally(g_to);assert(h[0]==0 && g[0]==1520);
+    clockMs+=400;TpSample(g_to);
+    g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
+    TickRally(g_to);assert(h[0]>=500 && g[0]==1520);
     DeleteCriticalSection(&g_gpCs);
     puts("PASS movement: refused landing, deep fall, cooldown, PID, stale reports, correction, trail, travel");
 }

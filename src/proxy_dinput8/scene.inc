@@ -57,6 +57,12 @@ static void SceneNoteOp(const TickObjs& t, BYTE* op, const char* cls) {
         if (InterlockedIncrement(&nu) <= 40) { char on[96]; ObjLabel(op, on, sizeof(on)); char in[96] = "none"; if (IsObjFast(inst)) ObjLabel(inst, in, sizeof(in)); Log("scene: event %s (%s) instigator %s - not a player", on, cls, in); }
         return;
     }
+    if (!strcmp(cls,"TnSeqEvent_Interact")) {
+        TpPrefer(pc);
+        TpStreamGuard("interaction");
+    }
+    // Ambient touches must not steal a panel activation from a guest.
+    if (rallyLeader && pc!=rallyLeader && GetTickCount()-rallyLeaderAt<5000) return;
     g_sceneActPc = pc; g_sceneActAt = GetTickCount();
     char on[96]; ObjLabel(op, on, sizeof(on)); char pn[64]; ObjLabel(pc, pn, sizeof(pn));
     _snprintf_s(g_sceneActWhy, _TRUNCATE, "%s by %s", on, pn);
@@ -120,15 +126,18 @@ static void TickProtect(const TickObjs& t) {
     if (g_spGod.off <= 0 || !g_spGod.mask) return;
     BYTE* scripted = nullptr; for (int i = 0; i < t.npc; i++) if (PawnOf(t.pc[i]) && SceneScripted(t.pc[i])) scripted = t.pc[i];
     for (int i = 0; i < t.npc; i++) {
-        BYTE* pc = t.pc[i]; BYTE* p = PawnOf(pc); if (!p || !Rd(pc + g_spGod.off, 4)) continue;
-        bool downed = PawnDowned(p) && !g_allDown;
-        bool shield = scripted && pc != scripted && !SceneScripted(pc);
-        bool want = downed || shield;
+        BYTE* pc=t.pc[i]; if(!IsObjFast(pc) || !Rd(pc+g_spGod.off,4)) continue;
+        BYTE* p=PawnOf(pc);
+        bool downed = p && PawnDowned(p) && !g_allDown;
+        bool shield = p && scripted && pc != scripted && !SceneScripted(pc);
+        bool protectGuest = p && !IsLocalPC(pc) && !g_allDown && storyActivity.scriptedShield(GetTickCount());
+        bool want = downed || shield || protectGuest;
         unsigned* w = (unsigned*)(pc + g_spGod.off);
         int k = -1; for (int j = 0; j < ngod; j++) if (godPc[j] == pc) k = j;
         if (want && k < 0) {
             if (*w & g_spGod.mask) continue;   // god mode from elsewhere (cheat): not ours
-            *w |= g_spGod.mask; if (ngod < 8) godPc[ngod++] = pc;
+            if (ngod>=8) continue;
+            *w |= g_spGod.mask; godPc[ngod++] = pc;
             char pn[64]; ObjLabel(pc, pn, sizeof(pn)); Log("protect: %s invulnerable (%s)", pn, downed ? "downed, waiting for a revive" : "another player's scripted moment");
         } else if (!want && k >= 0) {
             *w &= ~g_spGod.mask; godPc[k] = godPc[--ngod];
@@ -206,7 +215,10 @@ static void TickScene(const TickObjs& t) {
     if (endAt && (LONG)(now - endAt) >= 0 && !cine) {
         endAt = 0;
         bool alive = false; for (int i = 0; i < t.npc; i++) if (t.pc[i] == sceneAct) alive = true;
-        if (sceneAct && alive && IsLocalPC(sceneAct)) SceneGather(t,sceneAct,"after the cutscene");
+        if (sceneAct && alive && IsObjFast(sceneAct) && TpCanAnchor(PawnOf(sceneAct))) {
+            TpPrefer(sceneAct);
+            SceneGather(t,sceneAct,"after the cutscene");
+        }
         TpStreamGuard("scene end");
         sceneAct = nullptr;
     }
@@ -405,7 +417,8 @@ static void TickCineHide(const TickObjs& t) {
     static MirrorProp hid = {}, reat = {};
     MirrorPropFind("PrimitiveComponent", "HiddenGame", hid); MirrorPropFind("ActorComponent", "bNeedsReattach", reat);
     if (hid.off <= 0 || !hid.mask) return;
-    static BYTE* hidden[256]; static int nh = 0;
+    struct HiddenPart { BYTE* mesh; BYTE* owner; unsigned name,cls; };
+    static HiddenPart hidden[256]; static int nh=0;
     BYTE* lpc = nullptr; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) lpc = t.pc[i];
     bool guest = t.ngame == 0;   // the host's own pawn is the real scene actor; only guests hide copies
     bool cine = guest && lpc && StoryMapNow(t) && (*(unsigned*)(lpc + 0x360) & 0x20000);
@@ -413,19 +426,24 @@ static void TickCineHide(const TickObjs& t) {
         unsigned c1 = ClassIdByName("SkeletalMeshComponent"), c2 = ClassIdByName("StaticMeshComponent");
         TArr* go = GObj(); int added = 0;
         for (int i = 0; i < go->Num && nh < 256; i++) {
-            BYTE* o = (BYTE*)go->Data[i]; if (!o) continue; unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff; if (cid != c1 && cid != c2) continue;
+            BYTE* o = (BYTE*)go->Data[i]; if (!o) continue; unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
+            if (!cid || (cid!=c1 && cid!=c2)) continue;
             BYTE* ow = *(BYTE**)(o + 0x3c); if (!IsObjFast(ow)) continue;   // own pawn too: the guest's matinee does not pose it right either (black chest)
-            char oc[64] = ""; ClassNameOf(ow, oc, sizeof(oc)); if (!strstr(oc, "TnPlayerPawn")) continue;
+            if (KindOf(ow)!=K_PAWN) continue;
             unsigned* w = (unsigned*)(o + hid.off); if (*w & hid.mask) continue;
             *w |= hid.mask; if (reat.off > 0 && reat.mask) *(unsigned*)(o + reat.off) |= reat.mask;
-            hidden[nh++] = o; added++;
+            hidden[nh++] = {o,ow,*(unsigned*)(o+4),cid}; added++;
         }
         if (added) Log("cinehide: scene - %d mesh(es) of player pawns hidden on this guest", added);
         g_cineHideOn = true;
     } else if (g_cineHideOn) {
         int shown = 0;
         for (int i = 0; i < nh; i++) {
-            BYTE* o = hidden[i]; if (!IsObjFast(o)) continue;
+            const HiddenPart& part=hidden[i];
+            BYTE* o=part.mesh;
+            if (!IsObjFast(o) || (*(unsigned*)(o+0x14)&0x1fff)!=part.cls ||
+                *(unsigned*)(o+4)!=part.name || *(BYTE**)(o+0x3c)!=part.owner ||
+                !IsObjFast(part.owner) || KindOf(part.owner)!=K_PAWN) continue;
             *(unsigned*)(o + hid.off) &= ~hid.mask; if (reat.off > 0 && reat.mask) *(unsigned*)(o + reat.off) |= reat.mask; shown++;
         }
         Log("cinehide: scene over - %d mesh(es) shown again", shown);

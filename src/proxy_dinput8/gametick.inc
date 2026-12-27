@@ -217,8 +217,9 @@ static void TickHostFirst(const TickObjs& t) {
 #include "movement.h"
 static void TpSample(const TickObjs& t);
 static bool TpStable(BYTE* p);
-static const int kRescueFallSec = 7;
+static const int kRescueFallSec = 3;
 static const float kRescueDropPerSec = 400.0f;
+static bool TpCanAnchor(BYTE* pawn);
 static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* why);   // tp.inc
 static bool TpAnyCinematic();                                                          // tp.inc
 static void TickTpFollow(const TickObjs& t);
@@ -247,13 +248,16 @@ static void TickRescue(const TickObjs& t) {
         float z = LocOf(pawns[a])[2]; fticks[k] = (fz[k] - z > kRescueDropPerSec) ? fticks[k] + 1 : 0; fz[k] = z;
     }
     // anchor: the highest pawn that is not falling
-    int anc = -1;
-    for (int a = 0; a < np; a++) if (kOf[a] >= 0 && fticks[kOf[a]] == 0 && TpStable(pawns[a]) && (anc < 0 || LocOf(pawns[a])[2] > LocOf(pawns[anc])[2])) anc = a;
+    int anc = -1; // require an eligible anchor
+    for (int a = 0; a < np; a++) if (kOf[a] >= 0 && fticks[kOf[a]] == 0 && TpCanAnchor(pawns[a]) && (anc < 0 || LocOf(pawns[a])[2] > LocOf(pawns[anc])[2])) anc = a;
     if (anc < 0) return;   // everybody falls: death and the checkpoint restart handle it
     float* ref = LocOf(pawns[anc]);
     for (int a = 0; a < np; a++) {
         int k = kOf[a];
-        if (a == anc || k < 0 || fticks[k] < kRescueFallSec) continue;
+        if (a==anc || k<0) continue;
+        // Two successive steep drops relative to a stable teammate are
+        // enough for a void fall. A single scripted jump never qualifies.
+        if (fticks[k]<kRescueFallSec && !(fticks[k]>=2 && ref[2]-LocOf(pawns[a])[2]>4000.f)) continue;
         float* loc = LocOf(pawns[a]);
         if (ref[2] - loc[2] < 1500.0f) continue;
         static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 20) Log("rescue: pawn %p fell %d s to z=%.0f, moving next to %p (%.0f,%.0f,%.0f)", pawns[a], fticks[k], loc[2], pawns[anc], ref[0], ref[1], ref[2]);
@@ -367,13 +371,32 @@ static void NoteTravel(const char* cmd) {   // "open <map>?..." / "start <map>..
     strncpy_s(g_pendingMap, m, _TRUNCATE); g_pendingOldGame = g_to.ngame ? g_to.game[0] : nullptr; g_pendingAt = GetTickCount();
     Log("tick: travel to %s noted", m);
 }
-static char g_hostMapHint[96] = ""; static DWORD g_hostMapAt = 0;   // client: map= of the host's sync snapshots (sync.inc)
-static bool KnownMapName(const TickObjs& t, char* out, size_t n) {
-    // a client connected to a host: the host's map, while its snapshots arrive and our controller is not a front end one
-    if (t.ngame == 0 && g_hostMapHint[0] && GetTickCount() - g_hostMapAt < 5000) {
-        bool frontEnd = false; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) { char cn[64] = ""; ClassNameOf(t.pc[a], cn, sizeof(cn)); if (strstr(cn, "FrontEnd")) frontEnd = true; }
-        if (!frontEnd) { strncpy_s(out, n, g_hostMapHint, _TRUNCATE); return true; }
+// A streamed FrontEnd package is not evidence that the campaign ended.
+// Resolve once per tick, independent of TickSync (which runs only on story maps).
+static const char* GuestMissionMap();
+static char guestWorldMap[96];
+static void ResolveGuestWorld(const TickObjs& t) {
+    guestWorldMap[0]=0;
+    const char* mission=GuestMissionMap();
+    if (!mission || t.ngame || g_urlOff<0) return;
+    bool campaign=false;
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if (!IsObjFast(pc) || !IsLocalPC(pc)) continue;
+        char cls[80]={}; ClassNameOf(pc,cls,sizeof(cls));
+        if (strstr(cls,"FrontEnd") || strstr(cls,"Lobby")) return;
+        if (strstr(cls,"ControllerCampaign") && IsObjFast(*(BYTE**)(pc+0x1d4))) campaign=true;
     }
+    if (!campaign) return;
+    for (int i=0;i<t.nuworld;i++) {
+        BYTE* world=t.uworld[i];
+        if(!IsObjFast(world) || !Rd(world,0x800) || !WideIs(world+g_urlOff,L"unreal")) continue;
+        char name[96]={}; FStrAscii(world+g_urlOff+0x1c,name,sizeof(name));
+        if (!_stricmp(name,mission)) {strcpy_s(guestWorldMap,name);return;}
+    }
+}
+static bool KnownMapName(const TickObjs& t, char* out, size_t n) {
+    if (!t.ngame && guestWorldMap[0]) {strncpy_s(out,n,guestWorldMap,_TRUNCATE);return true;}
     BYTE* game = t.ngame ? t.game[0] : nullptr;
     if (g_pendingMap[0] && game && game != g_pendingOldGame) {
         strncpy_s(g_knownMap, g_pendingMap, _TRUNCATE); g_knownGame = game; g_pendingMap[0] = 0;
@@ -1150,21 +1173,33 @@ static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickO
 // ---------------------------------------------------------------- the tick
 static void TickSync(const TickObjs& t);   // sync.inc
 static void TickWaitGuest(const TickObjs& t);  // sync.inc
+static bool StoryCoopRunning();
+static void TickGfxDiag(const TickObjs& t);
 static void GameTick() {
     TArr* go = GObj();
     if (go->Num < 1000 || !go->Data) return;
     TickObjs t = {};
     TickCollect(go, t);
     g_to = t;
-    TpSample(t);
+    ResolveGuestWorld(t);
     g_playerCount = t.npc;
     // Keep menu/relay state current, but never run campaign player or spawn
     // modifications in the front end, Multiplayer or Escalation.
-    if (!StoryMapNow(t)) {
-        TimedPart("TickLobby", TickLobby, t);
-        TickWaitGuest(t);  // clears the previous map's readiness state
+    TimedPart("TickLobby", TickLobby, t);
+    bool story=StoryMapNow(t);
+    if (!story || !StoryCoopRunning()) {
+        TickWaitGuest(t);
+        if (story) {
+            // Solo travel and unmodified Campaign do not need script mirroring,
+            // pawn repair, texture forcing, or a full co-op object census.
+            TickGfxDiag(t);
+            static DWORD lastSolo=0;
+            DWORD now=GetTickCount();
+            if (now-lastSolo>=3000) { lastSolo=now; WriteState(t); }
+        }
         return;
     }
+    TpSample(t);
     TickMaxPlayers(t);
     if (t.ngame > 0) {   // host only: on a client the old front-end controller lingers during travel, and sharing its
         TickCtrlShare(t); // objects into the new controller / reordering the list dropped the guest (2a, 2026-10-19)
@@ -1180,7 +1215,6 @@ static void GameTick() {
     TimedPart("TickTraceAll", TickTraceAll, t);
     TimedPart("TickGfxSync", TickGfxSync, t);
     TimedPart("TickKMirror", TickKMirror, t);
-    TimedPart("TickLobby", TickLobby, t);
     TickPossessFix(t);
     TickPeFind(go);
     TickSpawnTrace(t);

@@ -16,9 +16,11 @@ BYTE obj[13][1024]={};
 bool loaded=false;
 void Log(const char*,...){}
 bool IsObjFast(BYTE* p){return p!=nullptr;}
-BYTE* FindObjByLabel(const char*){return loaded?obj[2]:nullptr;}
+BYTE* FindObjByLabel(const char* s){return loaded || !strcmp(s,"Door_2")?obj[2]:nullptr;}
 BYTE* FindInstanceOfClass(const char*,BYTE** cls){*cls=obj[3];return obj[4];}
-void ClassNameOf(BYTE*,char* s,size_t n){strcpy_s(s,n,"TnObjectiveMarkerTypeGoal");}
+const char* markerType="TnObjectiveMarkerTypeGoal";
+const char* ownerType="TnPanel";
+void ClassNameOf(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[2]?ownerType:markerType);}
 void ObjLabel(BYTE*,char* s,size_t n){strcpy_s(s,n,"Door_1");}
 void* GameRealloc(void*,int){assert(false);return nullptr;}
 struct TickObjs {int ngame,npc; BYTE* pc[4];};
@@ -36,7 +38,13 @@ bool MirrorSetView(BYTE* pc,BYTE* target,const char*){
 int main(){
     for(auto c:{"SeqEvent_LOS","SeqEvent_PickupStatusChange","TnSeqEvent_Interact","SeqEvent_Touch","SeqAct_SetActiveCheckpoint","TnSeqAct_AiUseInteract","SeqAct_SetWeaponAmmo"})storyActivity.note(c);
     assert(storyActivity.revision==5 && storyActivity.focused(4099) && !storyActivity.focused(4100));
+    storyActivity.note("SeqAct_TnObjectiveMarker");
+    storyActivity.note("SeqAct_TnSetCurrentObjective");
+    assert(storyActivity.revision==7);
     for(int count:storyActivity.counts)assert(count==1);
+    assert(!storyActivity.scriptedShield(100));
+    storyActivity.note("SeqAct_TogglePseudoGodMode");
+    assert(storyActivity.scriptedShield(8099) && !storyActivity.scriptedShield(8100));
     assert(NewStorySnapshot(22,4,10)&&!NewStorySnapshot(22,4,11)&&!NewStorySnapshot(22,3,12));
     assert(NewStorySnapshot(23,1,13)&&!NewStorySnapshot(22,5,14));
     TArr* a=(TArr*)(obj[0]+0x28);a->Max=4;a->Data=(void**)obj[1];
@@ -45,7 +53,24 @@ int main(){
     loaded=true;clockMs+=800;ApplyMarkers(obj[0],text,22,1);assert(a->Num==1);
     a->Num=0;ApplyMarkers(obj[0],text,22,1);assert(a->Num==1);
     char out[200]; assert(HostMarkers(obj[0],out,5)<0);
+    markerType="TnObjectiveMarkerTypeTransformerCampaign";
+    assert(HostMarkers(obj[0],out,sizeof(out))>0);
+    ownerType="TnPlayerPawnCampaign";assert(HostMarkers(obj[0],out,sizeof(out))==0);
+    markerType="TnObjectiveMarkerTypeDownedAlly";assert(HostMarkers(obj[0],out,sizeof(out))==0);
+    markerType="TnObjectiveMarkerTypeGoal";
+    *(int*)(obj[1]+0x10)=17;
+    ApplyMarkers(obj[0],text,22,1);assert(a->Num==1 && *(int*)(obj[1]+0x10)==17);
+    *(BYTE**)(obj[1]+0xc)=obj[12];
+    ApplyMarkers(obj[0],text,22,1);assert(a->Num==2);
+    a->Num=0;
+    ApplyMarkers(obj[0],text,22,1);assert(a->Num==1 && *(int*)(obj[1]+0x10)==1005);
     ApplyMarkers(obj[0],"\nmkdone=1\n",22,2);assert(a->Num==0);
+    loaded=false;
+    a->Num=1;memset(a->Data,0,0x1c);
+    *(int*)(obj[1]+0x10)=17;
+    ApplyMarkers(obj[0],"\nmk=Door_1,TnObjectiveMarkerTypeGoal,5\nmk=Door_2,TnObjectiveMarkerTypeGoal,6\n",22,3);
+    assert(a->Num==2 && *(int*)(obj[1]+0x10)==17);
+    ApplyMarkers(obj[0],"\nmkdone=1\n",22,4);assert(a->Num==1);
     TickObjs t={1,2,{obj[5],obj[6],obj[7],obj[8]}};
     TickCamView(t);assert(!views);
     *(DWORD*)(obj[5]+0x360)=0x20000;*(BYTE**)(obj[5]+0x378)=obj[9];

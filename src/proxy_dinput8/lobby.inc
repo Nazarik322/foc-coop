@@ -92,6 +92,14 @@ static void LobbyLeave() {
 }
 
 // ---------------------------------------------------------------- per tick
+static const char* GuestMissionMap() {
+    if (g_lobbyRole!=2 || !g_relayLobby || !StoryRelayLive()) return nullptr;
+    const char* sep=strchr(g_relayGo,'|');
+    return sep && sep[1]=='L' && sep[2]>='0' && sep[2]<='9' ? sep+1 : nullptr;
+}
+static bool StoryCoopRunning() {
+    return (g_lobbyRole==1 && storyPlayLobby) || (g_lobbyRole==2 && g_relayGo[0]);
+}
 static void TickWindowSlot();
 static void TickPartyUI(const TickObjs& t);
 static void TickLobby(const TickObjs& t) {

@@ -170,7 +170,7 @@ static HANDLE WINAPI h_CMA(LPSECURITY_ATTRIBUTES a, BOOL b, LPCSTR name) {
         Log("CreateMutexA '%s' -> '%s'", name, n2);
         return o_CMA(a, b, n2);
     }
-    Log("CreateMutexA '%s'", name ? name : "(null)");
+    if (name && g_trace) Log("CreateMutexA (named)");
     return o_CMA(a, b, name);
 }
 
@@ -181,9 +181,7 @@ static HANDLE WINAPI h_CMW(LPSECURITY_ATTRIBUTES a, BOOL b, LPCWSTR name) {
         Log("CreateMutexW '%ls' -> '%ls'", name, n2);
         return o_CMW(a, b, n2);
     }
-    char nb[256] = "(null)";
-    if (name) WideCharToMultiByte(CP_UTF8, 0, name, -1, nb, sizeof(nb), nullptr, nullptr);
-    Log("CreateMutexW '%s'", nb);
+    if (name && g_trace) Log("CreateMutexW (named)");
     return o_CMW(a, b, name);
 }
 
@@ -228,7 +226,7 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.8 Dev"
+#define FOC_VERSION "1.0.9 Dev"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }
@@ -244,7 +242,7 @@ static int WSAAPI h_sendto(SOCKET s, const char* buf, int len, int flags, const 
     if (r>0 && to && tolen>=sizeof(sockaddr_in) && to->sa_family==AF_INET &&
         ((const sockaddr_in*)to)->sin_addr.s_addr==htonl(INADDR_LOOPBACK)) SyncNoteOut(s);
     if (g_traceLen && len == g_traceLen) { static volatile LONG nTr = 0; if (InterlockedIncrement(&nTr) <= 3) LogCallers("sendto len match"); }
-    if (InterlockedIncrement(&g_netLines) < 4000) {
+    if (InterlockedIncrement(&g_netLines) <= 16) {
         Log("NET sendto sock=%u len=%d ret=%d", (unsigned)s,len,r);
     }
     return r;
@@ -275,7 +273,7 @@ static int WSAAPI h_recvfrom(SOCKET s, char* buf, int len, int flags, sockaddr* 
     } else {
         InterlockedIncrement(&g_recvfromOk);
     }
-    if (r > 0 && InterlockedIncrement(&g_netLines) < 4000) {
+    if (r > 0 && InterlockedIncrement(&g_netLines) <= 16) {
         Log("NET recvfrom sock=%u len=%d", (unsigned)s,r);
     }
     return r;
@@ -356,7 +354,7 @@ static int WSAAPI h_closesocket(SOCKET s) {
 
 static int WSAAPI h_recv(SOCKET s, char* buf, int len, int flags) {
     int r = o_recv(s, buf, len, flags);
-    if (r > 0 && InterlockedIncrement(&g_netLines) < 4000) {
+    if (r > 0 && InterlockedIncrement(&g_netLines) <= 16) {
         Log("NET recv sock=%u len=%d", (unsigned)s,r);
     }
     return r;
@@ -373,7 +371,7 @@ static int WSAAPI h_connect(SOCKET s, const sockaddr* a, int len) {
 
 static int WSAAPI h_send(SOCKET s, const char* buf, int len, int flags) {
     int r = o_send(s, buf, len, flags);
-    if (InterlockedIncrement(&g_netLines) < 4000) {
+    if (InterlockedIncrement(&g_netLines) <= 16) {
         Log("NET send sock=%u len=%d ret=%d", (unsigned)s, len,r);
     }
     return r;
@@ -712,11 +710,31 @@ static bool ObjNameStr(BYTE* obj, char* out, size_t n, unsigned* number = nullpt
 
 // Instance class id of the class called `name`: the class object (class id 3 = 'Class', name number 0) keeps its own
 // id at +0x84, and its instances carry that id + 1 at +0x14.
+// Read-only rejection filter for live GObjects. A positive hit still goes
+// through the usual object, class, number and full name checks. Do not retain
+// pointers to GNames entries across ticks or through a streaming transition.
+static bool NameCandidate(const TArr* names, const BYTE* obj, const char* wanted, unsigned cid, unsigned number=0) {
+    __try {
+        if (cid && (*(const unsigned*)(obj+0x14)&0x1fff)!=cid) return false;
+        unsigned packed=*(const unsigned*)(obj+4);
+        int index=(int)(packed>>14);
+        if ((packed&0x3fff)!=number || !names->Data || index>=names->Num) return false;
+        const char* e=(const char*)names->Data[index];
+        if (!e) return false;
+        for (int i=0;i<80;i++) {
+            if (e[8+i]!=wanted[i]) return false;
+            if (!wanted[i]) return true;
+        }
+    } __except(EXCEPTION_EXECUTE_HANDLER) { return false; }
+    return false;
+}
+
 static unsigned ClassIdByName(const char* name) {
+    const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
     TArr* go = (TArr*)((BYTE*)GetModuleHandleW(nullptr) + kGObjRva);
     for (int i = 0; i < go->Num; i++) {
         BYTE* obj = (BYTE*)go->Data[i];
-        if (!obj || !Rd(obj, 0x88) || (*(unsigned*)(obj + 0x14) & 0x1fff) != 3) continue;
+        if (!obj || !NameCandidate(names,obj,name,3) || !Rd(obj, 0x88) || (*(unsigned*)(obj + 0x14) & 0x1fff) != 3) continue;
         char nm[80]; unsigned num = 0;
         if (!ObjNameStr(obj, nm, sizeof(nm), &num) || num != 0 || strcmp(nm, name) != 0) continue;
         unsigned own = *(unsigned*)(obj + 0x84);

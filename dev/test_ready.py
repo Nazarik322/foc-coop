@@ -14,6 +14,7 @@ static CRITICAL_SECTION g_syncCs;
 static int expected=2, launch=2, g_waitGuestSec=60, aborts=0;
 static int StoryLaunchGuestCount(){return launch;}
 static void QueueCommand(const char* c){assert(!strcmp(c,"disconnect"));++aborts;}
+static char guestWorldMap[96];
 static char level[96]="L01_Test";
 static bool movie=false, spawned=true;
 static BYTE objects[6][1024];

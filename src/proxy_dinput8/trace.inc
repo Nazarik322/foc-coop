@@ -92,8 +92,15 @@ static void TickKismetLog(const TickObjs& t) {
         if (c == cnt[k]) continue;
         int was = cnt[k]; cnt[k] = c;
         if (c < was) continue;
-        char cn[96] = "", on[96] = ""; ClassNameOf(o, cn, sizeof(cn)); ObjLabel(o, on, sizeof(on));
-        static volatile LONG nl = 0; if (g_ptrace && InterlockedIncrement(&nl) <= 5000) Log("kismet: %s %s activated (count %d)", cn, on, c);
+        char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
+        // A checkpoint can trigger hundreds of cosmetic ops together. Bound
+        // verbose writes, never drop the gameplay events below.
+        static DWORD window; static unsigned lines;
+        if (now-window>=1000) {window=now; lines=0;}
+        if (g_ptrace && lines++<12) {
+            char on[96]={}; ObjLabel(o,on,sizeof(on));
+            Log("kismet: %s %s activated (count %d)",cn,on,c);
+        }
         if (!strcmp(cn, "TnSeqAct_DownRevive")) g_scriptDownAt = now;
         storyActivity.note(cn);
         KMirrorHostOp(o, cn);
@@ -187,7 +194,12 @@ static void GfxDiagWrite(const TickObjs& t, const char* why) {
 static void TickGfxDiag(const TickObjs& t) {
     static DWORD last = 0;
     bool req = InterlockedExchange(&g_gfxDiagReq, 0) != 0;
-    if (!req && (!g_ptrace || !StoryMapNow(t) || GetTickCount() - last < 30000)) return;
-    last = GetTickCount();
-    GfxDiagWrite(t, req ? "command" : "auto");
+    DWORD now=GetTickCount();
+    if (!req && (!g_ptrace || now-last<30000 || !StoryMapNow(t))) return;
+    last=now;
+    // A class census calls ClassNameOf thousands of times and writes a full
+    // file on the game thread. Keep it only for an explicit local request.
+    if (req) { GfxDiagWrite(t,"command"); return; }
+    Log("gfxdiag: sample objectSlots=%d players=%d draws=%ld texsets=%ld nulltex=%ld pssets=%ld nullps=%ld",
+        GObj()->Num,t.npc,g_gfxFrame[0],g_gfxFrame[2],g_gfxFrame[3],g_gfxFrame[4],g_gfxFrame[5]);
 }
