@@ -32,15 +32,15 @@ jobs:
           $hash = (Get-FileHash dist\FoCLogs-Manager.exe).Hash.ToLowerInvariant()
           "$hash  FoCLogs-Manager.exe" | Set-Content dist\FoCLogs-Manager.exe.sha256 -Encoding ascii
           Write-Host "Verified FoCLogs-Manager.exe $hash"
-          $setup = (Get-FileHash dist\FoCCoopCampaign-1.0.9-Dev.exe).Hash.ToLowerInvariant()
-          if ((Get-Content dist\FoCCoopCampaign-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
+          $setup = (Get-FileHash dist\FoCCoopTrace-1.0.9-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopTrace-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
           path: dist/*.exe*
           if-no-files-found: error
   release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Attach tested campaign manager to 1.0.9 Dev'
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish solo and network trace for Campaign 1.0.9 Dev'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -54,21 +54,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check FoCCoopCampaign-1.0.9-Dev.exe.sha256
+          sha256sum --check FoCCoopTrace-1.0.9-Dev.exe.sha256
           sha256sum --check FoCLogs-Manager.exe.sha256
           tag=coop-v1.0.9-dev
           repo="$GITHUB_REPOSITORY"
           test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "d0f5aff238cd6476cbeaea32388c83bd0ea72e75"
           gh release view "$tag" --repo "$repo" --json body --jq .body > original.md
           cat > notes.md <<'END'
-          **[FoCCoopCampaign-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopCampaign-1.0.9-Dev.exe)** — экспериментальный вариант менеджера для кампании в том же релизе. Закройте игру, проверьте SHA-256 и установите этот файл на всех ПК через «Установить / исправить». Для диагностики подходит FoCLogs-Manager.exe. Штатный вход Steam, без изменения старой папки foc_relay.
+          **[FoCCoopTrace-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopTrace-1.0.9-Dev.exe)** — менеджер Campaign Trace с локальной диагностикой. Сверьте SHA-256, закройте игру и нажмите «Установить / исправить». Для возврата к предыдущей сборке запустите FoCCoopCampaign-1.0.9-Dev.exe. Штатный вход Steam.
 
-          Добавлены повторная проверка разрешений обучения L01, разблокировка интерфейса после смены контроллера и сбор у дверей после активации панели. У обычных ящиков патронов проверяется переход в состояние перезарядки. При однозначном подборе мод пробует пополнить резерв активного оружия напарников. Личный инвентарь, тяжёлые боеприпасы и сюжетная выдача пушек отдельно не копируются. Действие в реальной игре на нескольких ПК пока не подтверждено.
+          В одиночной игре solo_preview показывает потенциальное содержимое пакета. Для проверки реальной доставки сравните host и guest_accepted по главе, epoch и seq. Успех отправки в локальный сокет не подтверждает доставку. Сборщик FoCLogs-Manager.exe сохраняет строки диагностики в game.log. Новые события пишутся локально, автоматической пересылки журналов нет. Для отключения подробной диагностики используется ptrace=0 в разделе [foc_coop] файла Binaries/foc_coop.ini. Подтверждения живой игры на нескольких ПК пока нет.
 
           END
-          echo "Campaign source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
+          echo "Trace source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
           echo >> notes.md
-          echo "### Предыдущий менеджер 1.0.9" >> notes.md
+          echo "### Предыдущая сборка Campaign Dev" >> notes.md
           cat original.md >> notes.md
-          gh release upload "$tag" FoCCoopCampaign-1.0.9-Dev.exe{,.sha256} --repo "$repo"
+          gh release upload "$tag" FoCCoopTrace-1.0.9-Dev.exe{,.sha256} --repo "$repo"
           gh release edit "$tag" --repo "$repo" --notes-file notes.md

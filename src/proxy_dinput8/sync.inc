@@ -814,6 +814,41 @@ static int MirrorSnap(const TickObjs& t, char* out, size_t n);    // mirror.inc 
 static void MirrorApply(const TickObjs& t, const char* body);      // mirror.inc (guest)
 static int g_storyActions=-1;
 static void TutorialActions(const TickObjs&,int,int);
+// Solo uses the same objective, marker and permission serializer. It has no
+// transport, release decision, chapter RPC or animation state.
+static int StoryPacket(const TickObjs& t,const char* map,const StoryActivity& events,int permissions,
+                       LONG seq,bool preview,char (&snap)[1000]) {
+        BYTE* m = ObjectiveManager(t);
+        int n=0;
+        n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nload=%d\nrelease=%d\nobj=%d\n", kSyncMagic, seq, map, preview?0:g_readyEpoch, preview?0:g_releaseEpoch, m ? *(int*)(m + 0x3c) : -2);
+        const int* counts=events.counts;
+        n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"activity=%d,%d,%d,%d,%d,%d\n",events.revision,
+            counts[0],counts[1],counts[2],counts[3],counts[4]);
+        if(!_stricmp(map,"L01_TheExodus_BASE_m") && permissions>=0)
+            n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"actions=%d\n",permissions);
+        if(!preview) n += ChapterSnap(t, snap + n, sizeof(snap) - n);
+        if(!preview) n += MirrorSnap(t, snap + n, sizeof(snap) - n);
+        if(m && n>0 && n+16<(int)sizeof(snap)) {
+            int markers=HostMarkers(m,snap+n,sizeof(snap)-n-12);
+            if(markers>=0) {
+                n+=markers;
+                memcpy(snap+n,"mkdone=1\n",9); n+=9;
+            }
+        }
+        snap[n]=0;
+        return n;
+}
+static void PacketAudit(const char* role,const char* snap,int bytes,unsigned attempted,unsigned accepted) {
+    int markers=strstr(snap,"\nmkdone=1\n")?0:-1;
+    if(markers==0) for(const char* p=snap;(p=strstr(p,"\nmk="))!=nullptr;++p) ++markers;
+    const char* body=snap+sizeof(kSyncMagic)-2;
+    char counts[96]={};SyncGetStr(body,"activity",counts,sizeof(counts));
+    if(strspn(counts,"0123456789,")!=strlen(counts)) counts[0]=0;
+    Log("sync: audit=%s seq=%d epoch=%d release=%d obj=%d markers=%d actions=%d chapter=%d anim=%d counts=%s bytes=%d attemptedMask=%x acceptedMask=%x",
+        role,SyncGetInt(body,"seq",0),SyncGetInt(body,"load",0),SyncGetInt(body,"release",0),
+        SyncGetInt(body,"obj",-2),markers,SyncGetInt(body,"actions",-1),SyncGetInt(body,"chap",-1),
+        SyncGetInt(body,"matanim",-1),counts,bytes,attempted,accepted);
+}
 static void TickSync(const TickObjs& t) {
     TickWaitGuest(t);
     TickEscalationRules(t);
@@ -843,31 +878,19 @@ static void TickSync(const TickObjs& t) {
         static int sentRevision=-1;
         if ((now-last<250 && (sentRevision==storyActivity.revision || now-last<50)) || g_syncSock == INVALID_SOCKET || t.npc < 2) return;
         last = now; sentRevision=storyActivity.revision;
-        BYTE* m = ObjectiveManager(t);
-        char snap[1000]; int n = 0;
-        static LONG seq = 0;
-        n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nload=%d\nrelease=%d\nobj=%d\n", kSyncMagic, ++seq, map, g_readyEpoch, g_releaseEpoch, m ? *(int*)(m + 0x3c) : -2);
-        const int* counts=storyActivity.counts;
-        n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"activity=%d,%d,%d,%d,%d,%d\n",storyActivity.revision,
-            counts[0],counts[1],counts[2],counts[3],counts[4]);
-        if(!_stricmp(map,"L01_TheExodus_BASE_m") && g_storyActions>=0)
-            n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"actions=%d\n",g_storyActions);
-        n += ChapterSnap(t, snap + n, sizeof(snap) - n);
-        n += MirrorSnap(t, snap + n, sizeof(snap) - n);
-        if(m && n>0 && n+16<(int)sizeof(snap)) {
-            int markers=HostMarkers(m,snap+n,sizeof(snap)-n-12);
-            if(markers>=0) {
-                n+=markers;
-                memcpy(snap+n,"mkdone=1\n",9); n+=9;
-            }
-        }
+        char snap[1000];static LONG seq;
+        int n=StoryPacket(t,map,storyActivity,g_storyActions,++seq,false,snap);
+        unsigned attempted=0,accepted=0;
         EnterCriticalSection(&g_syncCs);
         for (int i = 0; i < g_syncNPeers; i++) {
             if (now - g_syncPeers[i].seen > 10000) continue;
-            o_sendto(g_syncSock, snap, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
-            InterlockedIncrement(&g_syncTx);
+            attempted|=1u<<i;
+            if(o_sendto(g_syncSock,snap,n,0,(const sockaddr*)&g_syncPeers[i].addr,sizeof(sockaddr_in))==n) {
+                accepted|=1u<<i; InterlockedIncrement(&g_syncTx);
+            }
         }
         LeaveCriticalSection(&g_syncCs);
+        if(g_ptrace) PacketAudit("host",snap,n,attempted,accepted);
         return;
     }
     // guest: tell the host when ready, apply the latest snapshot
@@ -876,14 +899,22 @@ static void TickSync(const TickObjs& t) {
     EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); receivedAt=g_syncRxAt; LeaveCriticalSection(&g_syncCs);
     if (!snap[0] || now-receivedAt>=2000) { g_guestLoadedAt=0; return; }
     char hmap[96]; SyncGetStr(snap + sizeof(kSyncMagic) - 2, "map", hmap, sizeof(hmap));
-    if (_stricmp(hmap, map) != 0) { g_guestLoadedAt=0; return; }   // still loading, or another map
+    if (_stricmp(hmap, map) != 0) {
+        static DWORD mismatch;
+        if(g_ptrace && now-mismatch>2000) {mismatch=now; Log("sync: drop=wrong_map seq=%d",SyncGetInt(snap,"seq",0));}
+        g_guestLoadedAt=0; return;
+    }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);
     if (g_lobbyGuest && !NewStorySnapshot(epoch,SyncGetInt(body,"seq",0),now)) return;
     SendReady(t,map,epoch);
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
-    if (g_lobbyGuest && (epoch<=0 || SyncGetInt(body,"release",0)!=epoch || !StoryGuestLoaded())) return;
+    if (g_lobbyGuest && (epoch<=0 || SyncGetInt(body,"release",0)!=epoch || !StoryGuestLoaded())) {
+        if(g_ptrace) PacketAudit("guest_wait",snap,(int)strlen(snap),0,0);
+        return;
+    }
+    if(g_ptrace) PacketAudit("guest_accepted",snap,(int)strlen(snap),0,0);
     if(g_lobbyGuest && !_stricmp(map,"L01_TheExodus_BASE_m"))
         TutorialActions(t,epoch,SyncGetInt(body,"actions",-1));
     int obj = SyncGetInt(body, "obj", -2);

@@ -103,6 +103,7 @@ int main(){
     for(int i=0;i<4;i++){LocOf(t.pc[i])[0]=500.f*i;*(BYTE**)(t.pc[i]+400)=data[9];}
     crateClass=1;ncrates=1;crates[0].obj=data[5];*(unsigned*)(data[5]+0x14)=1;
     auto edge=[&](bool show,int ms=200){visible=show;clockMs+=ms;TickCrates(t,clockMs);};
+    visible=true;TickCrates(t,clockMs,true);visible=false;clockMs+=200;TickCrates(t,clockMs,true);
     edge(false);assert(!refills);
     edge(true);edge(false);edge(false);assert(refills==3);
     LocOf(data[5])[0]=500.f;wounded=data[7];edge(true);edge(false);assert(refills==5);

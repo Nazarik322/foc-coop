@@ -33,8 +33,8 @@ static TArr* GObj() { return &arr; }
 static bool ObjNameStr(BYTE*,char* name,size_t n,unsigned* num) {
     strcpy_s(name,n,"metal"); *num = 17; return true;
 }
-static void o_sendto(SOCKET,const char* data,int n,int,const sockaddr*,int) {
-    assert(n<=1000 && !strncmp(data,"FOCT1\n@map L02\n",15)); ++packets;
+static int o_sendto(SOCKET,const char* data,int n,int,const sockaddr*,int) {
+    assert(n<=1000 && !strncmp(data,"FOCT1\n@map L02\n",15)); ++packets;return n;
 }
 #define GetTickCount() clockMs
 // TEXTURE_CODE

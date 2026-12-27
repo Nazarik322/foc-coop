@@ -103,7 +103,7 @@ static int KMirrorInput(BYTE* op, const char* cls) {
     if (!strcmp(cls, "SeqAct_SetMaterial") || !strcmp(cls, "SeqAct_CameraShake") || !strcmp(cls, "SeqAct_ForceActorMipsResident")) return 0;
     if (!strcmp(cls, "SeqAct_ToggleHidden")) {
         TArr* tg = (TArr*)(op + 0x80);   // SequenceAction.Targets
-        if (!Rd(tg, 12) || tg->Num < 1 || tg->Num > 256) return -1;
+        if (!Rd(tg, 12) || tg->Num < 1 || tg->Num > 256 || !Rd(tg->Data,4)) return -1;
         BYTE* a = (BYTE*)tg->Data[0]; if (!IsObjFast(a)) return -1;
         return (*(unsigned*)(a + 0x84) & 4) ? 0 : 1;   // Actor.bHidden
     }
@@ -124,10 +124,14 @@ static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismet
     if (!lab[0] || map[0] != 'L' || map[1] < '0' || map[1] > '9') return;
     char msg[208]; int n = _snprintf_s(msg, _TRUNCATE, "FOCK1\n%s %d %s\n", lab, in, map);
     if (n <= 0) return;
+    unsigned attempts=0,ok=0;
     EnterCriticalSection(&g_syncCs);
-    for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
+    for (int i=0;i<g_syncNPeers;i++) if (GetTickCount()-g_syncPeers[i].seen<10000) {
+        attempts|=1u<<i;
+        if(o_sendto(g_syncSock,msg,n,0,(const sockaddr*)&g_syncPeers[i].addr,sizeof(sockaddr_in))==n) ok|=1u<<i;
+    }
     LeaveCriticalSection(&g_syncCs);
-    Log("kmirror: host sent %s input %d", lab, in);
+    Log("kmirror: host op=%s input=%d attemptedMask=%x acceptedMask=%x",lab,in,attempts,ok);
 }
 // Network thread copies only text. Game thread owns the pending set and index.
 // Never retain a UObject pointer while streamed levels can be unloaded.

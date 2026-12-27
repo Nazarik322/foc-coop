@@ -129,8 +129,8 @@ static void ShareReserve(const TickObjs& t,BYTE* crate) {
         Log("activity: ammo picker=%d target=%d reserveCall=%d",picker,i,(int)called);
     }
 }
-static void TickCrates(const TickObjs& t,DWORD now) {
-    bool blocked=t.npc<2 || g_waitingGuest || g_loadFailed || TpAnyCinematic();
+static void TickCrates(const TickObjs& t,DWORD now,bool preview=false) {
+    bool blocked=!preview && (t.npc<2 || g_waitingGuest || g_loadFailed || TpAnyCinematic());
     for(int i=0;i<ncrates;) {
         CrateSample& sample=crates[i]; BYTE* o=sample.obj;
         if(!IsObjFast(o) || (*(unsigned*)(o+0x14)&0x1fff)!=crateClass) {
@@ -139,11 +139,16 @@ static void TickCrates(const TickObjs& t,DWORD now) {
         ++i;
         if(blocked) {sample.available=false;continue;}
         char state[64]={};StateName(o,state,sizeof(state));
-        if(sample.consumed(!strcmp(state,"Pickup"),!strcmp(state,"Sleeping"),now)) ShareReserve(t,o);
+        if(sample.consumed(!strcmp(state,"Pickup"),!strcmp(state,"Sleeping"),now)) {
+            Log("activity: crate=pickup_to_sleep mode=%s",preview?"solo":"host");
+            if(!preview) ShareReserve(t,o);
+        }
     }
 }
 
-static void TickKismetLog(const TickObjs& t) {
+static int KMirrorInput(BYTE*,const char*);
+static StoryActivity previewEvents;
+static void TickKismetLog(const TickObjs& t,bool preview=false) {
     static BYTE* ops[12000]; static int cnt[12000]; static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
     static DWORD lastCheck = 0;
     // 2026-10-25 real test: the host hitched 74-85 ms (slow: TickTraceAll, 33 times) - every op found was compared with
@@ -151,10 +156,13 @@ static void TickKismetLog(const TickObjs& t) {
     static std::unordered_set<BYTE*> have;
     if (t.ngame < 1) return;
     static BYTE* game=nullptr;
-    if (game!=t.game[0]) { game=t.game[0]; lastMap[0]=0; nops=scanPos=0; have.clear(); storyActivity={}; }
+    static bool solo;
+    if (game!=t.game[0] || solo!=preview) {
+        solo=preview; game=t.game[0]; lastMap[0]=0; nops=scanPos=ncrates=0; have.clear();
+    }
     TArr* go = GObj();
     char map[96]; MapName(t, map, sizeof(map));
-    if (strcmp(map, lastMap)) { storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
+    if (strcmp(map, lastMap)) { if(preview) previewEvents={}; else storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
     static int load=-1;
     static BYTE* crateWorld;
     if(load!=g_readyEpoch || crateWorld!=game) {
@@ -162,7 +170,7 @@ static void TickKismetLog(const TickObjs& t) {
         crateClass=ClassIdByName("TnAmmoCratePickupFactory");
     }
     // collect: 20000 objects per tick; drop entries whose slot was freed
-    int to = scanPos + 20000; if (to > go->Num) to = go->Num;
+    int to = scanPos + (preview?8192:20000); if (to > go->Num) to = go->Num;
     for (int i = scanPos; i < to && nops < 12000; i++) {
         BYTE* o = (BYTE*)go->Data[i];
         if(o && crateClass && (*(unsigned*)(o+0x14)&0x1fff)==crateClass) WatchCrate(o);
@@ -171,9 +179,10 @@ static void TickKismetLog(const TickObjs& t) {
         char nm[80]; if (!ObjNameStr(o, nm, sizeof(nm)) || !strncmp(nm, "Default__", 9)) continue;
         ops[nops] = o; cnt[nops] = TraceCount(o); nops++; have.insert(o);
     }
+    if(preview && scanPos==0 && !lastCheck) Log("activity: solo baseline slots=%d",go->Num);
     scanPos = to >= go->Num ? 0 : to;
     DWORD now = GetTickCount(); if (now - lastCheck < 200) return; lastCheck = now;
-    TickCrates(t,now);
+    TickCrates(t,now,preview);
     for (int k = 0; k < nops; k++) {
         BYTE* o = ops[k];
         if (!IsObjFast(o) || !TraceIsSeqOp(o)) { have.erase(o); ops[k] = ops[--nops]; cnt[k] = cnt[nops]; k--; continue; }
@@ -186,9 +195,29 @@ static void TickKismetLog(const TickObjs& t) {
         // verbose writes, never drop the gameplay events below.
         static DWORD window; static unsigned lines;
         if (now-window>=1000) {window=now; lines=0;}
-        if (g_ptrace && lines++<12) {
+        static DWORD priorityAt; static int priorityLines,skipped;
+        if(now-priorityAt>=1000) {
+            if(skipped) Log("kismet: detail limit skipped=%d",skipped);
+            priorityAt=now; priorityLines=skipped=0;
+        }
+        bool important=strstr(cn,"Pickup") || strstr(cn,"Ammo") || strstr(cn,"Inventory") ||
+            strstr(cn,"Weapon") || strstr(cn,"Objective") || strstr(cn,"Checkpoint") ||
+            strstr(cn,"PlayerActions") || strstr(cn,"Collision") || strstr(cn,"Teleport") ||
+            strstr(cn,"Streaming") || strstr(cn,"Matinee") || strstr(cn,"Cinematic") ||
+            strstr(cn,"DownRevive") || !strcmp(cn,"TnSeqEvent_Interact") || !strcmp(cn,"SeqEvent_LOS");
+        bool detail=important?priorityLines++<24:lines++<8;
+        if(g_ptrace && !detail) ++skipped;
+        if (g_ptrace && detail) {
             char on[96]={}; ObjLabel(o,on,sizeof(on));
-            Log("kismet: %s %s activated (count %d)",cn,on,c);
+            Log("kismet: %s %s activated (count %d) delta=%u mode=%s",cn,on,c,(unsigned)c-(unsigned)was,preview?"solo":"host");
+        }
+        if(preview) {
+            previewEvents.note(cn);
+            if(detail && g_kMirror) {
+                int input=KMirrorInput(o,cn);
+                if(input>=0) Log("kmirror: preview class=%s input=%d sent=0",cn,input);
+            }
+            continue;
         }
         if (!strcmp(cn, "TnSeqAct_DownRevive")) g_scriptDownAt = now;
         storyActivity.note(cn);
@@ -233,6 +262,43 @@ static void TickScriptDown(const TickObjs& t) {
 }
 
 static void TickGfxDiag(const TickObjs& t);
+// Do not call TickTraceAll here: its co-op branch can relocate players,
+// grant ammo and change the scripted camera. Preview never opens a socket.
+static void TickSoloAudit(const TickObjs& t) {
+    TickTrace(t);
+    TickKismetLog(t,true);
+    static DWORD last;
+    static int revision=-1,previous=-2;
+    static DWORD retry;
+    static int weaponOff;
+    static BYTE* lastGun;
+    static int known=-1;
+    static LONG seq;
+    DWORD now=GetTickCount();
+    int actions=-1;
+    char map[96]={}; MapName(t,map,sizeof(map));
+    if(!weaponOff && (!retry || now-retry>10000)) {retry=now;weaponOff=PawnWeaponField();}
+    if(AbilityProps())
+        for(int i=0;i<t.npc;i++) {
+            BYTE* pc=t.pc[i]; if(!IsObjFast(pc) || !IsLocalPC(pc)) continue;
+            BYTE* p=PawnOf(pc);
+            if(!IsObjFast(p)) continue;
+            if(!PawnDowned(p) && !SceneScripted(pc)) actions=ReadActions(p);
+            BYTE* gun=weaponOff && Rd(p+weaponOff,4)?*(BYTE**)(p+weaponOff):nullptr;
+            if(!IsObjFast(gun)) gun=nullptr;
+            if(known!=actions || gun!=lastGun) {
+                char type[96]={};
+                if(gun) ClassNameOf(gun,type,sizeof(type));
+                Log("activity: solo permissions=%d weapon=%s",actions,!weaponOff?"unknown":!gun?"none":type);
+                known=actions; lastGun=gun;
+            }
+        }
+    if(now-last<1000 && revision==previewEvents.revision && actions==previous) return;
+    revision=previewEvents.revision; previous=actions; last=now;
+    char snap[1000];
+    int n=StoryPacket(t,map,previewEvents,actions,++seq,true,snap);
+    PacketAudit("solo_preview",snap,n,0,0);
+}
 static void TickTraceAll(const TickObjs& t) {
     if (g_ptrace) TickTrace(t);
     TickKismetLog(t);   // host: always (chapter title, scripted moments); logs only with ptrace

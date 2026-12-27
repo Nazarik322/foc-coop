@@ -141,8 +141,18 @@ static void TexHostBatch(const TickObjs& t, const char* map, unsigned cls, bool 
     int n = header, packets = 0;
     auto flush = [&]() {
         if (n == header) return;
-        for (int i = 0; i < count; ++i)
-            o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&peers[i].addr, sizeof(sockaddr_in));
+        static unsigned attempts,accepted,bytes;
+        static DWORD report;
+        for (int i=0;i<count;++i) {
+            ++attempts;
+            if(o_sendto(g_syncSock,msg,n,0,(const sockaddr*)&peers[i].addr,sizeof(sockaddr_in))==n) {
+                ++accepted; bytes+=n;
+            }
+        }
+        if(now-report>=5000 || accepted!=attempts) {
+            Log("texsync: local sends=%u accepted=%u bytes=%u",attempts,accepted,bytes);
+            attempts=accepted=bytes=0; report=now;
+        }
         ++packets; n = header;
     };
     int budget = kTexScan;

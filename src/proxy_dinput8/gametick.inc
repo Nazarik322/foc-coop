@@ -226,6 +226,7 @@ static void TickTpFollow(const TickObjs& t);
 static void TickLeash(const TickObjs& t);    // tp.inc
 static void TickReconcile(const TickObjs& t); // tp.inc
 static void TickMirror(const TickObjs& t);    // mirror.inc
+static void TickSoloAudit(const TickObjs& t);
 static void TickTraceAll(const TickObjs& t);  // trace.inc
 static void TickGfxSync(const TickObjs& t);   // gfxsync.inc
 static void TickKMirror(const TickObjs& t);   // kmirror.inc
@@ -1203,8 +1204,8 @@ static void GameTick() {
     if (!coop) {
         TickWaitGuest(t);
         if (story) {
-            // Solo travel and unmodified Campaign do not need script mirroring,
-            // pawn repair, texture forcing, or a full co-op object census.
+            // Observation only. Never invoke gameplay or transport from this path.
+            if(g_ptrace && t.ngame) TimedPart("TickSoloAudit",TickSoloAudit,t);
             TickGfxDiag(t);
             static DWORD lastSolo=0;
             DWORD now=GetTickCount();
