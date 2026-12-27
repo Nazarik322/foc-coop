@@ -24,22 +24,22 @@ jobs:
       - name: Build and verify the companion log collector
         shell: pwsh
         run: |
-          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:dist\FoCLogs.exe dev\FoCLogs.cs
+          & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /optimize+ /codepage:65001 /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.IO.Compression.dll /out:dist\FoCLogs-Manager.exe dev\FoCLogs.cs
           if ($LASTEXITCODE) { throw 'Compilation failed' }
-          $test = Start-Process -FilePath "$PWD\dist\FoCLogs.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
+          $test = Start-Process -FilePath "$PWD\dist\FoCLogs-Manager.exe" -ArgumentList '--self-test' -Wait -PassThru -WindowStyle Hidden
           if ($test.ExitCode) { throw "Self-test failed $($test.ExitCode)" }
-          $hash = (Get-FileHash dist\FoCLogs.exe).Hash.ToLowerInvariant()
-          "$hash  FoCLogs.exe" | Set-Content dist\FoCLogs.exe.sha256 -Encoding ascii
-          Write-Host "Verified FoCLogs.exe $hash"
-          $setup = (Get-FileHash dist\FoCCoopSetup-1.0.9-Dev.exe).Hash.ToLowerInvariant()
-          if ((Get-Content dist\FoCCoopSetup-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
+          $hash = (Get-FileHash dist\FoCLogs-Manager.exe).Hash.ToLowerInvariant()
+          "$hash  FoCLogs-Manager.exe" | Set-Content dist\FoCLogs-Manager.exe.sha256 -Encoding ascii
+          Write-Host "Verified FoCLogs-Manager.exe $hash"
+          $setup = (Get-FileHash dist\FoCCoopManager-1.0.9-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopManager-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
           path: dist/*.exe*
           if-no-files-found: error
   release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Publish FoC Co-op 1.0.9 Dev prerelease'
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Add Windows manager to existing 1.0.9 Dev release'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -49,34 +49,25 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: windows-dev
-      - name: Publish Windows Dev installer
+      - name: Attach isolated manager to existing 1.0.9 Dev release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check FoCCoopSetup-1.0.9-Dev.exe.sha256
-          sha256sum --check FoCLogs.exe.sha256
+          sha256sum --check FoCCoopManager-1.0.9-Dev.exe.sha256
+          sha256sum --check FoCLogs-Manager.exe.sha256
+          tag=coop-v1.0.9-dev
+          repo="$GITHUB_REPOSITORY"
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "d0f5aff238cd6476cbeaea32388c83bd0ea72e75"
+          gh release view "$tag" --repo "$repo" --json body --jq .body > original.md
           cat > notes.md <<'END'
-          **Экспериментальная сборка для Windows, Steam Build 12831. Совместное прохождение в игре не подтверждено.**
+          **Для установки и удаления используйте [FoCCoopManager-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopManager-1.0.9-Dev.exe)** и [FoCLogs-Manager.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCLogs-Manager.exe) для диагностики. Сверьте SHA-256 перед запуском. Версия игры и мода не меняется.
 
-          Перед запуском сверьте SHA-256 с приложенными файлами и журналом сборки. Файлы не подписаны. Если защита Windows блокирует установку, не отключайте её и не восстанавливайте заблокированный файл.
+          Закройте игру. У всех участников должен быть одинаковый комплект. Нажмите «Установить / исправить» или «Удалить мод». Менеджер использует штатный вход Steam и отдельную папку foc_relay_109. Он не использует настройки авторизации сторонних сборок. Прежняя папка foc_relay остаётся на месте. Заменяемые файлы прошлой установки сохраняются в Binaries/FoC-backup-*. Удаление возвращает три проверенных оригинала меню Steam, без повторного включения старого мода. Если нет проверенных оригиналов, операция прерывается. Совместное прохождение не проверено.
 
-          На клиенте исправлен ложный переход в меню при подгрузке части главы. Маркеры повторно проверяются после подгрузки цели и исчезновения локальной метки. У каждого игрока отдельно проверяется возврат камеры после сцен.
-
-          При смене коллизии, загрузке зоны и сюжетных переходах мод проверяет, кто отстал. При длительном падении возможен перенос к недавней точке маршрута стоящего напарника. Без пригодной точки перенос пропускается. Для сцен с принудительным снижением здоровья добавлена краткая защита гостей. Произвольные сюжетные блокировки, вылеты при выходе и все главы в живой игре не проверены.
-
-          Используется штатный вход Steam. Сторонние изменения входа не переносятся. При успешном обновлении с 1.0.8 в Binaries/FoC-backup-108-* сохраняются прежние файлы мода и манифест. Это резервная копия, удаление 1.0.9 не включает старую версию автоматически.
-
-          При одном игроке Play запрашивает локальную загрузку карты без listen. Соберите отряд до Play для игры по сети. Для группы сохранён прежний сетевой запуск. Ошибка входа Play Online на нескольких ПК не устранена и требует живой проверки. Confirm и Cancel перенесены вниз, Dev Stats уменьшена.
-
-          Закройте игру. У всех участников должна быть одна версия. Установщик FoCCoopSetup-1.0.9-Dev.exe обновляет проверенные установки 1.0.2, 1.0.3, 1.0.4, 1.0.5, 1.0.6, 1.0.7, 1.0.8 и 0.6.6 или устанавливает мод на чистую игру. Удаление через тот же установщик восстанавливает резервные копии меню. Не удаляйте их.
-
-          В главном меню Steam-версии выберите **CO-OP** между Continue и Campaign. Хост создаёт лобби и нажимает свободный слот. Гость выбирает «К другу» и принимает приглашение. Подтвердите главу. Гости нажимают «Готов», хост нажимает «Играть». При смене главы или сложности требуется повторная готовность. Для исключения гостя нажмите его строку дважды.
-
-          Диагностика отключена по умолчанию. «Статистика» (Dev Stats) и «Согласен» включают обмен игровыми счётчиками на текущую сессию. Принимать и отправлять их должны согласиться обе стороны. Полные логи не пересылаются. FoCLogs.exe нужен только для дополнительного локального ZIP.
-
-          **Проверено на стенде** — обработчики Scaleform RU/EN, сетевой обмен через тестовый транспорт, 1–4 участника, готовность, отмена, таймаут 60 с, повторный вход в транспорт, согласие и отзыв, установка и откат на копиях.
-
-          **Нужна проверка в игре** — связь Scaleform с DLL, открытие штатного окна Steam, фактическое применение сложности, совместная загрузка, катсцена, двери и контрольные точки. Аватары и приглашение из Esc в этой версии отсутствуют. Если панель показывает «Мод не отвечает», сохраните журнал. Запасного окна поверх игры нет.
           END
-          echo "Source commit: $GITHUB_SHA" >> notes.md
-          gh release create coop-v1.0.9-dev FoCCoopSetup-1.0.9-Dev.exe FoCCoopSetup-1.0.9-Dev.exe.sha256 FoCLogs.exe FoCLogs.exe.sha256 --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease --title "FoC Co-op 1.0.9 Dev · Party UI" --notes-file notes.md
+          echo "Manager source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
+          echo >> notes.md
+          echo "### Исходный выпуск и старый установщик FoCCoopSetup" >> notes.md
+          cat original.md >> notes.md
+          gh release upload "$tag" *.exe *.exe.sha256 --repo "$repo"
+          gh release edit "$tag" --repo "$repo" --notes-file notes.md

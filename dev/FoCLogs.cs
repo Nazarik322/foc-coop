@@ -83,8 +83,12 @@ sealed class FoCLogs : Form {
     static StreamWriter Writer(ZipArchive z,string name){
         return new StreamWriter(z.CreateEntry(name,CompressionLevel.Fastest).Open(),new UTF8Encoding(false));
     }
+    static string RelayPath(string bin) {
+        string managed=Path.Combine(bin,"foc_relay_109");
+        return File.Exists(Path.Combine(managed,"dev-1.0.9.txt"))?managed:Path.Combine(bin,"foc_relay");
+    }
     static string Pack(string bin,string dest,string samples,DateTime start,string end){
-        string game=Path.Combine(bin,"foc_coop.log"), relay=Path.Combine(bin,"foc_relay");
+        string game=Path.Combine(bin,"foc_coop.log"), relay=RelayPath(bin);
         string result=Path.Combine(dest,"FoC-Logs-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6)+".zip");
         int count=0; bool hasRelay=false;long maxMs=0;
         DateTime last=File.GetLastWriteTimeUtc(game);
@@ -171,7 +175,7 @@ sealed class FoCLogs : Form {
                 }
                 if(game==null)return;
             }
-            string file=Path.Combine(bin,@"foc_relay\relay.status");
+            string file=Path.Combine(RelayPath(bin),"relay.status");
             if(File.Exists(file) && samples.Length<8000000){
                 DateTime stamp=File.GetLastWriteTimeUtc(file);
                 if(stamp>=start && stamp!=lastStatus){
@@ -224,6 +228,11 @@ sealed class FoCLogs : Form {
         string relay=Path.Combine(d,"foc_relay");
         Directory.CreateDirectory(relay);
         try{
+            if(RelayPath(d)!=relay)return 5;
+            relay=Path.Combine(d,"foc_relay_109");
+            Directory.CreateDirectory(relay);
+            File.WriteAllText(Path.Combine(relay,"dev-1.0.9.txt"),"test");
+            if(RelayPath(d)!=relay)return 6;
             string s=Path.Combine(relay,"relay.status");
             File.WriteAllText(s,"role=join\nstate=joined: waiting\nmember=76561198000000000 Secret\npersona=Secret\npeer=76561198000000000 tx=16 rx=99\nchapter=1\nsteamGameDrops=2\n");
             string sample=Snapshot(s);

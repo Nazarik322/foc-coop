@@ -1,5 +1,5 @@
 // steamnet.inc (2026-10-21): Escalation through the game's own menus over Steam (Spacewar 480).
-// 1) Relay client: the DLL starts Binaries\foc_relay\FoCRelay.exe svc once and talks to it over a local UDP control
+// 1) Relay client: the DLL starts Binaries\foc_relay_109\FoCRelay.exe svc once and talks to it over a local UDP control
 //    socket (relay_svc.status "svcport="). The relay is a pipe: P2P messages to any Steam ID, Steam lobby, friends and
 //    invite commands, and the game traffic tunnel (relay/focrelay.c, svc mode).
 // 2) SteamChat: the subsystem's OnlineChatInterface (ghidra vtable 0x1511fc0), which the party channel

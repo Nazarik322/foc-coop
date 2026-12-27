@@ -8,7 +8,7 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
-NAME = 'FoCCoopSetup-1.0.9-Dev.exe'
+NAME = 'FoCCoopManager-1.0.9-Dev.exe'
 BOOTSTRAP = 'd22f68a43733190004c2becfce11915f9a51c4180a002fbdde793211be46e801'
 API = 'fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da'
 LOCAL_VC = r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat'
