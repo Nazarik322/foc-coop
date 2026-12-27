@@ -155,47 +155,107 @@ static void TickProtect(const TickObjs& t) {
 static const char* kAbilityFlags[] = { "_TransformingEnabled", "_JumpingEnabled", "_MeleeEnabled", "_ShootingEnabled",
     "_Ability0Enabled", "_Ability1Enabled", "_WeaponEquipEnabled", "_HandednessEnabled" };
 static const int kNAbility = sizeof(kAbilityFlags) / sizeof(kAbilityFlags[0]);
-static MirrorProp g_spAbility[8], g_spNetDirty = {}, g_spForceNet = {};
+static MirrorProp g_spAbility[8], g_spForceNet = {};
+static bool AbilityProps() {
+    static bool ok;
+    static DWORD retry;
+    if (!ok && (!retry || GetTickCount()-retry>=3000)) {
+        retry=GetTickCount(); ok=true;
+        for(int i=0;i<kNAbility;i++) {
+            MirrorProp& prop=g_spAbility[i];
+            if(!prop.mask || prop.off<=0) {
+                prop={};
+                if(!MirrorPropFind("TnPawn",kAbilityFlags[i],prop) || !prop.mask) ok=false;
+            }
+        }
+        MirrorPropFind("Actor","bForceNetUpdate",g_spForceNet);
+        Log("abilities: permissions %s",ok?"ready":"pending");
+    }
+    return ok;
+}
+static unsigned ReadActions(BYTE* p) {
+    unsigned bits=0;
+    for(int i=0;i<kNAbility;i++)
+        if(*(unsigned*)(p+g_spAbility[i].off)&g_spAbility[i].mask) bits|=1u<<i;
+    return bits;
+}
+// Only L01 tutorial permissions, never a weapon/inventory reference. Require
+// two consecutive snapshots before correcting a local override after travel.
+static void TutorialActions(const TickObjs& t,int epoch,int value) {
+    static BYTE* last;
+    static int load,expected=-1;
+    static unsigned pending;
+    static DWORD at;
+    BYTE* pc=nullptr;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) pc=t.pc[i];
+    BYTE* p=pc?PawnOf(pc):nullptr;
+    if(epoch<=0 || value<0 || value>255 || !IsObjFast(p) || SceneScripted(pc) || PawnDowned(p) || !AbilityProps()) {
+        last=nullptr; pending=0; return;
+    }
+    const unsigned tutorial=(1u<<0)|(1u<<3)|(1u<<6);
+    unsigned diff=(ReadActions(p)^value)&tutorial;
+    DWORD now=GetTickCount();
+    if(last!=p || load!=epoch || expected!=value || diff!=pending || now-at>1300) {
+        last=p; load=epoch; expected=value; pending=diff; at=now; return;
+    }
+    if(!diff || now-at<400) return;
+    for(int i=0;i<kNAbility;i++) if(diff&(1u<<i)) {
+        const MirrorProp& prop=g_spAbility[i];
+        unsigned* w=(unsigned*)(p+prop.off);
+        if(value&(1u<<i)) *w|=prop.mask; else *w&=~prop.mask;
+    }
+    Log("activity: tutorial permissions fixed mask=%u actions=%d load=%d",diff,value,epoch);
+    pending=0;
+}
 static void TickAbilities(const TickObjs& t) {
-    static bool ok = false, tried = false; static int last[8]; static BYTE* lastHostPawn = nullptr; static BYTE* known[8]; static int nknown = 0;
-    if (!tried) {
-        tried = true; ok = true;
-        for (int i = 0; i < kNAbility; i++) if (!MirrorPropFind("TnPawn", kAbilityFlags[i], g_spAbility[i]) || !g_spAbility[i].mask) { ok = false; Log("abilities: TnPawn.%s not found", kAbilityFlags[i]); }
-        MirrorPropFind("Actor", "bNetDirty", g_spNetDirty); MirrorPropFind("Actor", "bForceNetUpdate", g_spForceNet);
-        Log("abilities: flags %s, bNetDirty +0x%x/%x, bForceNetUpdate +0x%x/%x", ok ? "found" : "missing", g_spNetDirty.off, g_spNetDirty.mask, g_spForceNet.off, g_spForceNet.mask);
+    g_storyActions=-1;
+    struct Guest {BYTE* pc; BYTE* pawn; unsigned applied;};
+    static Guest known[16];
+    static BYTE* world;
+    static BYTE* lastHost;
+    static int load;
+    if (!t.ngame || t.npc<2 || world!=t.game[0] || load!=g_readyEpoch) {
+        memset(known,0,sizeof(known)); lastHost=nullptr;
+        world=t.ngame?t.game[0]:nullptr; load=g_readyEpoch;
+        if(!t.ngame || t.npc<2) return;
     }
-    if (!ok) return;
+    for(auto& g:known) if(g.pc && !InList(g.pc,t.pc,t.npc)) g={};
+    if(!AbilityProps()) return;
     BYTE* hp = nullptr; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) hp = PawnOf(t.pc[i]);
-    if (!hp || PawnDowned(hp)) return;
-    int cur[8]; for (int i = 0; i < kNAbility; i++) cur[i] = (*(unsigned*)(hp + g_spAbility[i].off) & g_spAbility[i].mask) ? 1 : 0;
-    bool hostNew = hp != lastHostPawn;
-    if (hostNew) { lastHostPawn = hp; for (int i = 0; i < kNAbility; i++) last[i] = cur[i]; nknown = 0; }
-    char changed[200] = ""; size_t ck = 0;
-    for (int i = 0; i < kNAbility; i++) if (cur[i] != last[i]) ck += _snprintf_s(changed + ck, sizeof(changed) - ck, _TRUNCATE, " %s=%d", kAbilityFlags[i] + 1, cur[i]);
-    for (int a = 0; a < t.npc; a++) {
-        BYTE* pc = t.pc[a]; if (!IsObjFast(pc) || IsLocalPC(pc)) continue;
-        BYTE* gp = PawnOf(pc); if (!gp || PawnDowned(gp)) continue;
-        bool isNew = true; for (int j = 0; j < nknown; j++) if (known[j] == gp) isNew = false;
-        if (!isNew && !changed[0]) continue;
-        int set = 0;
-        for (int i = 0; i < kNAbility; i++) {
-            if (!isNew && cur[i] == last[i]) continue;   // only what the host's script changed
-            unsigned* w = (unsigned*)(gp + g_spAbility[i].off);
-            bool have = (*w & g_spAbility[i].mask) != 0;
-            if (have != (cur[i] != 0)) { if (cur[i]) *w |= g_spAbility[i].mask; else *w &= ~g_spAbility[i].mask; set++; }
+    if (!IsObjFast(hp) || PawnDowned(hp)) return;
+    if(lastHost!=hp) {lastHost=hp;memset(known,0,sizeof(known));}
+    unsigned cur=ReadActions(hp);
+    for(int i=0;i<t.npc;i++) if(IsLocalPC(t.pc[i]) && !SceneScripted(t.pc[i])) g_storyActions=(int)cur;
+    for(int a=0;a<t.npc;a++) {
+        BYTE* pc=t.pc[a];
+        if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
+        Guest* g=nullptr;
+        for(auto& entry:known) if(entry.pc==pc) g=&entry;
+        if(!g) for(auto& entry:known) if(!entry.pc) {g=&entry;g->pc=pc;break;}
+        if(!g) continue;
+        BYTE* gp=PawnOf(pc);
+        if(!IsObjFast(gp) || PawnDowned(gp)) { g->pawn=nullptr; continue; }
+        unsigned diff=g->pawn==gp ? (cur^g->applied) : 0xffu;
+        if(!diff) continue;
+        int set=0;
+        for(int i=0;i<kNAbility;i++) if(diff&(1u<<i)) {
+            unsigned* w=(unsigned*)(gp+g_spAbility[i].off);
+            unsigned mask=g_spAbility[i].mask;
+            unsigned next=(cur&(1u<<i))?(*w|mask):(*w&~mask);
+            if(next!=*w) { *w=next; ++set; }
         }
-        if (set) {
-            if (g_spForceNet.off > 0 && g_spForceNet.mask) *(unsigned*)(gp + g_spForceNet.off) |= g_spForceNet.mask;
+        if(set) {
+            if(g_spForceNet.off>0 && g_spForceNet.mask) *(unsigned*)(gp+g_spForceNet.off)|=g_spForceNet.mask;
+            Log("abilities: controller=%d flags=%d load=%d",a,set,load);
         }
-        if (isNew && nknown < 8) known[nknown++] = gp;
-        char gn[64]; ObjLabel(gp, gn, sizeof(gn));
-        if (set) Log("abilities: %s %d flag(s) copied from the host (%s)", gn, set, isNew ? "new guest pawn" : changed);
+        g->pawn=gp; g->applied=cur;
     }
-    for (int i = 0; i < kNAbility; i++) last[i] = cur[i];
 }
 
 static void TickScene(const TickObjs& t) {
     static int lastCine = -1; static BYTE* sceneAct = nullptr; static DWORD endAt = 0; static BYTE* world = nullptr;
+    g_storyActions=-1;
+    if (!t.ngame || t.npc<2) TickAbilities(t);
     if (!g_sceneTp || t.ngame < 1 || t.npc < 2 || t.nuworld < 1) { lastCine = -1; return; }
     if (world != t.uworld[0]) { world = t.uworld[0]; lastCine = -1; sceneAct = nullptr; endAt = 0; g_sceneActPc = nullptr; }
     bool local = false; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) local = true;

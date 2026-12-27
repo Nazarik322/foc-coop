@@ -242,6 +242,8 @@ struct StoryActivity {
         if (!strcmp(cls,"SeqAct_TnObjectiveMarker") || !strcmp(cls,"SeqAct_TnSetCurrentObjective")) {
             if (revision<10000000) ++revision;
         }
+        if (!strcmp(cls,"SeqAct_SetWeaponAmmo") || !strcmp(cls,"TnSeqAct_TogglePlayerActions"))
+            Log("activity: script=%s rev=%d",cls,revision);
         if (!strcmp(cls,"SeqAct_TogglePseudoGodMode")) {
             shieldAt=GetTickCount();
             Log("activity: scripted low-health guard armed");
@@ -726,8 +728,10 @@ static void TickCinematic(const TickObjs& t) {
     struct Delivery { BYTE* pc; int desired, attempts; DWORD last; bool done; };
     static Delivery clients[16];
     static BYTE* world;
+    static DWORD unlocked;
+    static bool wasCine;
     BYTE* active=t.ngame && g_cineSync ? t.game[0] : nullptr;
-    if (active!=world) { memset(clients,0,sizeof(clients)); world=active; }
+    if (active!=world) { memset(clients,0,sizeof(clients)); world=active; unlocked=0; wasCine=false; }
     if (!active) return;
     BYTE* host=nullptr;
     for(int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) host=t.pc[i];
@@ -735,6 +739,8 @@ static void TickCinematic(const TickObjs& t) {
     if (!host) return;
     int cine=(*(unsigned*)(host+0x360)&0x20000)!=0;
     DWORD now=GetTickCount();
+    if(wasCine && !cine) unlocked=now;
+    wasCine=cine!=0;
     for(int i=0;i<t.npc;i++) {
         BYTE* pc=t.pc[i];
         if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
@@ -746,7 +752,7 @@ static void TickCinematic(const TickObjs& t) {
         if(slot->attempts>=4 || (slot->attempts && now-slot->last<900)) continue;
         if(slot->done) {
             int reported;
-            if(!slot->attempts || now-slot->last>6500 || !StoryGuestCine(pc,&reported) || reported==cine) continue;
+            if((!slot->attempts && (!unlocked || now-unlocked>6500)) || now-slot->last>6500 || !StoryGuestCine(pc,&reported) || reported==cine) continue;
         }
         DWORD parms[16]={(DWORD)cine,1,1,1,1};
         slot->last=now; ++slot->attempts;
@@ -806,6 +812,8 @@ static int ChapterSnap(const TickObjs& t, char* out, size_t n);   // story_title
 static void ChapterApply(const TickObjs& t, const char* body);     // story_title.inc (guest)
 static int MirrorSnap(const TickObjs& t, char* out, size_t n);    // mirror.inc (host: matanim=)
 static void MirrorApply(const TickObjs& t, const char* body);      // mirror.inc (guest)
+static int g_storyActions=-1;
+static void TutorialActions(const TickObjs&,int,int);
 static void TickSync(const TickObjs& t) {
     TickWaitGuest(t);
     TickEscalationRules(t);
@@ -813,7 +821,17 @@ static void TickSync(const TickObjs& t) {
     // B11: everybody is down and the host shows MISSION FAILED: its first item is "Restart From Last Checkpoint";
     // press Enter for the host after 4 s (window message, no focus needed). Tested: the level restarts, the guest stays.
     // A second Enter 1.5 s later confirms "Load Checkpoint - all unsaved progress will be lost" (Continue is selected).
-    static DWORD confirmAt = 0;
+    if(g_gameOverAt || confirmAt) {
+        char state[64]={};
+        if(g_autoRestart && t.ngame && t.game[0]==deathWorld && IsObjFast(deathRequester)
+           && !g_waitingGuest && !g_loadFailed) StateName(deathRequester,state,sizeof(state));
+        DWORD age=GetTickCount()-g_gameOverAt;
+        if(!g_autoRestart || g_waitingGuest || g_loadFailed || !t.ngame || t.game[0]!=deathWorld ||
+           (g_gameOverAt && age>9000) || (confirmAt && (LONG)(GetTickCount()-confirmAt)>2000) ||
+           ((confirmAt || age>4000) && strcmp(state,"CampaignGameOver"))) {
+            confirmAt=g_gameOverAt=0; Log("autorestart: cancelled stale or unconfirmed game over");
+        }
+    }
     if (g_autoRestart && g_gameOverAt && GetTickCount() - g_gameOverAt > 4000) { g_gameOverAt = 0; PostKey(VK_RETURN); confirmAt = GetTickCount() + 1500; Log("autorestart: Enter on the game-over menu (restart from the last checkpoint)"); }
     if (confirmAt && (LONG)(GetTickCount() - confirmAt) >= 0) { confirmAt = 0; PostKey(VK_RETURN); Log("autorestart: Enter on the Load Checkpoint confirmation"); }
     if (g_setNames) TickNames(t);
@@ -832,6 +850,8 @@ static void TickSync(const TickObjs& t) {
         const int* counts=storyActivity.counts;
         n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"activity=%d,%d,%d,%d,%d,%d\n",storyActivity.revision,
             counts[0],counts[1],counts[2],counts[3],counts[4]);
+        if(!_stricmp(map,"L01_TheExodus_BASE_m") && g_storyActions>=0)
+            n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"actions=%d\n",g_storyActions);
         n += ChapterSnap(t, snap + n, sizeof(snap) - n);
         n += MirrorSnap(t, snap + n, sizeof(snap) - n);
         if(m && n>0 && n+16<(int)sizeof(snap)) {
@@ -864,6 +884,8 @@ static void TickSync(const TickObjs& t) {
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
     if (g_lobbyGuest && (epoch<=0 || SyncGetInt(body,"release",0)!=epoch || !StoryGuestLoaded())) return;
+    if(g_lobbyGuest && !_stricmp(map,"L01_TheExodus_BASE_m"))
+        TutorialActions(t,epoch,SyncGetInt(body,"actions",-1));
     int obj = SyncGetInt(body, "obj", -2);
     BYTE* m = ObjectiveManager(t);
     if (m && obj >= -1) ApplyObjective(m, obj);

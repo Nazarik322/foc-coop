@@ -1008,6 +1008,12 @@ static bool ScriptedMomentNow(const TickObjs& t) {
     }
     return false;
 }
+static BYTE *deathWorld, *deathRequester;
+static DWORD confirmAt,allDownSince;
+static void ClearDeathTimers() {
+    deathWorld=deathRequester=g_cdSkippedObj=nullptr;
+    confirmAt=allDownSince=g_gameOverAt=0;
+}
 static bool CoopDeathSkip(BYTE* obj) {
     if (!StoryMapNow(g_to)) return false;
     int alive = 0, down = 0, n = g_to.npc;
@@ -1038,6 +1044,7 @@ static bool CoopDeathSkip(BYTE* obj) {
         k += _snprintf_s(line + k, sizeof(line) - k, _TRUNCATE, " client: other live player pawns %d", others);
         skip = g_coopDeath && others >= 1 && down >= 1;
     }
+    if(g_to.ngame>0) {deathWorld=g_to.game[0];deathRequester=obj;confirmAt=g_gameOverAt=0;}
     if (skip) { InterlockedIncrement(&g_cdSkipped); if (g_to.ngame > 0) { g_cdSkippedObj = obj; g_cdSkippedAt = GetTickCount(); } }
     else if (g_to.ngame > 0 && down >= 1) g_gameOverAt = GetTickCount();   // host: everybody down -> sync.inc restarts the checkpoint
     Log("%s -> %s", line, skip ? "SKIPPED (a player is alive)" : "allowed");
@@ -1054,7 +1061,7 @@ static void TickCoopDeath(const TickObjs& t) {
         BYTE* o = g_cdSkippedObj; g_cdSkippedObj = nullptr;
         if (anyDead && IsObjFast(o)) {
             bool ok = GotoStateNamed(o, "CampaignGameOver");
-            g_gameOverAt = GetTickCount();
+            if(ok) g_gameOverAt = GetTickCount();
             char on[96]; ObjLabel(o, on, sizeof(on)); Log("coopdeath: a player is still dead after 15 s -> game over on %s (%s), checkpoint restart follows", on, ok ? "ok" : "failed");
         }
     }
@@ -1115,7 +1122,7 @@ static void TickDowned(const TickObjs& t) {
     const float big = 1.0e9f, rate = g_downedSec > 0 ? big / (float)g_downedSec : 0.0f;
     // host: everybody down (downed or dead) for 5 s -> nobody can revive; let them bleed out within a second so the game
     // shows its normal MISSION FAILED / restart-from-checkpoint menu
-    static DWORD allDownSince = 0; bool& allDown = g_allDown;
+    bool& allDown = g_allDown;
     if (t.ngame >= 1) {
         int up = 0, downed = 0;
         for (int a = 0; a < t.npc; a++) { if (PawnAlive(t.pc[a])) up++; else if (PawnDowned(PawnOf(t.pc[a]))) downed++; }
@@ -1187,7 +1194,13 @@ static void GameTick() {
     // modifications in the front end, Multiplayer or Escalation.
     TimedPart("TickLobby", TickLobby, t);
     bool story=StoryMapNow(t);
-    if (!story || !StoryCoopRunning()) {
+    bool coop=story && StoryCoopRunning();
+    static BYTE* lastDeathWorld;
+    BYTE* activeWorld=coop && t.ngame && t.npc>=2?t.game[0]:nullptr;
+    if(!activeWorld || activeWorld!=lastDeathWorld) {
+        ClearDeathTimers();g_allDown=false;lastDeathWorld=activeWorld;
+    }
+    if (!coop) {
         TickWaitGuest(t);
         if (story) {
             // Solo travel and unmodified Campaign do not need script mirroring,

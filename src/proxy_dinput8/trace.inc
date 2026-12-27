@@ -62,6 +62,87 @@ static bool TraceIsSeqOp(BYTE* o) {
     return g_isSeqClass[cid];
 }
 static int TraceCount(BYTE* o) { unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff; int off = g_seqCntOff[cid] ? g_seqCntOff[cid] : 0x70; return *(int*)(o + off); }
+// Host-only sharing for standard ammo crates. A script notification by itself
+// does not prove a pickup: require the actual factory state transition.
+struct CrateSample {
+    BYTE* obj;
+    DWORD last;
+    bool available;
+    bool consumed(bool pickup,bool sleeping,DWORD now) {
+        bool edge=available && sleeping && now-last<=750;
+        available=pickup; last=now; return edge;
+    }
+};
+static CrateSample crates[128];
+static int ncrates;
+static unsigned crateClass,weaponClass;
+static void WatchCrate(BYTE* obj) {
+    for(int i=0;i<ncrates;i++) if(crates[i].obj==obj) return;
+    if(ncrates>=128 || !IsObjFast(obj)) return;
+    char name[96]={};
+    if(!ObjNameStr(obj,name,sizeof(name)) || strncmp(name,"TnAmmoCratePickupFactory",24)) return;
+    crates[ncrates++]={obj,0,false};
+}
+static int PawnWeaponField() {
+    // No largest-offset fallback: a local variable called Weapon is unsafe.
+    TArr* go=GObj();
+    const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
+    int result=0;
+    for(int i=0;i<go->Num;i++) {
+        BYTE* o=(BYTE*)go->Data[i];
+        if(!o || !NameCandidate(names,o,"Weapon",0)) continue;
+        char cls[64]={},label[64]={};unsigned num=0;
+        if(!ObjNameStr(o,label,sizeof(label),&num) || num || strcmp(label,"Weapon") ||
+           !ClassNameOf(o,cls,sizeof(cls)) || strcmp(cls,"ObjectProperty") || !MirrorOuterIs(o,"Pawn")) continue;
+        int off=*(unsigned*)(o+0x30)>>20;
+        if(off<0x100 || off>0x900 || off%4 || (result && result!=off)) return 0;
+        result=off;
+    }
+    return result;
+}
+static void ShareReserve(const TickObjs& t,BYTE* crate) {
+    int picker=-1;
+    if(!Movement::Valid(LocOf(crate))) return;
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc) || !PawnAlive(pc) || SceneScripted(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        if(!IsObjFast(pawn) || !Movement::Valid(LocOf(pawn))) continue;
+        if(TpDist(LocOf(crate),LocOf(pawn))>240.f) continue;
+        if(picker>=0) return; // ambiguous, no repeat award
+        picker=i;
+    }
+    if(picker<0) return;
+    static int off;
+    if(!off) off=PawnWeaponField();
+    if(!weaponClass) weaponClass=ClassIdByName("TnWeapon");
+    if(!off || !weaponClass) {Log("activity: ammo missing weapon metadata");return;}
+    for(int i=0;i<t.npc;i++) {
+        BYTE* pc=t.pc[i];
+        if(i==picker || !IsObjFast(pc) || !PawnAlive(pc) || SceneScripted(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        if(!IsObjFast(pawn) || !Rd(pawn+off,4)) continue;
+        BYTE* gun=*(BYTE**)(pawn+off);
+        if(!IsObjFast(gun) || !ClassIsA(g_classObjById[*(unsigned*)(gun+0x14)&0x1fff],g_classObjById[weaponClass])) continue;
+        DWORD empty[4]={};
+        bool called=CallScript(gun,"FillReserveAmmo",empty,0);
+        Log("activity: ammo picker=%d target=%d reserveCall=%d",picker,i,(int)called);
+    }
+}
+static void TickCrates(const TickObjs& t,DWORD now) {
+    bool blocked=t.npc<2 || g_waitingGuest || g_loadFailed || TpAnyCinematic();
+    for(int i=0;i<ncrates;) {
+        CrateSample& sample=crates[i]; BYTE* o=sample.obj;
+        if(!IsObjFast(o) || (*(unsigned*)(o+0x14)&0x1fff)!=crateClass) {
+            sample=crates[--ncrates];continue;
+        }
+        ++i;
+        if(blocked) {sample.available=false;continue;}
+        char state[64]={};StateName(o,state,sizeof(state));
+        if(sample.consumed(!strcmp(state,"Pickup"),!strcmp(state,"Sleeping"),now)) ShareReserve(t,o);
+    }
+}
+
 static void TickKismetLog(const TickObjs& t) {
     static BYTE* ops[12000]; static int cnt[12000]; static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
     static DWORD lastCheck = 0;
@@ -74,10 +155,17 @@ static void TickKismetLog(const TickObjs& t) {
     TArr* go = GObj();
     char map[96]; MapName(t, map, sizeof(map));
     if (strcmp(map, lastMap)) { storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
+    static int load=-1;
+    static BYTE* crateWorld;
+    if(load!=g_readyEpoch || crateWorld!=game) {
+        ncrates=0; load=g_readyEpoch; crateWorld=game;
+        crateClass=ClassIdByName("TnAmmoCratePickupFactory");
+    }
     // collect: 20000 objects per tick; drop entries whose slot was freed
     int to = scanPos + 20000; if (to > go->Num) to = go->Num;
     for (int i = scanPos; i < to && nops < 12000; i++) {
         BYTE* o = (BYTE*)go->Data[i];
+        if(o && crateClass && (*(unsigned*)(o+0x14)&0x1fff)==crateClass) WatchCrate(o);
         if (!o || !TraceIsSeqOp(o)) continue;
         if (have.count(o)) continue;
         char nm[80]; if (!ObjNameStr(o, nm, sizeof(nm)) || !strncmp(nm, "Default__", 9)) continue;
@@ -85,6 +173,7 @@ static void TickKismetLog(const TickObjs& t) {
     }
     scanPos = to >= go->Num ? 0 : to;
     DWORD now = GetTickCount(); if (now - lastCheck < 200) return; lastCheck = now;
+    TickCrates(t,now);
     for (int k = 0; k < nops; k++) {
         BYTE* o = ops[k];
         if (!IsObjFast(o) || !TraceIsSeqOp(o)) { have.erase(o); ops[k] = ops[--nops]; cnt[k] = cnt[nops]; k--; continue; }

@@ -32,15 +32,15 @@ jobs:
           $hash = (Get-FileHash dist\FoCLogs-Manager.exe).Hash.ToLowerInvariant()
           "$hash  FoCLogs-Manager.exe" | Set-Content dist\FoCLogs-Manager.exe.sha256 -Encoding ascii
           Write-Host "Verified FoCLogs-Manager.exe $hash"
-          $setup = (Get-FileHash dist\FoCCoopManager-1.0.9-Dev.exe).Hash.ToLowerInvariant()
-          if ((Get-Content dist\FoCCoopManager-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
+          $setup = (Get-FileHash dist\FoCCoopCampaign-1.0.9-Dev.exe).Hash.ToLowerInvariant()
+          if ((Get-Content dist\FoCCoopCampaign-1.0.9-Dev.exe.sha256).Split(' ')[0] -ne $setup) { throw 'Installer digest mismatch' }
       - uses: actions/upload-artifact@v4
         with:
           name: windows-dev
           path: dist/*.exe*
           if-no-files-found: error
   release:
-    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Add Windows manager to existing 1.0.9 Dev release'
+    if: github.repository == 'Nazarik322/foc-coop' && github.ref == 'refs/heads/dev/lobby-diagnostics' && github.event.head_commit.message == 'Attach tested campaign manager to 1.0.9 Dev'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -54,21 +54,21 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum --check FoCCoopManager-1.0.9-Dev.exe.sha256
+          sha256sum --check FoCCoopCampaign-1.0.9-Dev.exe.sha256
           sha256sum --check FoCLogs-Manager.exe.sha256
           tag=coop-v1.0.9-dev
           repo="$GITHUB_REPOSITORY"
           test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq .object.sha)" = "d0f5aff238cd6476cbeaea32388c83bd0ea72e75"
           gh release view "$tag" --repo "$repo" --json body --jq .body > original.md
           cat > notes.md <<'END'
-          **Для установки и удаления используйте [FoCCoopManager-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopManager-1.0.9-Dev.exe)** и [FoCLogs-Manager.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCLogs-Manager.exe) для диагностики. Сверьте SHA-256 перед запуском. Версия игры и мода не меняется.
+          **[FoCCoopCampaign-1.0.9-Dev.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.0.9-dev/FoCCoopCampaign-1.0.9-Dev.exe)** — экспериментальный вариант менеджера для кампании в том же релизе. Закройте игру, проверьте SHA-256 и установите этот файл на всех ПК через «Установить / исправить». Для диагностики подходит FoCLogs-Manager.exe. Штатный вход Steam, без изменения старой папки foc_relay.
 
-          Закройте игру. У всех участников должен быть одинаковый комплект. Нажмите «Установить / исправить» или «Удалить мод». Менеджер использует штатный вход Steam и отдельную папку foc_relay_109. Он не использует настройки авторизации сторонних сборок. Прежняя папка foc_relay остаётся на месте. Заменяемые файлы прошлой установки сохраняются в Binaries/FoC-backup-*. Удаление возвращает три проверенных оригинала меню Steam, без повторного включения старого мода. Если нет проверенных оригиналов, операция прерывается. Совместное прохождение не проверено.
+          Добавлены повторная проверка разрешений обучения L01, разблокировка интерфейса после смены контроллера и сбор у дверей после активации панели. У обычных ящиков патронов проверяется переход в состояние перезарядки. При однозначном подборе мод пробует пополнить резерв активного оружия напарников. Личный инвентарь, тяжёлые боеприпасы и сюжетная выдача пушек отдельно не копируются. Действие в реальной игре на нескольких ПК пока не подтверждено.
 
           END
-          echo "Manager source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
+          echo "Campaign source: https://github.com/$repo/commit/$GITHUB_SHA" >> notes.md
           echo >> notes.md
-          echo "### Исходный выпуск и старый установщик FoCCoopSetup" >> notes.md
+          echo "### Предыдущий менеджер 1.0.9" >> notes.md
           cat original.md >> notes.md
-          gh release upload "$tag" *.exe *.exe.sha256 --repo "$repo"
+          gh release upload "$tag" FoCCoopCampaign-1.0.9-Dev.exe{,.sha256} --repo "$repo"
           gh release edit "$tag" --repo "$repo" --notes-file notes.md

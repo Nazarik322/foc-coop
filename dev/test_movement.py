@@ -95,14 +95,43 @@ int main(){
     // Guest is the activator. Host waits until the guest's position is fresh.
     g_to.ngame=1;h[0]=0;g[0]=800;h[2]=g[2]=100;
     for(int i=0;i<12;i++){clockMs+=200;g[0]+=60;TpSample(g_to);}
-    TpPrefer(g_to.pc[1]);TpStreamGuard("SeqAct_ChangeCollision");
+    TpPrefer(g_to.pc[1]);TpStreamGuard("interaction");TpStreamGuard("SeqAct_ChangeCollision");
     for(int i=0;i<4;i++){clockMs+=200;TpSample(g_to);}
     TickRally(g_to);assert(h[0]==0 && g[0]==1520);
     clockMs+=400;TpSample(g_to);
     g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
-    TickRally(g_to);assert(h[0]>=500 && g[0]==1520);
+    TickRally(g_to);assert(h[0]==0 && g[0]==1520); // all trail points precede the collision
+    auto step=[&](bool fresh=true) {
+        clockMs+=200;TpSample(g_to);
+        if(fresh){g_gp[0].pid=2;g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);}
+    };
+    auto door=[&](int actor,bool trigger,bool panel) {
+        g_to.ngame=0;TpSample(g_to);g_to.ngame=1;
+        float* lead=actor?g:h;float* tail=actor?h:g;
+        lead[0]=200;tail[0]=0;
+        for(int i=0;i<8;i++)step();
+        if(panel){TpPrefer(g_to.pc[actor]);TpStreamGuard("interaction");}
+        TpStreamGuard(trigger?"SeqAct_ChangeCollision":"SeqAct_SetActiveCheckpoint");
+        for(int i=0;i<10;i++){lead[0]+=90;step();}
+    };
+    before=moves;
+    door(1,false,true);TickRally(g_to);assert(moves==before);
+    door(1,true,false);TickRally(g_to);assert(moves==before);
+    door(1,true,true);
+    g_gp[0].at-=500;TickRally(g_to);assert(moves==before);
+    step();step();g_gp[0].p[0]-=240;TickRally(g_to);assert(moves==before);
+    step();step();h[0]=130;TickRally(g_to);assert(moves==before);
+    door(1,true,true);TickRally(g_to);assert(h[0]>=500 && g[0]==1100 && moves==before+1);
+    door(0,true,true);TickRally(g_to);assert(g[0]>=500 && h[0]==1100 && moves==before+2);
+    door(0,true,true);guest[8]=1;TickRally(g_to);guest[8]=0;assert(moves==before+2);
+    door(1,true,true);g_waitingGuest=true;TickRally(g_to);g_waitingGuest=false;assert(moves==before+2);
+    door(1,true,true);TpStreamGuard("SeqAct_Teleport");TickRally(g_to);assert(moves==before+2);
+    door(1,true,true);clockMs+=800;step();for(int i=0;i<8;i++)step();
+    assert(!doorAnchor);TickRally(g_to);assert(moves==before+2);
+    door(1,true,true);for(int i=0;i<52;i++)step();
+    assert(TpLeaderActive(g_to,clockMs));TickRally(g_to);assert(moves==before+2);
     DeleteCriticalSection(&g_gpCs);
-    puts("PASS movement: refused landing, deep fall, cooldown, PID, stale reports, correction, trail, travel");
+    puts("PASS movement: refused landing, deep fall, cooldown, PID, stale reports, correction, trail, travel, host/guest doors");
 }
 '''
 
