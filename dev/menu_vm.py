@@ -298,9 +298,10 @@ class State:
                 val=pop();key=pop();obj=pop()
                 if type(obj)==list and key==len(obj):obj.append(val)
                 else:obj[key]=val
-            elif k in (11,16,17,63,71,72,73,102,103):
+            elif k in (11,13,16,17,63,71,72,73,102,103):
                 y=pop();x=pop()
                 if k==11:z=num(x)-num(y)
+                if k==13:z=num(x)/num(y)
                 if k==16:z=bool(x and y)
                 if k==17:z=bool(x or y)
                 if k==63:z=num(x)%num(y)

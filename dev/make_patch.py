@@ -86,7 +86,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Fail if the checked-in patch is stale')
     args = parser.parse_args()
-    from native_panel import new
+    from native_panel import local_movie, make
+    new = make(local_movie())
     path = Path(__file__).with_name('PartyPatch.cs')
     previous = path.read_text(encoding='utf8')
     result = generate(new, previous)

@@ -31,7 +31,48 @@ static int o_recvfrom(SOCKET,char* dest,int len,int flags,sockaddr* from,int* si
     peer->sin_addr.s_addr=htonl(INADDR_LOOPBACK);peer->sin_port=htons(7778);
     *size=sizeof(*peer);return (int)data.size();
 }
-"""+sync[sync.index("static const char kSyncMagic"):sync.index("static void TexSyncQueue")]+sync[sync.index("struct GuestPos"):sync.index("static int PriPlayerId")]+sync[sync.index("static void SyncInit() {"):sync.index("typedef void* (__fastcall* PFN_GRealloc")]+cpp[start:cpp.index("\n}",start)+2]+r"""
+"""+sync[sync.index("static const char kSyncMagic"):sync.index("static void TexSyncQueue")]+sync[sync.index("struct GuestPos"):sync.index("static int PriPlayerId")]+sync[sync.index("static void SyncInit() {"):sync.index("typedef void* (__fastcall* PFN_GRealloc")]+sync[sync.index("struct ReceivedSnapshot"):sync.index("static void TickSync(const TickObjs& t) {")]+cpp[start:cpp.index("\n}",start)+2]+r"""
+static void BenchmarkReads(int fps) {
+    AppliedSnapshot applied={};
+    int copies=0;
+    constexpr int seconds=30;
+    constexpr int snapshots=4*seconds;
+    int slot=-1;
+    strcpy_s(g_syncRx,"FOCS1\nseq=1\n");
+    for(int frame=0;frame<fps*seconds;++frame) {
+        DWORD now=frame*1000u/fps;
+        if((int)(now/250)!=slot) {
+            slot=now/250;
+            g_syncRxAt=now;
+            g_syncRxSeq=slot+1;
+        }
+        ReceivedSnapshot received;
+        char output[sizeof(g_syncRx)]={};
+        auto result=ReadGuestSnapshot(now,true,"L01",applied,received,output);
+        if(result==SnapshotRead::fresh) {
+            ++copies;
+            assert(!strcmp(output,g_syncRx));
+            applied.stamp=received;
+            strcpy_s(applied.map,"L01");
+        } else {
+            assert(result==SnapshotRead::unchanged && !output[0]);
+        }
+    }
+    assert(copies==snapshots);
+    printf("%d Hz, %d s: %d -> %d copies, %u -> %u bytes\n",fps,seconds,
+           fps*seconds,copies,(unsigned)(fps*seconds*sizeof(g_syncRx)),(unsigned)(copies*sizeof(g_syncRx)));
+    ReceivedSnapshot received;
+    char output[sizeof(g_syncRx)]={};
+    // Let the caller inspect the map again after a local transition.
+    assert(ReadGuestSnapshot(g_syncRxAt+1,true,"L02",applied,received,output)==SnapshotRead::fresh);
+    assert(ReadGuestSnapshot(g_syncRxAt+1,false,"L01",applied,received,output)==SnapshotRead::fresh);
+    assert(ReadGuestSnapshot(g_syncRxAt+2000,true,"L01",applied,received,output)==SnapshotRead::unavailable);
+    ++g_syncGeneration;
+    assert(ReadGuestSnapshot(g_syncRxAt+1,true,"L01",applied,received,output)==SnapshotRead::fresh);
+    --g_syncGeneration;
+    ++g_syncRxAt;
+    assert(ReadGuestSnapshot(g_syncRxAt+1,true,"L01",applied,received,output)==SnapshotRead::fresh);
+}
 int main(){
     SyncInit();char data[2048];sockaddr_in addr={};int len=sizeof(addr);
     auto next=[&](int flags){return h_recvfrom(9,data,sizeof(data),flags,(sockaddr*)&addr,&len);};
@@ -59,12 +100,19 @@ int main(){
     peer.seen=stale;
     assert(feed("FOCS1\nseq=18\npartial") && g_syncRxSeq==17 && peer.seen==stale);
     assert(feed("FOCS1\nseq=18\n") && g_syncRxSeq==18 && GetTickCount()-peer.seen<1000);
+    DWORD preserved=g_syncRxAt;
+    assert(feed("FOCS1\nseq=18\nlate=1\n") && g_syncRxAt==preserved && !strstr(g_syncRx,"late"));
+    // Skip 19, then deliver 21 before 20. The mailbox keeps the newest.
+    assert(feed("FOCS1\nseq=21\n") && g_syncRxSeq==21);
+    assert(feed("FOCS1\nseq=20\n") && g_syncRxSeq==21);
     g_guestLoadedAt=GetTickCount();assert(StoryGuestLoaded());
     SyncClosed(8);assert(g_syncSock==9 && g_gp[0].pid==3 && !g_syncGeneration);
     SyncClosed(9);assert(g_syncSock==INVALID_SOCKET && !g_syncRxSeq && !g_syncNPeers && !g_syncRx[0]);
     assert(g_syncGeneration==1 && !StoryGuestLoaded() && !g_gp[0].pid && !g_ready[0].epoch);
     input.push_back("FOCS1\nseq=1\n");input.push_back("new");
     assert(next(0)==3 && g_syncRxSeq==1 && !memcmp(data,"new",3));
+    BenchmarkReads(60);
+    BenchmarkReads(144);
     puts("PASS: queue saturation, peek, stale snapshots, socket reuse");
 }
 """

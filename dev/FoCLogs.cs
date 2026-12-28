@@ -60,6 +60,7 @@ sealed class FoCLogs : Form {
         else if(v.StartsWith("lobby: relay gone")) v="lobby: relay ended";
         else if(v.StartsWith("lobby: joining")) v="lobby: joining";
         else if(v.StartsWith("sync: objective")) v=v.Split('\'')[0];
+        else if(v=="guard: LookInversionTutorial remote controller has no dialog owner, completing action") {}
         else if(!keep.IsMatch(v) || sensitive.IsMatch(v)) return null;
         return m.Groups[1].Value+"ms "+ids.Replace(v,"[id]");
     }
@@ -194,7 +195,7 @@ sealed class FoCLogs : Form {
                                 if(clean.Contains("lobby: created")||clean.Contains("lobby: joining"))hasRelay=true;
                                 if(++count>500000){w.WriteLine("limit reached");break;}
                                 if(clean.Contains("ms partyui: build ")){
-                                    Match build=Regex.Match(clean,@"^\d+ms partyui: build (\d{1,4}\.\d{1,4}\.\d{1,4}(?: Dev)?)(?: Trace| Team)?$");
+                                    Match build=Regex.Match(clean,@"^\d+ms partyui: build (\d{1,4}\.\d{1,4}\.\d{1,4}(?: Dev)?)(?: Trace| Campaign| Team(?: Restart-Fuse Test \d{1,3})?)?$");
                                     gameBuild=build.Success?build.Groups[1].Value:null;
                                     variant=build.Success?clean.Substring(clean.IndexOf("build ",StringComparison.Ordinal)+6):null;
                                 }

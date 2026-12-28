@@ -1,14 +1,20 @@
 # Fall of Cybertron Co-op
 
-**Play the Transformers: Fall of Cybertron campaign together with your friends — up to 5 players, over Steam.**
+**Play the Transformers: Fall of Cybertron campaign with friends over Steam.**
 
 English | [Русский](README.ru.md)
+
+## Team 1.0.9 development playtest
+
+The Team playtest targets Steam Build 12831 with a lobby for 1–4 players. The campaign checks below require the same build on every PC. See the [local test guide](dev/README.md) and [campaign verification matrix](dev/campaign-validation.md) for current coverage, known issues and rollback.
+
+Start the two-PC playtest with Restart-Fuse Test 2. It includes a host crash guard for the look inversion tutorial, story fuse logging and a fix for ambiguous visual event labels. The installer and rollback passed offline checks. Test 1 is the comparison build for visual regressions. The revised panel and the guest snapshot optimization are source changes awaiting packaging and live verification. See the [draft release notes](dev/release-notes-draft.md).
 
 ![Four players in one lobby](docs/img/lobby.jpg)
 
 ## What it does
 
-- **Co-op campaign for up to 5 players.** One player hosts, friends join, and you go through the story together.
+- **Earlier playtest.** The instructions in this section describe the legacy playtest. One player hosts and friends join through Steam.
 - **Everything goes through Steam.** No IP addresses, no port forwarding: friends find your game in the in-game menu.
 - **Same world for everyone.** Enemies, damage and story events are shared; cutscenes play for everybody at the same
   time, and after a scene the whole team continues together.

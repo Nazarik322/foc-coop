@@ -81,7 +81,7 @@ int main() {
     tick(2000); tick(); tick();
     assert(accepted == 2);
     send("Texture_2 0 L03"); tick();
-    chapter = "L03"; tick();
+    chapter = "L03"; tick(); tick(); tick();
     assert(accepted == 3);
     send("Shake_3 0 L03"); tick();
     slots[1] = &shake; tick(2000); tick(); tick();
@@ -93,6 +93,15 @@ int main() {
     assert(g_kmHead - g_kmTail == 256);
     ++g_guestLoadedEpoch;tick();
     assert(g_kmHead==g_kmTail && accepted==3);
+    Obj duplicate = {"Toggle_1", "SeqAct_ToggleHidden"};
+    slots[1] = &duplicate;
+    send("Toggle_1 0 L04"); tick();
+    assert(accepted==3); // partial scan has seen only the first copy
+    tick(); tick();
+    assert(accepted==3); // both packages contain this label
+    slots[1] = &other;
+    tick(1800); tick(); tick();
+    assert(accepted==4 && lastInput==0);
     DeleteCriticalSection(&g_syncCs);
 }
 '''
@@ -111,7 +120,7 @@ def main(root):
             f'@echo off\ncall "{vc}" >nul || exit /b 1\n'
             'cl /nologo /EHsc /utf-8 /W3 stream.cpp || exit /b 1\nstream.exe\n')
         subprocess.run(['cmd.exe','/d','/c','test.cmd'], cwd=work, check=True, timeout=60)
-    print('PASS: sublevel retry, load gating, slot reuse, map changes, TTL, bounded queue')
+    print('PASS: sublevel retry, duplicate labels, load gating, slot reuse, map changes, TTL, bounded queue')
 
 if __name__ == '__main__':
     main(Path(sys.argv[1] if len(sys.argv)>1 else '.'))

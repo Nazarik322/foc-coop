@@ -113,7 +113,10 @@ def watch(paths,seconds):
         time.sleep(min(.5,max(0,until-time.monotonic())))
 
 def main():
-    parser=argparse.ArgumentParser()
+    if sys.argv[1:2]==['pair']:
+        from pair_logs import main as compare_pair
+        return compare_pair(sys.argv[2:])
+    parser=argparse.ArgumentParser(epilog="Use 'diagnose.py pair --help' to compare two offline gameplay exports.")
     parser.add_argument('--game',type=Path,default=BASE.parent.parent)
     parser.add_argument('--steam-logs',type=Path,default=Path(os.environ.get('FOC_STEAM_LOGS',BASE.parents[4]/'logs')))
     parser.add_argument('--trace',type=Path,action='append',default=[])

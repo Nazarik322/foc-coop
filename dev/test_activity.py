@@ -60,7 +60,7 @@ bool PawnDowned(BYTE*){return false;}
 bool SceneScripted(BYTE*){return false;}
 bool Rd(BYTE*,int){return true;}
 int ReadActions(BYTE*){return 73;}
-"""+sync[sync.index("static int SyncGetInt(const"):sync.index("static void PostKey(",sync.index("static int SyncGetInt(const"))]+sync[sync.index("static int StoryPacket("):sync.index("static void TickSync(const TickObjs& t) {")]+trace[trace.index("static void TickSoloAudit("):trace.index("static void TickTraceAll(")]+r"""
+"""+sync[sync.index("static int SyncGetInt(const"):sync.index("static void PostKey(",sync.index("static int SyncGetInt(const"))]+sync[sync.index("static int StoryPacket("):sync.index("struct ReceivedSnapshot")]+trace[trace.index("static void TickSoloAudit("):trace.index("static void TickTraceAll(")]+r"""
 int main(){
     for(auto c:{"SeqEvent_LOS","SeqEvent_PickupStatusChange","TnSeqEvent_Interact","SeqEvent_Touch","SeqAct_SetActiveCheckpoint","TnSeqAct_AiUseInteract","SeqAct_SetWeaponAmmo"})storyActivity.note(c);
     assert(storyActivity.revision==5 && storyActivity.focused(4099) && !storyActivity.focused(4100));

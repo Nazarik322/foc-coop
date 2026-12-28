@@ -1121,6 +1121,39 @@ struct ProgressStamp {
     bool guest;
 };
 static ProgressStamp progressStamp;
+
+struct ReceivedSnapshot {
+    LONG generation;
+    LONG sequence;
+    DWORD at;
+};
+
+struct AppliedSnapshot {
+    ReceivedSnapshot stamp;
+    char map[96];
+    bool matches(const ReceivedSnapshot& current,const char* gameMap) const {
+        return current.sequence==stamp.sequence && current.generation==stamp.generation &&
+               current.at==stamp.at && !_stricmp(gameMap,map);
+    }
+};
+
+enum class SnapshotRead { unavailable, unchanged, fresh };
+static SnapshotRead ReadGuestSnapshot(DWORD now,bool lobbyGuest,const char* map,
+                                      const AppliedSnapshot& applied,ReceivedSnapshot& stamp,char* out) {
+    SnapshotRead result=SnapshotRead::unavailable;
+    EnterCriticalSection(&g_syncCs);
+    stamp={g_syncGeneration,g_syncRxSeq,g_syncRxAt};
+    if(g_syncRx[0] && now-stamp.at<2000) {
+        if(lobbyGuest && applied.matches(stamp,map)) result=SnapshotRead::unchanged;
+        else {
+            memcpy(out,g_syncRx,sizeof(g_syncRx));
+            result=SnapshotRead::fresh;
+        }
+    }
+    LeaveCriticalSection(&g_syncCs);
+    return result;
+}
+
 static void TickSync(const TickObjs& t) {
     TickEscalationRules(t);
     if (!g_waitingGuest && !g_loadFailed) TickCinematic(t);
@@ -1167,9 +1200,12 @@ static void TickSync(const TickObjs& t) {
     }
     // guest: tell the host when ready, apply the latest snapshot
     SendPos(t);
-    char snap[1200]; DWORD receivedAt; LONG generation;
-    EnterCriticalSection(&g_syncCs); memcpy(snap, g_syncRx, sizeof(snap)); receivedAt=g_syncRxAt; generation=g_syncGeneration; LeaveCriticalSection(&g_syncCs);
-    if (!snap[0] || now-receivedAt>=2000) { g_guestLoadedAt=0; return; }
+    static AppliedSnapshot applied={};
+    ReceivedSnapshot received;
+    char snap[sizeof(g_syncRx)];
+    SnapshotRead read=ReadGuestSnapshot(now,g_lobbyGuest,map,applied,received,snap);
+    if(read==SnapshotRead::unavailable) { g_guestLoadedAt=0; return; }
+    if(read==SnapshotRead::unchanged) return;
     char hmap[96]; SyncGetStr(snap + sizeof(kSyncMagic) - 2, "map", hmap, sizeof(hmap));
     if (_stricmp(hmap, map) != 0) {
         static DWORD mismatch;
@@ -1178,7 +1214,12 @@ static void TickSync(const TickObjs& t) {
     }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);
-    if (generation!=g_syncGeneration || (g_lobbyGuest && !NewStorySnapshot(epoch,SyncGetInt(body,"seq",0),now,generation))) return;
+    LONG generation=received.generation;
+    if (generation!=g_syncGeneration || (g_lobbyGuest && !NewStorySnapshot(epoch,received.sequence,now,generation))) return;
+    if(g_lobbyGuest) {
+        applied.stamp=received;
+        strcpy_s(applied.map,map);
+    }
     SendReady(t,map,epoch);
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
@@ -1186,7 +1227,7 @@ static void TickSync(const TickObjs& t) {
         if(g_ptrace) PacketAudit("guest_wait",snap,(int)strlen(snap),0,0);
         return;
     }
-    progressStamp={epoch,SyncGetInt(body,"seq",0),1,generation,now,true};
+    progressStamp={epoch,received.sequence,1,generation,now,true};
     if(g_ptrace) PacketAudit("guest_accepted",snap,(int)strlen(snap),0,0);
     if(g_lobbyGuest && !_stricmp(map,"L01_TheExodus_BASE_m"))
         TutorialActions(t,epoch,SyncGetInt(body,"actions",-1));

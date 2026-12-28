@@ -1665,7 +1665,7 @@ static void InstallHooks() {
 
 // ---------------------------------------------------------------- crash reporting
 static HMODULE g_self = nullptr;                 // this DLL
-static volatile LONG g_guardHits[7];             // VEH guards below, in order
+static volatile LONG g_guardHits[8];             // VEH guards below, in order
 static volatile LONG g_excExe = 0, g_excBenign = 0, g_excSelf = 0, g_dumps = 0;
 static volatile LONG g_crashTest = 0;            // set by the `crashtest` command: dump on our own test fault
 static const unsigned long kBenignFaultRva = 0x15432c;   // the game writes to null here once at startup and handles it
@@ -1721,6 +1721,66 @@ static void LogRegObjects(CONTEXT* c) {
     DWORD* sp = (DWORD*)c->Esp;
     for (int i = 0; i < 48 && Rd(sp + i, 4); i++) if (ObjAt(sp[i], o, sizeof(o)) && k + 180 < sizeof(line)) k += _snprintf_s(line + k, sizeof(line) - k, _TRUNCATE, " [esp+%x]=%s", i * 4, o);
     Log("%s", line);
+}
+
+static bool IsLocalPC(BYTE* pc); // gametick.inc
+
+// Steam 12831, LookInversionTutorial. A remote campaign controller can lack
+// the dialog owner at +0x6ac. Returning a null dialog would fault at 0x794332.
+// Resume outside VEH on the original caller frame. Release both temporary
+// strings in the same order and SEH states as 0x79426b..0x79429f, then use
+// the game's existing completion path (which restores the caller registers).
+static __declspec(naked) void FinishLookTutorial() {
+    __asm {
+        mov esi, eax
+        mov ebp, edx
+        mov byte ptr [esp+84h], 1
+        mov eax, [esp+14h]
+        test eax, eax
+        jz secondString
+        push eax
+        call esi
+        add esp, 4
+    secondString:
+        mov dword ptr [esp+84h], -1
+        mov eax, [esp+20h]
+        test eax, eax
+        jz complete
+        push eax
+        call esi
+        add esp, 4
+    complete:
+        jmp ebp
+    }
+}
+
+static bool RecoverLookTutorial(EXCEPTION_POINTERS* ep, DWORD base) {
+    const EXCEPTION_RECORD& fault = *ep->ExceptionRecord;
+    CONTEXT* c = ep->ContextRecord;
+    if (!c || fault.ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+        fault.NumberParameters < 2 || fault.ExceptionInformation[0] != 0 ||
+        fault.ExceptionInformation[1] != 0x88 || c->Eip != base + 0x24468c ||
+        (DWORD)fault.ExceptionAddress != c->Eip || c->Edi != 0x10 || c->Ecx != 0x10)
+        return false;
+
+    // Four pushed registers, return address, two FString references and a flag.
+    const DWORD* sp = (const DWORD*)c->Esp;
+    const DWORD caller = c->Esp + 0x20;
+    if (!Rd(sp, 0x20 + 0x88) || sp[4] != base + 0x394269 ||
+        sp[5] != caller + 0x14 || sp[6] != caller + 0x20 || sp[7] != 1 ||
+        sp[8 + 0x84/4] != 3 || sp[8 + 0x18/4] != 46 || sp[8 + 0x24/4] != 48 ||
+        !Rd((void*)sp[0], 0x94))
+        return false;
+    BYTE* pc = *(BYTE**)(sp[0] + 0x90);
+    if (!Rd(pc, 0x6b0) || *(DWORD*)(pc + 0x6ac) || IsLocalPC(pc)) return false;
+
+    c->Edi = sp[0]; // sequence action, adjusted by +0x10
+    c->Ebx = sp[3];
+    c->Esp = caller;
+    c->Eax = base + 0x2019f0; // engine string deallocator
+    c->Edx = base + 0x394187; // mark complete and activate the normal output
+    c->Eip = (DWORD)FinishLookTutorial;
+    return true;
 }
 
 static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
@@ -1795,6 +1855,12 @@ static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* ep) {
             if (n >= 3) c->Dr7 = 0;   // enough samples
         }
         c->EFlags |= 0x10000;   // resume flag: run the instruction without breaking again
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (g_tutGuard && code == EXCEPTION_ACCESS_VIOLATION &&
+        RecoverLookTutorial(ep, (DWORD)GetModuleHandleW(nullptr))) {
+        if (InterlockedIncrement(&g_guardHits[7]) <= 3)
+            Log("guard: LookInversionTutorial remote controller has no dialog owner, completing action");
         return EXCEPTION_CONTINUE_EXECUTION;
     }
     // null-this guard: ghidra FUN_00c2b010 (input-binding lookup) is called on a null object in a coop campaign.

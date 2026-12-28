@@ -45,12 +45,14 @@ static void TickTrace(const TickObjs& t) {
 static void KMirrorHostOp(BYTE* op, const char* cls);   // kmirror.inc
 // ---------------------------------------------------------------- Kismet activity (host)
 static bool g_isSeqClass[8192]; static bool g_seqClassKnown[8192]; static short g_seqCntOff[8192];   // g_tpTrigCount: scene.inc
+static bool fuseActorClass[8192];
 static bool TraceIsSeqOp(BYTE* o) {
     unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
     if (!g_seqClassKnown[cid]) {
         char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
         if (cn[0]) {
             g_seqClassKnown[cid] = true;
+            fuseActorClass[cid] = !strcmp(cn,"TnInteractFuseBox") || !strcmp(cn,"TnWeaponFuse");
             g_isSeqClass[cid] = strstr(cn, "SeqAct_") || strstr(cn, "SeqEvent_") || strstr(cn, "SeqCond_") || !strcmp(cn, "Sequence");
             // 2026-10-24: events count their firings in SequenceEvent.TriggerCount, not in ActivateCount (+0x70), so the
             // tracker never saw a Touch / Used event (the scene activator, scene.inc)
@@ -83,22 +85,25 @@ static void WatchCrate(BYTE* obj) {
     if(!ObjNameStr(obj,name,sizeof(name)) || strncmp(name,"TnAmmoCratePickupFactory",24)) return;
     crates[ncrates++]={obj,0,false};
 }
-static int PawnWeaponField() {
-    // No largest-offset fallback: a local variable called Weapon is unsafe.
+static int InventoryObjectField(const char* owner,const char* field) {
+    // A function local with the same name is not an object member.
     TArr* go=GObj();
     const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
     int result=0;
     for(int i=0;i<go->Num;i++) {
         BYTE* o=(BYTE*)go->Data[i];
-        if(!o || !NameCandidate(names,o,"Weapon",0)) continue;
+        if(!o || !NameCandidate(names,o,field,0)) continue;
         char cls[64]={},label[64]={};unsigned num=0;
-        if(!ObjNameStr(o,label,sizeof(label),&num) || num || strcmp(label,"Weapon") ||
-           !ClassNameOf(o,cls,sizeof(cls)) || strcmp(cls,"ObjectProperty") || !MirrorOuterIs(o,"Pawn")) continue;
+        if(!ObjNameStr(o,label,sizeof(label),&num) || num || strcmp(label,field) ||
+           !ClassNameOf(o,cls,sizeof(cls)) || strcmp(cls,"ObjectProperty") || !MirrorOuterIs(o,owner)) continue;
         int off=*(unsigned*)(o+0x30)>>20;
         if(off<0x100 || off>0x900 || off%4 || (result && result!=off)) return 0;
         result=off;
     }
     return result;
+}
+static int PawnWeaponField() {
+    return InventoryObjectField("Pawn","Weapon");
 }
 static void ShareReserve(const TickObjs& t,BYTE* crate) {
     int picker=-1;
@@ -181,23 +186,103 @@ static void AuditEquipment(const TickObjs& t) {
         old={pc,pawn,weapon,permissions};
     }
 }
+// Read-only checkpoint evidence. An absent manager, stale link, cycle or
+// unresolved property cannot establish that the story item is missing.
+struct FuseFields {
+    int manager,first,next;
+    int carried(BYTE* pawn) const {
+        if(!manager || !first || !next || !ProbeObject(pawn) || !Rd(pawn+manager,4)) return -1;
+        BYTE* inv=*(BYTE**)(pawn+manager);
+        if(!ProbeObject(inv) || !Rd(inv+first,4)) return -1;
+        BYTE* item=*(BYTE**)(inv+first);
+        for(int count=0;item && count<64;++count) {
+            char cls[96]={};
+            if(!ProbeObject(item) || !ClassNameOf(item,cls,sizeof(cls))) return -1;
+            if(!strcmp(cls,"TnWeaponFuse")) return 1;
+            if(!Rd(item+next,4)) return -1;
+            item=*(BYTE**)(item+next);
+        }
+        return item ? -1 : 0;
+    }
+};
+
+static void AuditFuse(const TickObjs& t,bool preview,DWORD now) {
+    static FuseFields fields;
+    static DWORD retry,last,sample;
+    static BYTE* previousPawn[16];
+    static int previous[16],epoch=-1;
+    int load=preview?0:t.ngame?g_readyEpoch:g_guestLoadedEpoch;
+    if(epoch==load && now-sample<200) return;
+    sample=now;
+    // Spread property discovery across ticks and retry only missing metadata.
+    static unsigned cursor;
+    if(!retry || now-retry>=5000) {
+        retry=now;
+        switch(cursor++%3) {
+        case 0: if(!fields.manager) fields.manager=InventoryObjectField("Pawn","InvManager"); break;
+        case 1: if(!fields.first) fields.first=InventoryObjectField("InventoryManager","InventoryChain"); break;
+        case 2: if(!fields.next) fields.next=InventoryObjectField("Inventory","Inventory"); break;
+        }
+    }
+    bool full=epoch!=load || now-last>=5000;
+    if(full) {epoch=load;last=now;}
+    for(int i=0;i<t.npc && i<16;++i) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc)) continue;
+        BYTE* pawn=PawnOf(pc);
+        int carried=fields.carried(pawn);
+        if(!full && previousPawn[i]==pawn && previous[i]==carried) continue;
+        previousPawn[i]=pawn;
+        previous[i]=carried;
+        Log("activity: fuse mode=%s epoch=%d seq=%d index=%d local=%d pawn=%d carried=%d fields=%d",
+            preview?"solo":t.ngame?"host":"guest",load,preview?0:progressStamp.sequence,
+            i,(int)IsLocalPC(pc),(int)!!pawn,carried,(int)(fields.manager && fields.first && fields.next));
+    }
+}
+
+// The two L01 packages reuse the same GiveInventory and DestroyInventoryWeapons
+// labels. Record the upstream nodes as well, including on the first scan.
+static void AuditFuseOp(BYTE* op,bool preview,bool baseline,int count) {
+    static const struct { unsigned number; const char* name; } watched[]={
+        {3285,"SeqAct_GiveInventory"},{6928,"SeqAct_DestroyInventoryWeapons"},
+        {11300,"SeqEvent_PlayerSpawned"},{7412,"SeqAct_Gate"},
+        {11319,"SeqEvent_RemoteEvent"},{14074,"SeqEvent_RemoteEvent"},
+        {12493,"TnSeqEvent_WalkToLocation"},{60,"SeqAct_Interp"}
+    };
+    unsigned number=*(unsigned*)(op+4)&0x3fff;
+    for(const auto& node:watched) {
+        if(number!=node.number+1) continue;
+        char name[96]={};
+        if(!ObjNameStr(op,name,sizeof(name)) || strcmp(name,node.name)) continue;
+        Log("activity: fuse_op mode=%s epoch=%d seq=%d baseline=%d op=%s_%u count=%d",
+            preview?"solo":"host",preview?0:g_readyEpoch,preview?0:progressStamp.sequence,
+            (int)baseline,name,node.number,count);
+        break;
+    }
+}
+
 static void TickKismetLog(const TickObjs& t,bool preview=false) {
     static BYTE* ops[12000]; static int cnt[12000]; static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
     static DWORD lastCheck = 0;
     // 2026-10-25 real test: the host hitched 74-85 ms (slow: TickTraceAll, 33 times) - every op found was compared with
     // all collected ops (up to 12000) one by one; a hash set now
     static std::unordered_set<BYTE*> have;
+    char map[96]; MapName(t, map, sizeof(map));
+    bool fuseAudit=g_ptrace && !_stricmp(map,"L01_TheExodus_BASE_m");
+    if(fuseAudit) AuditFuse(t,preview,GetTickCount());
     if (t.ngame < 1) return;
     static BYTE* game=nullptr;
     static bool solo;
     static int storyLoad=-1;
+    static int boxes,hiddenBoxes,fuses;
+    static int lastBoxes=-1,lastHidden=-1,lastFuses=-1;
     if (game!=t.game[0] || solo!=preview || (!preview && storyLoad!=g_readyEpoch)) {
+        lastBoxes=lastHidden=lastFuses=-1;
         storyLoad=g_readyEpoch;
         if(!preview) {g_chapSeq=g_chapNum=0;g_scriptDownAt=0;}
         solo=preview; game=t.game[0]; lastMap[0]=0; nops=scanPos=ncrates=0; have.clear();
     }
     TArr* go = GObj();
-    char map[96]; MapName(t, map, sizeof(map));
     if (strcmp(map, lastMap)) { if(preview) previewEvents={}; else storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
     static int load=-1;
     static BYTE* crateWorld;
@@ -212,16 +297,41 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     }
     // collect: 20000 objects per tick; drop entries whose slot was freed
     int to = scanPos + (preview?8192:20000); if (to > go->Num) to = go->Num;
+    if(!scanPos) boxes=hiddenBoxes=fuses=0;
     for (int i = scanPos; i < to && nops < 12000; i++) {
         BYTE* o = (BYTE*)go->Data[i];
         if(o && crateClass && (*(unsigned*)(o+0x14)&0x1fff)==crateClass) WatchCrate(o);
-        if (!o || !TraceIsSeqOp(o)) continue;
+        if (!o) continue;
+        if (!TraceIsSeqOp(o)) {
+            if(fuseAudit && fuseActorClass[*(unsigned*)(o+0x14)&0x1fff] && ProbeObject(o)) {
+                char label[80]={},cls[80]={};
+                if(!ObjNameStr(o,label,sizeof(label)) || !strncmp(label,"Default__",9) ||
+                   !ClassNameOf(o,cls,sizeof(cls))) continue;
+                if(!strcmp(cls,"TnWeaponFuse")) ++fuses;
+                if(!strcmp(cls,"TnInteractFuseBox") && Rd(o+0x84,4)) {
+                    ++boxes;
+                    if(*(DWORD*)(o+0x84)&4) ++hiddenBoxes;
+                }
+            }
+            continue;
+        }
         if (have.count(o)) continue;
         char nm[80]; if (!ObjNameStr(o, nm, sizeof(nm)) || !strncmp(nm, "Default__", 9)) continue;
+        // A restart rebuilds the watch list after the engine may have already
+        // fired the checkpoint chain. Record the baseline without replaying it.
         ops[nops] = o; cnt[nops] = TraceCount(o); nops++; have.insert(o);
+        if(fuseAudit) AuditFuseOp(o,preview,true,cnt[nops-1]);
     }
     if(preview && scanPos==0 && !lastCheck) Log("activity: solo baseline slots=%d",go->Num);
     scanPos = to >= go->Num ? 0 : to;
+    if(fuseAudit && !scanPos && nops<12000 &&
+       (boxes!=lastBoxes || hiddenBoxes!=lastHidden || fuses!=lastFuses)) {
+        Log("activity: fuse_scan mode=%s epoch=%d boxes=%d hidden=%d instances=%d",
+            preview?"solo":"host",preview?0:g_readyEpoch,boxes,hiddenBoxes,fuses);
+        lastBoxes=boxes;
+        lastHidden=hiddenBoxes;
+        lastFuses=fuses;
+    }
     DWORD now = GetTickCount(); if (now - lastCheck < 200) return; lastCheck = now;
     TickCrates(t,now,preview);
     for (int k = 0; k < nops; k++) {
@@ -230,6 +340,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         int c = TraceCount(o);
         if (c == cnt[k]) continue;
         int was = cnt[k]; cnt[k] = c;
+        if(fuseAudit) AuditFuseOp(o,preview,false,c);
         if (c < was) continue;
         char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
         // A checkpoint can trigger hundreds of cosmetic ops together. Bound

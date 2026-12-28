@@ -3,10 +3,10 @@
 Requires the local source movie used by native_panel. No game or Steam launch.
 """
 from menu_vm import State, decode, h, tag_seq
-from native_panel import new, panel, local_movie
+from native_panel import panel, local_movie, make
 
 
-def decode_movie():
+def decode_movie(new):
     sprites = {h(new, s): tag_seq(new, s+4, e)
                for code, s, e in tag_seq(new, 21, len(new))
                if code == 39 and h(new, s) in (363, 381)}
@@ -46,6 +46,9 @@ class Session(State):
         assert any(has(row,'campaignMenuLoader_mc') for row in route[:end])
         assert not any(has(row,'openMultiplayerMenu') for row in route[:end])
 
+        self.attach_panel()
+
+    def attach_panel(self):
         from menu_vm import Clip
         self.invoke(self.me,'attachMovie',['fcRosterPanel','fcRoster',5])
         for name in ['confirm','cancel','logs']:
@@ -86,12 +89,12 @@ class Session(State):
         self.invoke(self.panel[name], 'onRelease', [])
 
 
-def verify(programs, ru):
-    solo = Session(programs, ru, False)
+def verify(programs, ru, session=Session):
+    solo = session(programs, ru, False)
     assert 'fcSteam' not in solo.g and not solo.panel['_visible']
     assert solo.screen['_xscale'] == 100
 
-    s = Session(programs, ru)
+    s = session(programs, ru)
     assert not s.panel['join']['fallback']['_visible']
     for action in ['onRollOver','onPress','onReleaseOutside']:
         s.invoke(s.panel['join'],action,[])
@@ -164,7 +167,7 @@ def verify(programs, ru):
     assert s.poll(1, 2, 13) == 4105
     assert not s.log
 
-    guest = Session(programs, ru)
+    guest = session(programs, ru)
     guest.poll(0)
     guest.press('join')
     assert guest.poll(7) == 4102
@@ -199,7 +202,7 @@ def verify(programs, ru):
     assert guest.poll(2, 2) == 0 and not guest.panel['_visible']
 
 
-def play_path(programs, native):
+def play_path(programs, native, session=Session):
     # Feed commands emitted by the generated AVM1 onRelease handlers directly
     # to the compiled DLL action handler. Only the engine and Steam are stubs.
     import subprocess, tempfile
@@ -227,7 +230,7 @@ int main(int argc,char** argv){
         subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc /I"{inc}" play.cpp',cwd=work,shell=True,check=True)
         for count in range(1,5):
             for ru in (True,False):
-                s=Session(programs,ru)
+                s=session(programs,ru)
                 s.poll(0)
                 s.click()
                 create=s.poll(0)-4100
@@ -247,6 +250,7 @@ int main(int argc,char** argv){
 if __name__ == '__main__':
     import sys
     from foc_panel import BASE,unpack
+    new=make(local_movie())
     components=unpack((BASE/'UI_GFxShared_p.xxx').read_bytes())
     assert b'mc_panelButtonSlim\0' in components and b'mc_buttonHintBar\0' in components
     assert b'../_Shared/SharedComponents.swf\0\x01\0\x01\0\x87\x02mc_panelButtonSlim\0' in new
@@ -258,7 +262,7 @@ if __name__ == '__main__':
         if sid not in (635,642,646,651):continue
         placements[sid]=[h(new,a+3) for tag,a,b in tag_seq(new,start+4,end) if tag==26]
     assert 366 in placements[635] and all(647 in placements[k] for k in (642,646,651))
-    programs = decode_movie()
+    programs = decode_movie(new)
     if len(sys.argv)>1: play_path(programs,sys.argv[1])
     for lang in (True, False):
         verify(programs, lang)

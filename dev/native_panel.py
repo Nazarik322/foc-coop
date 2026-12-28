@@ -2,9 +2,13 @@
 from foc_panel import *
 
 VERSION='1.0.9 Dev'
+ROSTER_NAME_WIDTH=222
 
 def panel(m):
-    a=Asm(m,89929)
+    return panel_actions(Asm(m,89929))
+
+
+def panel_actions(a):
     chapter_dispatch(a)
     p,get,setv,call=a.p,a.member,a.set,a.call
     g=a.var('_global')
@@ -61,6 +65,7 @@ def panel(m):
         slot=get(clip,'slot'+str(i))
         init+=text(clip,'no'+str(i),p('0'+str(i+1)))+setv(slot,'_alpha',p(0))
         init+=setv(slot,'onRollOver',fn(setv(r(1),'_alpha',p(25))))+setv(slot,'onRollOut',fn(setv(r(1),'_alpha',p(0))))+setv(slot,'onReleaseOutside',fn(setv(r(1),'_alpha',p(0))))
+        init+=setv(slot,'onDragOut',get(slot,'onRollOut'))
         occupied=prop('countNow')+p(i)+op(103)
         init+=setv(slot,'onRelease',fn(check+iff(state(1),iff(occupied,send(p(60+i)) if i else ret,send(p(4))))))
 
@@ -80,7 +85,7 @@ def panel(m):
         skin=get(me,'skin')
         def paint(active,pressed=False):
             alpha=(100 if primary else 18) if active else 0
-            color=0xffffff if pressed else 0xbbffff if active else 0xffd05b if primary else 0x8af0ff
+            color=0xffffff if pressed else 0xbbffff if active else 0xffd05b if primary else 0xadecf5
             effect=setv(get(me,'glow'),'_alpha',p(alpha))+setv(get(me,'caption'),'textColor',p(color))
             if not primary:
                 method='pressed' if pressed else 'over' if active else 'out'
@@ -93,6 +98,7 @@ def panel(m):
             result+=iff(get(child,'label_txt'),setv(get(child,'label_txt'),'_visible',p(False))+
                         setv(get(btn,'fallback'),'_visible',p(False)))
         for event,action in [('onRollOver',paint(True)),('onRollOut',reset),('onDragOut',reset),
+                             ('onSetFocus',paint(True)),('onKillFocus',reset),
                              ('onReleaseOutside',reset),('onPress',paint(True,True)),('onRelease',reset+check+body)]:
             result+=setv(btn,event,fn(action))
         return result
@@ -131,10 +137,17 @@ def panel(m):
         tick+=setv(get(ob,'who'+j),'textColor',iff(occupied,p(0xe4ffff),p(0x89b6c4)))
         tick+=setv(get(ob,'role'+j),'textColor',iff(occupied,iff(val('ready'+j),p(0x88ffff),p(0xffd05b)) if i else p(0xffd05b),p(0x67c7d7)))
         tick+=text(ob,'who'+j,iff(occupied,iff(nick,nick,p('...')),loc('OPEN SLOT','СВОБОДНО')))
+        name_field=get(ob,'who'+j)
+        name_width=get(name_field,'textWidth')
+        # Preserve the font and the full alias. Fit horizontally only when
+        # the engine reports that this particular string exceeds its field.
+        available=ROSTER_NAME_WIDTH-4
+        tick+=setv(name_field,'_xscale',iff(name_width+p(available)+op(103),
+                                          p(available*100)+name_width+op(13),p(100)))
         ping=val('ping'+j)
         suffix=iff(ping+p(-1)+op(103),add(add(p('  '),ping),loc(' ms',' мс')),p(''))
         role=iff(val('ready'+j),loc('READY','ГОТОВ'),loc('WAITING','ЖДЁМ'))
-        role=iff(eq(val('kick'),p(i)),loc('KICK? CLICK AGAIN','ИСКЛЮЧИТЬ? ЕЩЁ РАЗ'),add(role,suffix))
+        role=iff(eq(val('kick'),p(i)),loc('CLICK AGAIN TO KICK','ПОВТОРИТЕ ДЛЯ ИСКЛ.'),add(role,suffix))
         tick+=text(ob,'role'+j,iff(occupied,role if i else loc('HOST','ХОСТ'),iff(st(1),loc('INVITE VIA STEAM','ПРИГЛАСИТЬ В STEAM'),p(''))))
     tick+=iff(op(52)+val('last')+op(11)+p(2400)+op(103),
               enable('enter',p(False))+label('status','NO MOD RESPONSE','МОД НЕ ОТВЕЧАЕТ')+caption('enter',p('...'))+ret)
@@ -164,19 +177,24 @@ def panel(m):
     tick+=iff(changed,iff(val('chapter')+p(0)+op(103)+val('chapter')+p(14)+op(72)+op(16),
               iff(item,update+setv(ob,'seenChapter',val('chapter'))),setv(ob,'seenChapter',p(0))))
 
-    diff=p('')
-    for i,pair in enumerate([('EASY','ЛЕГКО'),('NORMAL','СРЕДНЕ'),('HARD','ТЯЖЕЛО')]):
-        diff=iff(eq(val('difficulty'),p(i)),add(p('  '),loc(*pair)),diff)
+    def difficulty(value):
+        diff=p('')
+        for i,pair in enumerate([('EASY','ЛЕГКО'),('NORMAL','СРЕДНЕ'),('HARD','ТЯЖЕЛО')]):
+            diff=iff(eq(value,p(i)),add(p('  '),loc(*pair)),diff)
+        return diff
+    diff=difficulty(val('difficulty'))
     tick+=setv(get(ob,'status'),'textColor',iff(val('chapter'),p(0xffd05b),p(0x94ffff)))
     tick+=text(ob,'status',iff(val('chapter'),add(add(loc('CHAPTER ','ГЛАВА '),val('chapter')),diff),loc('SELECT CHAPTER','ВЫБОР ГЛАВЫ')))
     tick+=iff(val('confirmLogs')+op(52)+op(103),text(ob,'hint',iff(st(1),loc('Receive game stats?','Принимать статистику игры?'),loc('Send game stats to host?','Отправлять данные игры хосту?'))))
     tick+=iff(eq(val('failed'),p(-4)),hide('enter',True)+hide('logs',True)+text(ob,'hint',loc('Reopen lobby to replay','Создайте лобби заново'))+ret)
     tick+=iff(st(2)+val('confirmLogs')+op(52)+op(103)+op(18)+op(16),text(ob,'hint',iff(val('chapter'),iff(val('meReady'),loc('Waiting for host','Ждём старта от хоста'),loc('Confirm readiness','Подтвердите готовность')),loc('Host is choosing','Хост выбирает главу'))))
-    tick+=iff(st(2),caption('enter',iff(val('chapter'),iff(val('meReady'),loc('NOT READY','НЕ ГОТОВ'),loc('READY','ГОТОВ')),loc('WAITING FOR HOST','ЖДЁМ ХОСТА')))+ret)
-    tick+=setv(get(ob,'cancel'),'_visible',val('candidate')+val('chapter')+op(17))+caption('cancel',loc('Cancel','Отмена'))
+    tick+=iff(st(2),caption('enter',iff(val('chapter'),iff(val('meReady'),loc('UNREADY','ОТМЕНИТЬ ГОТОВНОСТЬ'),loc('READY','ГОТОВ')),loc('WAITING FOR HOST','ЖДЁМ ХОСТА')))+ret)
+    tick+=setv(get(ob,'cancel'),'_visible',val('candidate')+val('chapter')+op(17))
+    tick+=setv(get(ob,'cancel'),'_y',iff(val('candidate'),p(377),p(424)))+caption('cancel',loc('Cancel','Отмена'))
     tick+=setv(get(ob,'confirm'),'_visible',val('candidate')+p(0)+op(103))+caption('confirm',loc('Confirm','Подтвердить'))
     tick+=setv(get(ob,'enter'),'_visible',val('candidate')+op(18))+caption('enter',loc('PLAY','ИГРАТЬ'))
-    tick+=iff(val('candidate'),text(ob,'status',add(loc('CHAPTER ','ГЛАВА '),val('candidate')))+iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',loc('Confirm below','Подтвердите выбор внизу')))+ret)
+    candidate_status=add(add(loc('CHAPTER ','ГЛАВА '),val('candidate')),difficulty(get(parent,'gameDifficulty')))
+    tick+=iff(val('candidate'),text(ob,'status',candidate_status)+iff(val('confirmLogs')+op(52)+op(103)+op(18),text(ob,'hint',loc('Confirm your selection','Подтвердите выбор')))+ret)
     hint=iff(val('chapter'),iff(val('canPlay'),iff(eq(val('countNow'),p(1)),loc('Solo / invite via a slot','Соло / пригласите через слот'),loc('Squad ready','Отряд готов')),loc('Waiting for readiness','Ждём готовности')),loc('Choose a chapter','Выберите главу'))
     hint=iff(val('failed')+p(0)+op(103),add(loc('Not ready: ','Не готовы: '),missing),hint)
     for reason,en,ru_text in [(-1,'Check Steam invites','Проверьте окно Steam'),(-2,'Connecting players','Подключение игроков'),(-3,'Syncing chapter','Синхронизация главы')]:
@@ -206,7 +224,7 @@ def layout():
         (rgba(0x104452,175),polygon(2,2,310,25,15)),
         (rgba(cyan),polygon(0,0,124,3)),
         (rgba(0x489eae),polygon(131,0,45,2)),
-        (rgba(0x326371),polygon(15,324,284,1)),
+        (rgba(0x326371),polygon(15,303,284,1)),
         (rgba(cyan),polygon(255,493,58,3))])
     defs+=bg
     for sid,fill,edge in [(621,0x123644,gold),(622,0x0b202e,0x497984),(638,0x137082,cyan)]:
@@ -215,13 +233,14 @@ def layout():
             (rgba(edge,115),polygon(263,58,17,1))])
     fields=[(625,196,40,26,cyan),(626,72,29,19,pale,1),
             (627,39,33,20,gold,2),(628,39,33,19,dim,2),
-            (629,222,27,19,pale),(630,222,22,14,gold),(631,222,22,14,dim),
-            (632,252,34,22,gold,2),(633,286,26,14,dim,2),(634,280,25,16,cyan,2)]
+            (629,ROSTER_NAME_WIDTH,27,19,pale),(630,222,22,14,gold),(631,222,22,14,dim),
+            (632,252,34,20,gold,2),(633,280,26,14,pale,2),(634,280,25,16,cyan,2),
+            (653,150,22,12,dim)]
     defs+=b''.join(edit(*v) for v in fields)
     # MainMenuButton uses the 229x47 bracket sprite (366) and gold/cyan text.
     defs+=plate(623,280,49,[(rgba(0x061d28,185),polygon(0,0,280,49,8))])
     defs+=sprite(635,place(623,1,0,0)+native_skin(366,2,0,0,280,49,229,47,'glow')+place(632,3,14,8,'caption'))
-    for sid,width,height,size in [(639,116,26,13),(643,90,23,12),(648,220,32,16)]:
+    for sid,width,height,size in [(639,134,30,15),(643,112,25,13),(648,134,30,15)]:
         defs+=plate(sid,width,height,[(rgba(0x0f3d4d,145),polygon(0,0,width,height))])
         defs+=plate(sid+1,width,height,[(rgba(0x237387,170),polygon(0,0,width,height))])
         defs+=edit(sid+2,width,height,size,cyan,2)
@@ -231,17 +250,17 @@ def layout():
     defs+=sprite(652,place(638,1,0,0))
     body=place(620,1,0,0)+place(625,2,17,8,'heading')+place(626,3,224,13,'count')
     for i in range(4):
-        y=63+65*i
+        y=56+62*i
         row=10+4*i
         body+=place(622 if i else 621,row,17,y)
         body+=place(628 if i else 627,row+1,19,y+15,'no'+str(i))
         body+=place(629,row+2,73,y+4,'who'+str(i))
         body+=place(631 if i else 630,row+3,73,y+31,'role'+str(i))
         body+=place(652,33+i,17,y,'slot'+str(i))
-    body+=place(634,29,17,331,'status')+place(633,31,14,356,'hint')
-    body+=place(635,30,17,385,'enter')+place(651,38,47,449,'join')
-    body+=place(634,32,-786,529,'version')
-    body+=place(642,39,-177,436,'cancel')+place(646,40,207,503,'logs')+place(642,41,-305,436,'confirm')
+    body+=place(634,29,17,307,'status')+place(633,31,17,333,'hint')
+    body+=place(635,30,17,367,'enter')+place(651,38,17,424,'join')
+    body+=place(653,32,17,468,'version')
+    body+=place(642,39,163,424,'cancel')+place(646,40,185,466,'logs')+place(642,41,17,377,'confirm')
     return defs+sprite(636,body)+swf_tag(56,short(1)+short(636)+b'fcRosterPanel\0')
 
 def make(m):
@@ -271,5 +290,3 @@ def local_movie():
 if __name__=='__main__':
     new=make(local_movie())
     print(len(new),digest(new))
-else:
-    new=make(local_movie())

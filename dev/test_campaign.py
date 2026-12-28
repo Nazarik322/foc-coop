@@ -27,7 +27,13 @@ static bool WideIs(BYTE*,const wchar_t*){return true;}
 static void FStrAscii(BYTE* f,char* o,size_t n){strcpy_s(o,n,f==data[3]+60?mission:"UI_FrontEnd_m");}
 static bool activeHost=false;
 static const char* HostMissionMap(){return activeHost ? mission : nullptr;}
-static void ClassNameOf(BYTE* p,char* o,size_t n){strcpy_s(o,n,p==data[2]?"TnCampaignGame":menu?"TnPlayerControllerFrontEnd":"TnPlayerControllerCampaign");}
+static BYTE fuseItem[512],staleItem[512];
+static bool ProbeObject(BYTE* p){return p && p!=staleItem;}
+static bool ClassNameOf(BYTE* p,char* o,size_t n){
+    if(p==fuseItem) strcpy_s(o,n,"TnWeaponFuse");
+    else strcpy_s(o,n,p==data[2]?"TnCampaignGame":menu?"TnPlayerControllerFrontEnd":"TnPlayerControllerCampaign");
+    return true;
+}
 static bool InList(BYTE* p,BYTE* const* a,int n){while(n--)if(a[n]==p)return true;return false;}
 static void Log(const char*,...){}
 static bool StoryGuestCine(BYTE*,int* c){*c=reported;return reported>=0;}
@@ -73,7 +79,26 @@ static unsigned ClassIdByName(const char*){return 11;}
 static bool ClassIsA(BYTE*,BYTE*){return true;}
 static bool visible;
 static void StateName(BYTE*,char* name,size_t n){strcpy_s(name,n,visible?"Pickup":"Sleeping");}
-"""+section("trace","struct CrateSample","static void WatchCrate")+section("trace","static void ShareReserve","static void AuditEquipment")+r"""
+"""+section("trace","struct CrateSample","static void WatchCrate")+section("trace","static void ShareReserve","static void AuditEquipment")+section("trace","struct FuseFields","static void AuditFuse")+r"""
+static void TestFuseInventory(){
+    BYTE host[512]={},guest[512]={},manager[512]={},weapon[512]={};
+    FuseFields fields={256,260,264};
+    assert(fields.carried(host)==-1);
+    *(BYTE**)(host+256)=manager;
+    assert(fields.carried(host)==0);
+    *(BYTE**)(manager+260)=weapon;
+    *(BYTE**)(weapon+264)=fuseItem;
+    assert(fields.carried(host)==1 && fields.carried(guest)==-1);
+    *(BYTE**)(weapon+264)=weapon;
+    assert(fields.carried(host)==-1);
+    *(BYTE**)(weapon+264)=staleItem;
+    assert(fields.carried(host)==-1);
+    *(BYTE**)(weapon+264)=nullptr;
+    assert(fields.carried(host)==0);
+    fields.next=0;
+    assert(fields.carried(host)==-1);
+    puts("PASS: fuse in inventory, missing manager, stale link, cycle and unknown metadata");
+}
 static int requested,loadHud=1,g_syncGeneration=1;
 static bool g_chapterSync=true;
 static bool MoviePlaying(){return false;}
@@ -82,6 +107,7 @@ static bool ShowChapterHud(const TickObjs&,float num,int){++requested;return num
 """+section("story_title","static void ChapterApply(const TickObjs& t, const char* body) {","\n}")+r"""
 }
 int main(){
+    TestFuseInventory();
     TickObjs t={1,0,3,{data[0],data[1]},{data[2]},{data[4],data[3],data[5]}};
     *(BYTE**)(data[0]+0x3b4)=data[5]; scripted=data[0];
     ChapterApply(t,"");clockMs+=1800;ChapterApply(t,"");assert(!requested);

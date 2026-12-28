@@ -221,7 +221,9 @@ static void TickKMirrorGuest(const TickObjs& t) {
     if (!go || !go->Data) return;
     if (ready && !end && now - scannedAt >= 1500) {
         for (int i = 0; i < count; ++i) {
-            if (strcmp(pending[i].map, map) || ops.count(pending[i].label)) continue;
+            if (strcmp(pending[i].map, map)) continue;
+            auto indexed = ops.find(pending[i].label);
+            if (indexed != ops.end() && indexed->second >= 0) continue;
             ops.clear(); cursor = 0; end = go->Num; break;
         }
     }
@@ -232,7 +234,7 @@ static void TickKMirrorGuest(const TickObjs& t) {
             BYTE* o = (BYTE*)go->Data[idx];
             if (!o || !TraceIsSeqOp(o)) continue;
             char lab[96] = ""; ObjLabel(o, lab, sizeof(lab));
-            if (lab[0]) ops[lab] = idx;
+            if (lab[0] && !ops.emplace(lab, idx).second) ops[lab] = -1;
         }
         if (cursor >= end || cursor >= go->Num) { end = 0; scannedAt = now; }
         else if (!received && now - lastTry < 250) return;
@@ -242,9 +244,11 @@ static void TickKMirrorGuest(const TickObjs& t) {
     for (int i = 0; i < count; ++i) {
         KmPending& p = pending[i];
         if (now - p.at >= 30000) { Log("kmirror: expired %s on %s", p.label, p.map); continue; }
-        if (ready && budget && !strcmp(map, p.map)) {
+        // A streamed package can reuse the same label. Wait for the full
+        // scan and retry ambiguous labels once a package has unloaded.
+        if (ready && !end && budget && !strcmp(map, p.map)) {
             auto it = ops.find(p.label);
-            if (it != ops.end()) {
+            if (it != ops.end() && it->second >= 0) {
                 int slot = it->second;
                 BYTE* o = slot >= 0 && slot < go->Num ? (BYTE*)go->Data[slot] : nullptr;
                 if (!KmMatches(o, p)) ops.erase(it);
