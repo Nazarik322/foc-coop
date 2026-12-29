@@ -25,6 +25,24 @@ def wait(d, predicate, timeout=9):
         time.sleep(.08)
     raise TimeoutError((d.name,status(d),(d/'relay.log').read_text(errors='replace')[-350:]))
 
+def published(d, predicate=None, timeout=9):
+    """Wait for a readable publication. A missing go field is never an empty go."""
+    required = {'state','gamePort','writtenAt','go','steamGameDrops','localGameDrops'}
+    return wait(d,lambda s:required.issubset(s) and (predicate is None or predicate(s)),timeout)
+
+def check_unready(host, guest):
+    # Claiming mission.cmd precedes the readiness check and status publication.
+    # Reject an early start on the first readable result, even if the command
+    # has not yet been logged. Never wait for a bad nonempty go to disappear.
+    def rejected(s):
+        if (host/'mission.cmd').exists():
+            return False
+        assert s['go']=='' and s['gamePort']=='0',s
+        return 'mission rejected: party not ready' in (host/'relay.log').read_text(errors='replace')
+    published(host,rejected)
+    observed = published(guest)
+    assert observed['go']=='',observed
+
 def write(d, name, text):
     tmp = d/(name+'.tmp')
     tmp.write_text(text,encoding='ascii')
@@ -129,13 +147,12 @@ def test(root, tmp):
             wait(host,lambda s:not (host/'relay.cmd').exists())
             for bad in ['0 1 7000 L01','%s 1 0 L01'%lobby,'%s 1 7000 invalid'%lobby]:
                 write(host,'mission.cmd',bad)
-                state = wait(host,lambda s:not (host/'mission.cmd').exists() and 'go' in s)
+                state = published(host,lambda s:not (host/'mission.cmd').exists())
                 assert not state['go'] and state['gamePort']=='0'
             write(host,'chapter.cmd',lobby+' 1')
             wait(guest,lambda s:s.get('chapter')=='1')
             write(host,'mission.cmd',f'{lobby} 1 7000 L01_Early')
-            wait(host,lambda s:not (host/'mission.cmd').exists())
-            assert not status(host)['go'] and not status(guest)['go']
+            check_unready(host,guest)
             vote(guest)
             wait(host,lambda s:s.get('readyMask')=='3')
             assert (guest/'ready.mock').read_text()=='6', 'vote failed to survive six queue refusals'
@@ -147,10 +164,10 @@ def test(root, tmp):
                 message = f'{lobby} {seq} {gameport} {mapname}'
                 write(host,'mission.cmd',message)
                 token = f'{seq}|{mapname}'
-                wait(host,lambda s:(host/'relay.log').read_text(errors='replace').count('metadata rejected')>=seq)
+                rolled_back = published(host,lambda s:(host/'relay.log').read_text(errors='replace').count('metadata rejected')>=seq)
                 actual = dict(item.split('=',1) for item in lobby_data.read_text().splitlines() if '=' in item)
                 assert {k:actual[k] for k in previous} == previous, 'partial mission metadata'
-                assert status(host)['go']==status(guest)['go']==previous['go']
+                assert rolled_back['go']==published(guest)['go']==previous['go']
                 if seq==2:
                     exchange(client,port,server,b'old mission survives failed switch')
                 write(host,'mission.cmd',message)
@@ -166,9 +183,9 @@ def test(root, tmp):
             # The matchmaker may hand the guest a previous state during travel.
             original = lobby_data.read_text()
             write(lobby_data.parent,lobby_data.name,original.replace('go='+token,'go=1|L01_Stale'))
-            stamp = int(status(guest)['writtenAt'])
-            wait(guest,lambda s:((int(s.get('writtenAt',stamp))-stamp)&0xffffffff)>1200)
-            assert status(guest)['go']==token, 'guest accepted an old mission'
+            stamp = int(published(guest)['writtenAt'])
+            observed = published(guest,lambda s:((int(s['writtenAt'])-stamp)&0xffffffff)>1200)
+            assert observed['go']==token, 'guest accepted an old mission'
             write(lobby_data.parent,lobby_data.name,original)
             with udp() as newcomer, udp() as free:
                 lateport = free.getsockname()[1]
@@ -181,15 +198,16 @@ def test(root, tmp):
                 two_guest_rtt(second,[(client,port),(newcomer,lateport)])
                 write(late,'relay.cmd','quit')
                 assert processes[2].wait(timeout=8)==0
-                assert 'member' not in status(late) and 'readyMask' not in status(late), 'terminal status kept a live roster'
+                terminal = published(late)
+                assert 'member' not in terminal and 'readyMask' not in terminal, 'terminal status kept a live roster'
                 wait(host,lambda s:s.get('peers')=='1')
                 exchange(client,port,second,b'still here')
             write(host,'relay.cmd',f'stop {processes[0].pid}')
             for p in processes:
                 assert p.wait(timeout=10)==0
-            assert 'host left' in status(guest)['state']
+            assert 'host left' in published(guest)['state']
             for relay in (host,guest,late):
-                stats = status(relay)
+                stats = published(relay)
                 assert stats['steamGameDrops']=='0' and stats['localGameDrops']=='0',stats
             solo = start('solo',76561198000001004,'host','0','4','Story','-','private')
             lobby = wait(solo,lambda s:int(s.get('lobby',0))>0)['lobby']

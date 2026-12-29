@@ -87,6 +87,36 @@ class DialogCheck {
         node.Font=scaled;
         fonts.Add(scaled);
     }
+    static void CheckScreen(Form window,int percent,int width) {
+        var area=Screen.FromControl(window).WorkingArea;
+        if(width!=0) {
+            // Simulate a smaller monitor to the left of the primary screen.
+            area=new Rectangle(-width,12,width,width==800?560:720);
+        }
+        var fit=window.GetType().GetMethod("FitToScreen",Private);
+        object[] args={area,percent/100f};
+        fit.Invoke(window,args);
+        if(window.Width>area.Width || window.Height>area.Height || window.AutoScroll)
+            throw new Exception("Dialog does not fit "+area+" at "+percent+"%: "+window.Bounds);
+        var action=Field<Button>(window,window.GetType().Name=="FoCLogs"?"save":"install");
+        var bounds=action.Bounds;
+        float points=action.Font.SizeInPoints;
+        fit.Invoke(window,args);
+        if(action.Bounds!=bounds || action.Font.SizeInPoints!=points)
+            throw new Exception("Repeated layout shrank the action: "+action.Text);
+    }
+    static void CheckScroll(Form window,string version) {
+        var area=new Rectangle(16,12,540,260);
+        window.GetType().GetMethod("FitToScreen",Private).Invoke(window,new object[]{area,1f});
+        if(!area.Contains(window.Bounds) || !window.HorizontalScroll.Visible || !window.VerticalScroll.Visible)
+            throw new Exception("Missing compact desktop scrollbars: "+window.Bounds);
+        foreach(Control field in window.Controls) {
+            if(!window.DisplayRectangle.Contains(field.Bounds))throw new Exception("Unreachable "+field.Text);
+        }
+        foreach(Control field in window.Controls)
+            if(field is Label && field.Text==version)window.ScrollControlIntoView(field);
+        if(window.DisplayRectangle.Left>=0)throw new Exception("Cannot scroll to version");
+    }
     static void CheckTab(Form window,string[] names) {
         int index=0;
         for(Control field=window.GetNextControl(null,true);field!=null;field=window.GetNextControl(field,true)){
@@ -200,12 +230,13 @@ class DialogCheck {
             Thread.CurrentThread.CurrentUICulture=CultureInfo.GetCultureInfo(lang);
             bool ru=lang.StartsWith("ru");
             foreach(string kind in new[]{"PlaytestSetup","FoCLogs"})
-            foreach(int percent in new[]{100,125,150,175,200}) {
+            foreach(int percent in new[]{100,125,150,175,200})
+            foreach(int width in percent==100 ? new[]{0} : new[]{0,800,1024}) {
                 var type=asm.GetType(kind,true);
                 string folder=Directory.CreateDirectory(lang).FullName;
                 object[] ctor=kind=="FoCLogs" ? new object[]{folder,folder} : new object[]{"Games\\Fall of Cybertron"};
                 string directory=args.Length>2 ? args[2] : null;
-                string name=kind+"-"+lang+(percent==100?"":"-"+percent);
+                string name=kind+"-"+lang+(percent==100?"":"-"+percent)+(width==0?"":"-w"+width);
                 var fonts=new List<Font>();
                 using(var window=(Form)Activator.CreateInstance(type,Private,null,ctor,null)) {
                     // Render without showing the form or starting a game watcher.
@@ -215,14 +246,14 @@ class DialogCheck {
                         using(var g=window.CreateGraphics())
                             Console.WriteLine(name+" "+window.ClientSize.Width+"x"+window.ClientSize.Height+" "+g.DpiX+" DPI");
                     } else {
-                        // Approximate larger system settings without changing Windows.
-                        // This does not exercise a live move between monitors.
+                        // Approximate physical font sizes without changing Windows.
+                        // The dialog itself scales controls to the available space.
                         float scale=percent/100f;
-                        window.AutoScaleMode=AutoScaleMode.None;
+                        if(window.AutoScaleMode!=AutoScaleMode.None)throw new Exception("Double scaling");
                         window.SuspendLayout();
-                        window.Scale(new SizeF(scale,scale));
                         ScaleFonts(window,scale,fonts);
                         window.ResumeLayout(true);
+                        CheckScreen(window,percent,width);
                     }
                     Capture(window,directory,name);
                     int buttons=0,labels=0;
@@ -241,6 +272,7 @@ class DialogCheck {
                     if(percent==100) {
                         if(kind=="FoCLogs")CheckLogs(window,directory,name,ru,folder,args[1]);
                         else CheckSetup(window,directory,name,ru);
+                        CheckScroll(window,args[1]);
                     }
                     CheckClose(window,false);
                 }
@@ -266,7 +298,7 @@ def test(manager, preview=None):
             target.mkdir(parents=True, exist_ok=True)
             args.append(target)
         subprocess.run(args, cwd=root, check=True, timeout=30)
-    print("PASS: RU/EN dialogs, bounds/contrast, Tab/Esc, long paths, retries, simulated 125/150/175/200%")
+    print("PASS: RU/EN dialogs, bounds/contrast, Tab/Esc, long paths, retries, simulated 125/150/175/200%, 800/1024 px")
 
 
 if __name__ == "__main__":

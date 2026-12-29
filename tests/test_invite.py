@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from test_transport import udp, wait, write, status, vote
+from test_transport import published, udp, wait, write, status, vote
 from test_relay_ipc import build_probe
 from support import vcvars
 
@@ -525,7 +525,8 @@ def test(root, tmp):
                              ('NOLICENSE','Steam license unavailable')]:
             d = start(flag,host_id,'host','0','4','Story','-','private',flag='FOC_TEST_'+flag)
             assert processes[-1].wait(timeout=8)==7
-            assert status(d)['state']==reason and status(d)['lobby']=='0'
+            final = status(d)
+            assert final['state']==reason and final['lobby']=='0'
             assert not (d/'steam_appid.txt').exists()
         processes.clear()  # all negative fixtures exited with code 7
         host = start('host',host_id,'host','0','4','Story','-','private')
@@ -533,19 +534,20 @@ def test(root, tmp):
         guest = listener('guest',guest_id)
         roster = host/'friends.txt'
         wait(host,lambda s:roster.is_file() and f'{guest_id}|guest mock' in roster.read_text('utf8').splitlines())
-        assert status(host)['inviteResult']==''
+        assert published(host)['inviteResult']==''
         write(host,'relay.cmd','invite')
         dialog = host/'dialog.mock'
         wait(host,lambda s:dialog.exists() and dialog.read_text()==lobby)
         event(guest,503,lobby,480)
-        assert status(guest)['pendingLobby']=='0'
+        assert published(guest)['pendingLobby']=='0'
         event(guest,503,lobby)
         s = wait(guest,lambda s:s.get('pendingLobby')==lobby)
         assert s['pendingName']=='host mock' and s['lobby']=='0'
         write(guest,'relay.cmd',f'accept {int(lobby)+1}')
         wait(guest,lambda s:not (guest/'relay.cmd').exists())
         time.sleep(.2)
-        assert status(guest)['lobby']=='0' and status(guest)['pendingLobby']==lobby
+        pending = published(guest)
+        assert pending['lobby']=='0' and pending['pendingLobby']==lobby
         panel(guest,0,-1,0,0,'accept '+lobby)
         wait(guest,lambda s:s.get('lobby')==lobby and s['pendingLobby']=='0')
         wait(host,lambda s:s.get('peers')=='1' and str(guest_id) not in roster.read_text('utf8'))
@@ -635,7 +637,7 @@ def test(root, tmp):
         write(guest,'relay.cmd',f'kick 3 {guest_id+2}')
         for peer in (host,guest):
             wait(peer,lambda s:not (peer/'relay.cmd').exists())
-        assert status(host)['peers']=='3'
+        assert published(host)['peers']=='3'
         write(host,'relay.cmd',f'kick 3 {guest_id+2}')
         wait(host,lambda s:s.get('peers')=='2' and s.get('readyMask')=='5')
         wait(fourth,lambda s:'removed by host' in s.get('state',''))
