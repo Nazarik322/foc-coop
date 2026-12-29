@@ -13,8 +13,8 @@ static MirrorProp g_mpAll = {}, g_mpMatAnim = {};
 // UProperty by name: offset = word +0x30 >> 20, BoolProperty bit mask = word +0x40 (NOTES "Script variable offsets").
 // Several classes (and function locals) can have a variable of the same name: the property's Outer must be the class
 // `owner`. The Outer field is found by looking for a header word (+0x10..+0x3c) that points at an object named `owner`.
-// Without such a word the candidate with the largest offset wins (a class member lies behind the object header; a
-// function local of the same name has a small frame offset, e.g. +0x38). Every candidate is logged.
+// Most properties fall back to the largest offset on an unknown owner. TriggerCount
+// drives script observations and requires a verified owner with a unique offset.
 static bool MirrorOuterIs(BYTE* o, const char* owner) {
     for (int off = 0x10; off <= 0x3c; off += 4) {
         BYTE* q = nullptr; __try { q = *(BYTE**)(o + off); } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -53,6 +53,7 @@ static bool MirrorPropFind(const char* owner, const char* name, MirrorProp& p) {
     p.done=true;
     TArr* go = GObj();
     int bestOff = 0; unsigned bestMask = 0; bool bestOuter = false;
+    const bool trigger=!strcmp(owner,"SequenceEvent") && !strcmp(name,"TriggerCount");
     const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
     for (int i=0;i<go->Num;i++) {
         BYTE* o=(BYTE*)go->Data[i];
@@ -61,9 +62,16 @@ static bool MirrorPropFind(const char* owner, const char* name, MirrorProp& p) {
         if (!ObjNameStr(o, nm, sizeof(nm), &num) || num != 0 || strcmp(nm, name)) continue;
         char cn[80] = ""; ClassNameOf(o, cn, sizeof(cn));
         if (!strstr(cn, "Property")) continue;
-        int off = (int)(*(unsigned*)(o + 0x30) >> 20);
-        unsigned mask = strcmp(cn, "BoolProperty") ? 0 : *(unsigned*)(o + 0x40);
         bool outer = MirrorOuterIs(o, owner);
+        if(trigger && (!outer || strcmp(cn,"IntProperty"))) continue;
+        int off = trigger && !Rd(o+0x30,4) ? 0 : (int)(*(unsigned*)(o + 0x30) >> 20);
+        // A SequenceEvent counter cannot overlap its inherited ActivateCount.
+        // Ambiguous or unreadable metadata needs a fresh lookup after streaming.
+        if(trigger && (off<=0x70 || off%4 || (bestOff && bestOff!=off))) {
+            bestOff=0;bestOuter=false;
+            break;
+        }
+        unsigned mask = strcmp(cn, "BoolProperty") ? 0 : *(unsigned*)(o + 0x40);
         Log("mirror: candidate %s.%s %s at +0x%x mask 0x%x outer-match %d", owner, name, cn, off, mask, (int)outer);
         if (outer && !bestOuter) { bestOuter = true; bestOff = off; bestMask = mask; }
         else if (outer == bestOuter && off > bestOff) { bestOff = off; bestMask = mask; }
@@ -133,19 +141,25 @@ static void TickAllPlayers(const TickObjs& t) {
 
 static int g_mirrorMatAnim = -1;   // host: its own pawn's _MatineeAnimationEnabled (sent as matanim=)
 static void MirrorSetMatAnim(BYTE* pawn, bool on) {
-    if (!IsObjFast(pawn) || g_mpMatAnim.off <= 0 || !g_mpMatAnim.mask) return;
+    if (!IsObjFast(pawn) || g_mpMatAnim.off <= 0 || !g_mpMatAnim.mask ||
+        !Rd(pawn+g_mpMatAnim.off,4)) return;
     DWORD* w = (DWORD*)(pawn + g_mpMatAnim.off);
     bool cur = (*w & g_mpMatAnim.mask) != 0;
     if (cur == on) return;
-    if (on) *w |= g_mpMatAnim.mask; else *w &= ~g_mpMatAnim.mask;
+    if(!storyFlags.set(pawn,g_mpMatAnim.off,g_mpMatAnim.mask,on)) return;
     static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 40) Log("mirror: matanim %d on pawn %p", (int)on, pawn);
 }
 static void TickMatAnim(const TickObjs& t) {
-    if (!MirrorPropFind("TnPawn", "_MatineeAnimationEnabled", g_mpMatAnim) || !g_mpMatAnim.mask) return;
+    g_mirrorMatAnim=-1;
     if (t.ngame < 1) return;   // the guest applies what the host sends (MirrorApply)
-    BYTE* host = nullptr;
-    for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) host = PawnOf(t.pc[a]);
-    if (!IsObjFast(host)) { g_mirrorMatAnim = -1; return; }
+    BYTE* local=nullptr;
+    for(int i=0;i<t.npc;++i) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        if(local) return;
+        local=t.pc[i];
+    }
+    BYTE* host=local?PawnOf(local):nullptr;
+    if(!IsObjFast(host) || !MirrorPropFind("TnPawn","_MatineeAnimationEnabled",g_mpMatAnim) ||
+       !g_mpMatAnim.mask || !Rd(host+g_mpMatAnim.off,4)) return;
     bool on = (*(DWORD*)(host + g_mpMatAnim.off) & g_mpMatAnim.mask) != 0;
     g_mirrorMatAnim = on;
     for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && !IsLocalPC(t.pc[a])) MirrorSetMatAnim(PawnOf(t.pc[a]), on);
@@ -186,13 +200,13 @@ static bool MirrorSetView(BYTE* pc, BYTE* target, const char* why) {
     return ok;
 }
 static void TickCamView(const TickObjs& t) {
-    struct Camera {StoryObject pc,view;DWORD retry;bool restore;};
+    struct Camera {StoryObject pc,view;DWORD retry,missingSince;bool restore;};
     static Camera camera[16];
     static int epoch;
     static LONG connection;
     static StoryObject source;
     BYTE* host=nullptr;
-    if(g_camView && t.ngame && t.npc>1) {
+    if(t.ngame && t.npc>1) {
         for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
             if(host) return;  // overlapping local controllers during travel
             host=t.pc[i];
@@ -208,19 +222,32 @@ static void TickCamView(const TickObjs& t) {
         epoch=g_readyEpoch;connection=g_syncGeneration;
         source=host?StoryObject::capture(host):StoryObject{};
     }
+    DWORD now=GetTickCount();
     for(auto& c:camera) {
         BYTE* pc=c.pc.object;
-        if(pc && (!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || !c.pc.matches(pc))) c={};
+        if(!pc) continue;
+        if(!InList(pc,t.pc,t.npc) || !IsObjFast(pc)) {
+            if(!c.restore || !StoryObject::deferCleanup(c.missingSince,now)) c={};
+            continue;
+        }
+        if(!c.pc.matches(pc)) c={};
+        else c.missingSince=0;
     }
     if(!host) return;
-    BYTE* hp=PawnOf(host);BYTE* view=*(BYTE**)(host+0x378);
+    // Both camera fields can be unavailable even while the controller's
+    // header is present. Disabling the feature only needs the guest pawns.
+    if(g_camView && !Rd(host+0x360,0x378-0x360+sizeof(BYTE*))) return;
+    BYTE* hp=g_camView?PawnOf(host):nullptr;
+    BYTE* view=g_camView?*(BYTE**)(host+0x378):nullptr;
     bool scene=false;
-    if(view!=hp && view!=host && IsObjFast(view)) {
+    if(g_camView && (!view || (view!=hp && view!=host))) {
         scene=(*(unsigned*)(host+0x360)&0x20000)!=0;
         if(!scene) {char st[48];StateName(host,st,sizeof(st));scene=!strcmp(st,"AnimControl");}
+        // A streamed camera can be absent while cinematic mode is still
+        // active. Wait for the target instead of flashing the guest view.
+        if(scene && !IsObjFast(view)) return;
     }
     StoryObject want=scene?StoryObject::capture(view):StoryObject{};
-    DWORD now=GetTickCount();
     for(int a=0;a<t.npc;a++) {
         BYTE* pc=t.pc[a];if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
         Camera* slot=nullptr;

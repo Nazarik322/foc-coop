@@ -35,15 +35,17 @@ struct GuestPos { int pid; float p[3]; char st[48]; int cine; DWORD at; };
 static GuestPos g_gp[8];
 static bool Rd(BYTE* p,int){return p!=nullptr;}
 static bool IsObjFast(BYTE* p){return p!=nullptr;}
-static bool IsLocalPC(BYTE* p){return p==objects[0];}
-static BYTE* PawnOf(BYTE* p){return p==objects[4]?objects[5]:p==objects[6]?objects[7]:objects[IsLocalPC(p)?2:3];}
+static bool overlap,secondLocal,missingId;
+static bool IsLocalPC(BYTE* p){return p==objects[0] || (secondLocal && p==objects[4]);}
+static BYTE* PawnOf(BYTE* p){return p==objects[4]?objects[overlap?3:5]:p==objects[6]?objects[7]:objects[IsLocalPC(p)?2:3];}
 static bool PawnAlive(BYTE* p){return !p[1] && !PawnDowned(PawnOf(p));}
 static int pidReads;
-static int PriPlayerId(BYTE* p){++pidReads;return p==objects[4]?3:p==objects[6]?4:IsLocalPC(p)?1:2;}
+static int PriPlayerId(BYTE* p){++pidReads;return missingId && p==objects[1]?-1:p==objects[4]?3:p==objects[6]?4:IsLocalPC(p)?1:2;}
 static float* LocOf(BYTE* p){return (float*)(p+0xe4);}
 static bool InList(BYTE* p,BYTE* const* list,int n){while(n--)if(list[n]==p)return true;return false;}
 static void Log(const char*,...){}
-static bool SceneScripted(BYTE* p){return p[0x360]!=0;}
+static int scriptReads;
+static bool SceneScripted(BYTE* p){++scriptReads;return p[0x360]!=0;}
 static bool replaceOnMove,partialMove,loadOnMove,reconnectOnMove;
 static bool TpNativeSetLocation(BYTE* p,float* dest){
     ++moves;
@@ -298,6 +300,56 @@ int main(){
     for(int k=0;k<40;++k)assert(TpStable(host));
     printf("MEASURE: repeated route stability %d PlayerID lookups\n",pidReads);
     check(pidReads==0,"read PlayerID repeatedly during stable-route check");
+    // A report can arrive while a caller is acquiring the position lock.
+    // Its timestamp must be compared to the clock after the read.
+    door(0,false,false);g_gp[0].at=clockMs+1;tickAtLock=true;
+    check(TpTravelReady(TpFind(guest),clockMs),"travel rejected a just-arrived report");
+    g_gp[0].at=clockMs+1;tickAtLock=true;
+    check(TpCloseReady(TpFind(guest),clockMs),"door rejected a just-arrived report");
+    // A new controller can point at the previous controller's pawn for
+    // a frame. Neither side owns the move until possession is unambiguous.
+    g_to.npc=3;g_to.pc[2]=objects[4];third[0]=11000;third[2]=0;
+    h[2]=g[2]=0;door(0,false,false);overlap=true;step();before=moves;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before,
+          "shared pawn received a relocation during possession transfer");
+    overlap=false;door(0,false,false);secondLocal=true;step();before=moves;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before,
+          "two simultaneous local controllers allowed a relocation");
+    secondLocal=false;door(0,false,false);
+    check(TpGuestNear(host,guest,nullptr,"rally"),"normal relocation after possession transfer failed");
+    missingId=true;step(false);missingId=false;step();before=moves;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before,
+          "temporary PlayerID loss cancelled a completed relocation cooldown");
+    // Missing coordinates between one-second samples must break a fall.
+    g_to.npc=4;g_to.pc[3]=objects[6];fourth[0]=13000;fourth[2]=0;
+    h[2]=g[2]=0;door(0,false,false);before=moves;TickRescue(g_to);
+    for(int k=0;k<10;++k){g[2]-=150;h[0]+=90;step();TickRescue(g_to);}
+    g[2]=std::numeric_limits<float>::quiet_NaN();step(false);TickRescue(g_to);
+    g[2]=-1650;g_to.npc=3;
+    for(int k=0;k<4;++k){g[2]-=150;h[0]+=90;step();TickRescue(g_to);}
+    check(moves==before,"invalid position between samples still counted as continuous fall");
+    for(int k=0;k<17 && moves==before;++k){g[2]-=150;h[0]+=90;step();TickRescue(g_to);}
+    check(moves==before+1 && fabs(g[2]-h[2])<100,"confirmed fall after roster shrink was ignored");
+    g_to.npc=4;h[2]=g[2]=0;door(0,false,false);
+    memset(g_gp,0,sizeof(g_gp));pidReads=scriptReads=0;
+    for(int k=0;k<100;++k)TickReconcile(g_to);
+    printf("MEASURE: 100 idle four-player reconciliations, pid=%d scripted=%d\n",pidReads,scriptReads);
+    check(!pidReads && !scriptReads,"idle reconciliation repeatedly queried actors without reports");
+    g_to.npc=2;
+    // A vertical void fall can exceed the trail's height threshold every
+    // sample. Only an observation gap or XY discontinuity breaks the fall.
+    for(int discontinuity=0;discontinuity<3;++discontinuity) {
+        h[2]=g[2]=0;door(0,false,false);before=moves;TickRescue(g_to);
+        for(int k=0;k<5;++k){g[2]-=150;h[0]+=90;step();TickRescue(g_to);}
+        if(discontinuity==1) g[0]+=1500;
+        if(discontinuity==2) clockMs+=400;
+        for(int k=0;k<5;++k){g[2]-=900;h[0]+=160;step();}
+        TickRescue(g_to);
+        if(!discontinuity) check(moves==before+1,"sustained rapid vertical descent was not rescued");
+        else check(moves==before,discontinuity==1?"two drops linked across a lateral jump":
+                                                   "two drops linked across an observation gap");
+    }
+    h[2]=g[2]=0;
     // A held leader and repeated, blocked landing point used to trigger a
     // complete scan per candidate. Count production trail reads, not wall time.
     door(0,false,false);blocked=true;h[0]=0;g[0]=4000;

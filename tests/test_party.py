@@ -27,7 +27,8 @@ static void LobbyJoinThread(void*){g_lobbyRole=2;}
 static void LobbyLeave(){g_lobbyRole=0;}
 static bool StoryRelayLive(){return true;}
 static void RelayDir(wchar_t* out){out[0]='.';out[1]=0;}
-static void RelayCommand(const char* text){command=text;}
+static bool rejectCommand;
+static bool RelayCommand(const char* text){if(rejectCommand)return false;command=text;return true;}
 static void QueueCommand(const char* text){travel=text;}
 static unsigned long long storyPlayLobby;
 static bool g_storyFront=true;
@@ -39,12 +40,16 @@ static unsigned long long partyIds[8]={10,20,40,50};
 static void choose(int cmd){PartyAction(cmd,20000);}
 static void started(){for(int i=0;i<200 && g_storyStarting;i++) Sleep(5);assert(!g_storyStarting);}
 int main(){
+    g_storyStarting=1;
+    assert(PartyState(15000)==3 && PartyHint(3,15000)==-5);
+    g_storyStarting=0;
     g_storyFront=false;choose(1);assert(!g_lobbyRole && !g_storyStarting);
     g_storyFront=true;choose(2);started();
     assert(g_lobbyRole==2 && !strcmp(g_lobbyJoinId,"wait"));
     strcpy_s(g_relayRole,"join");pendingLobby=1234;
     choose(42);choose(4);assert(command.empty()&&travel.empty());
-    choose(3);assert(command=="accept 1234");
+    rejectCommand=true;choose(3);assert(command.empty() && pendingLobby==1234);rejectCommand=false;
+    choose(3);assert(command=="accept 1234" && !pendingLobby);
     g_relayLobby=1234;g_relayMemberN=2;storyChapter=1;selfSlot=1;
     choose(6);assert(command=="ready 1 1234 7");
     storyChapterRev++;choose(7);assert(command=="ready 0 1234 8");
@@ -52,6 +57,7 @@ int main(){
     assert(g_lobbyRole==1 && g_lobbyType==2 && g_lobbyMax==4);
     g_relayLobby=2345;strcpy_s(g_relayRole,"host");
     g_relayMemberN=1;
+    rejectCommand=true;choose(4);assert(!partyInvite && command.empty());rejectCommand=false;
     choose(4);assert(command=="invite" && PartyHint(1,20000)==-1);command.clear();
     choose(4);assert(command.empty());
     choose(13);assert(partyChoice==0);
@@ -70,9 +76,11 @@ int main(){
     assert(travel=="open L02_Test?Game=TransContent.TnCampaignGame?listen?MaxPlayers=4");
     travel.clear();choose(42);assert(travel.empty());
     storyStatusAt=GetTickCount();loadedMask=3;storyAckEpoch[1]=110;
-    assert(PartyLoaded(110,1) && !PartyLoaded(109,1));
-    partyIds[1]=30;assert(!PartyLoaded(110,1));partyIds[1]=20;
-    storyStatusAt-=3100;assert(!PartyLoaded(110,1));storyStatusAt=20000;
+    assert(PartyLaunchCurrent(1) && PartyLoaded(110,1) && !PartyLoaded(109,1));
+    partyIds[0]=29;assert(!PartyLaunchCurrent(1) && !PartyLoaded(110,1));partyIds[0]=10;
+    partyIds[1]=30;assert(!PartyLaunchCurrent(1) && !PartyLoaded(110,1));partyIds[1]=20;
+    storyStatusAt-=3100;assert(!PartyLaunchCurrent(1) && !PartyLoaded(110,1));storyStatusAt=20000;
+    strcpy_s(g_relayRole,"join");assert(!PartyLaunchCurrent(1));strcpy_s(g_relayRole,"host");
     assert(!PartyReturned(true,false,21000));
     assert(!PartyReturned(false,true,21500));
     assert(!PartyReturned(true,false,22500)); // transient front end
@@ -87,7 +95,9 @@ int main(){
     choose(8);assert(command=="metrics on");
     choose(9);assert(command=="metrics off");
     choose(61);assert(command=="metrics off");partyIds[1]=30;
-    choose(61);assert(command=="metrics off");choose(61);assert(command=="kick 1 30");
+    choose(61);assert(command=="metrics off");
+    rejectCommand=true;choose(61);assert(!removing && kickTarget==30);rejectCommand=false;
+    choose(61);assert(command=="kick 1 30");
     choose(101);assert(partyChoice==1 && selectedLevel==0);
     storyChapter=1;partyDifficulty=0;choose(41);assert(travel.empty() && removing==30);
     partyDifficulty=-1;
@@ -95,7 +105,7 @@ int main(){
     choose(12);storyChapter=2;g_relayMemberN=1;g_relayPeers=0;readyMask=1;
     choose(42);assert(travel=="open L02_Test" && StoryLaunchGuestCount()==0 && !storyPlayLobby && !g_hostBoundPort && !g_hosting && !g_captureBind);
     puts("PASS: native Scaleform commands, private lobby, invitations, guest isolation, launch gating");
-    return mission::run();
+    return mission::run() || panel::run() || bridge::run();
 }
 '''
 
@@ -156,6 +166,177 @@ static int run() {
 }
 '''
 
+PANEL = r'''
+namespace panel {
+using mission::StoryObject;
+static DWORD clockMs=21000;
+#undef GetTickCount
+#define GetTickCount() clockMs
+#define FOC_VERSION "fixture"
+struct TickObjs { int npc, nmovies; BYTE* movies[16]; };
+static volatile LONG g_loadFailed;
+static LONG g_recvfromCalls,g_recvfromOk,g_recvfromErr,g_waitingGuest;
+static int g_guestLoadedEpoch,g_readyEpoch,partyMetrics,called,linked;
+static BYTE* unreadable;
+static bool Rd(const void* p,size_t){return p && p!=unreadable;}
+static bool IsObjFast(BYTE* p){return p!=nullptr;}
+static bool StoryCoopRunning(){return false;}
+static bool StoryMapNow(const TickObjs&){return false;}
+static bool GuestAckReady(const TickObjs&){return false;}
+static void ReadRelayStatus(){}
+static bool CampaignMetrics(const TickObjs&,int,bool){return false;}
+static int queued,shownSlot=-1;
+static int PollPartyMovie(BYTE* movie,int,int slot,bool){
+    ++called;
+    if(!movie[0]) RaiseException(0xe0000001,0,0,nullptr);
+    ++linked;shownSlot=slot;
+    int result=queued;queued=0;return result;
+}
+// Insert party tick.
+static int run(){
+    BYTE one[100]={},two[100]={};
+    *(DWORD*)(one+0x30)=*(DWORD*)(two+0x30)=1;
+    TickObjs t={0,2,{one,two}};
+    g_lobbyRole=0;g_storyFront=true;
+    int errors=0;
+    auto tick=[&](DWORD ms=150){clockMs+=ms;TickPartyUI(t);};
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++errors;}};
+    tick();tick();
+    check(called==2,"two invalid menu movies kept retrying every poll");
+    t.movies[0]=two;t.movies[1]=one;tick();
+    check(called==2,"movie order defeated cooldown");
+    t.nmovies=0;tick();t.nmovies=1;t.movies[0]=one;called=0;
+    tick();tick(2000);tick(2000);
+    check(called==2,"repeated failure was not isolated");
+    one[0]=1;++one[0x18];tick();
+    check(linked==1,"reused movie address disabled the replacement panel");
+    one[0]=0;tick();tick(2000);one[0]=1;++one[0x30];tick();
+    check(linked==2,"new Scaleform instance inherited old failures");
+    t.nmovies=0;tick();t.nmovies=1;unreadable=one+0x30;called=0;tick();
+    check(!called,"queried unavailable movie handle");
+    unreadable=nullptr;tick();
+    check(called==1,"panel could not recover after streaming");
+    if(!errors)puts("PASS: independent movie retries, slot and handle reuse, delayed field recovery");
+
+    // The movie returns a click on the previous display in the same call
+    // that receives the new relay status. Only one name updates per poll.
+    auto pulse=[&](int action){
+        queued=action;storyStatusAt=clockMs;tick();
+        check(!queued,"panel did not consume the pending action");
+    };
+    g_relayGo[0]=0;command.clear();g_lobbyRole=2;strcpy_s(g_relayRole,"join");
+    g_relayLobby=61;g_relayMemberN=2;g_relayPeers=1;selfSlot=1;
+    partyIds[0]=10;partyIds[1]=20;storyChapter=1;storyChapterRev=7;readyMask=1;
+    pulse(0);
+    storyChapter=2;storyChapterRev=8;pulse(6);
+    check(command.empty(),"Ready moved to a different chapter");
+    command.clear();pulse(6);
+    check(command=="ready 1 61 8","fresh Ready was lost");
+    command.clear();readyMask=3;pulse(0);
+    ++storyChapterRev;pulse(7);
+    check(command.empty(),"Unready moved to a different revision of the same chapter");
+    command.clear();pulse(7);
+    check(command=="ready 0 61 9","fresh Unready was lost");
+
+    command.clear();g_relayLobby=0;g_relayMemberN=0;selfSlot=-1;pendingLobby=71;
+    pulse(0);pendingLobby=72;pulse(3);
+    check(command.empty() && pendingLobby==72,"accepted an unseen replacement invitation");
+    command.clear();pulse(3);
+    check(command=="accept 72","fresh invitation could not be accepted");
+
+    command.clear();g_lobbyRole=1;strcpy_s(g_relayRole,"host");
+    g_relayLobby=88;storyChapter=0;selfSlot=0;g_relayMemberN=2;
+    auto showMember=[&](){
+        for(int i=0;i<4;i++){pulse(0);if(shownSlot==1)return;}
+        check(false,"member slot was never displayed");
+    };
+    showMember();partyIds[1]=40;pulse(61);
+    check(command.empty() && !kickTarget && !removing,"an unseen replacement inherited a kick request");
+    if(shownSlot!=1)showMember();
+    command.clear();pulse(61);
+    check(command.empty() && kickTarget==40,"first click on a visible replacement did not arm confirmation");
+    pulse(61);
+    check(command.empty(),"accepted a double click before showing the kick confirmation");
+    pulse(0);
+    pulse(61);
+    check(command=="kick 1 40","confirmed visible replacement could not be removed");
+
+    // A replacement may already have the same Ready bit as the old member.
+    g_relayLobby=90;g_relayPeers=1;partyDifficulty=-1;travel.clear();
+    pulse(0);pulse(12);storyChapter=2;++storyChapterRev;readyMask=3;
+    for(int i=0;i<4;i++)pulse(0);
+    partyIds[1]=50;pulse(42);
+    check(travel.empty(),"Play included an unseen replacement with the same Ready bit");
+    for(int i=0;i<4;i++)pulse(0);
+    pulse(42);
+    check(!travel.empty() && launchIds[1]==50,"Play failed after showing the new roster");
+    if(!errors)puts("PASS: queued readiness, invitations, kicks and Play stay with their displayed targets");
+    return errors;
+}
+#undef FOC_VERSION
+#undef GetTickCount
+#define GetTickCount() 20000u
+}
+'''
+
+
+# Exercise the exact numeric payload and result checks without accessing a movie.
+BRIDGE = r'''
+namespace bridge {
+static int partyMetrics=1,partyPing[4]={-1,38,5,6};
+static float fields[30],reply=4101;
+static DWORD replyType=2;
+template<class Value>
+static void capture(DWORD output,DWORD method,DWORD input){
+    auto name=(DWORD*)(UINT_PTR)method;
+    assert(!wcscmp((wchar_t*)(UINT_PTR)name[0],L"_global.fcSteam"));
+    auto array=(DWORD*)(UINT_PTR)input;
+    assert(array[1]==_countof(fields) && array[2]==array[1]);
+    auto data=(Value*)(UINT_PTR)array[0];
+    for(int i=0;i<30;i++){assert(data[i].type==2);fields[i]=data[i].value;}
+    auto out=(Value*)(UINT_PTR)output;
+    out->type=replyType;out->value=reply;
+}
+static int poll(int state,int slot){
+    const bool report=false;
+    const char cn[]="Fixture";
+#define CallThis3(fn,object,out,name,array) capture<decltype(result)>(out,name,array)
+    // Insert numeric exchange.
+#undef CallThis3
+}
+static std::wstring alias(){
+    std::wstring text;
+    for(int i=5;i<21 && fields[i];i++) text+=(wchar_t)fields[i];
+    return text;
+}
+static int run(){
+    g_lobbyRole=2;storyChapter=4;g_relayMemberN=4;
+    loadedMask=2;readyMask=4;selfSlot=2;
+    strcpy_s(g_relayMembers[1],u8"Кириллица&S");
+    assert(poll(2,1)==1);
+    assert(alias()==L"Кириллица&S");
+    assert(fields[0]==2 && fields[1]==4 && fields[2]==4 && fields[4]==1);
+    assert(fields[21]==0 && fields[23]==1 && fields[22]==38 && fields[29]==1);
+    assert(fields[24]==1);
+    // Sixteen UTF-16 units fit. Never split the final surrogate pair.
+    strcpy_s(g_relayMembers[1],u8"123456789012345\U0001F680");
+    poll(2,1);assert(alias()==L"123456789012345");
+    strcpy_s(g_relayMembers[1],u8"12345678901234\U0001F680");
+    poll(2,1);assert(alias()==L"12345678901234\U0001F680");
+    strcpy_s(g_relayMembers[1],u8"Игрок&Игра");poll(5,1);assert(alias()==L"Игрок&Игра");
+    strcpy_s(pendingName,u8"Друг");pendingLobby=90;poll(7,3);
+    assert(alias()==L"Друг" && fields[3]==1);
+    pendingLobby=0;poll(7,3);assert(alias().empty() && fields[3]==0);
+    for(float x:{4100.5f,4099.f,4274.f,-1.f,0.f,900000.f}){reply=x;assert(poll(2,1)<0);}
+    replyType=0;reply=4107;assert(poll(2,1)<0);
+    replyType=2;reply=4273;assert(poll(2,1)==173);
+    puts("PASS: native panel fields, UTF-16 names, invitations, readiness and numeric result checks");
+    return 0;
+}
+}
+'''
+
+
 if __name__=='__main__':
     inc=Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve()/'src/proxy_dinput8'
     vc=vcvars()
@@ -170,7 +351,12 @@ if __name__=='__main__':
     objects=code[code.index('struct StoryObject'):code.index('// Offsets discovered')]
     launch=lobby[lobby.index('static bool StoryCoopRunning()'):lobby.index('// ---',lobby.index('static void TickLobby('))]
     mission=MISSION.replace('// Insert object identity code.',objects).replace('// Insert lobby tick.',launch)
-    STUB=STUB.replace('int main(){',classifier+mission+'int main(){'+checks)
+    party=(inc/'party.inc').read_text(encoding='utf8')
+    poll=party[party.index('static void TickPartyUI(const TickObjs& t) {'):party.rindex('#endif')]
+    panel=PANEL.replace('// Insert party tick.',poll)
+    begin=party.index('static wchar_t method[]',party.index('static int PollPartyMovie('))
+    bridge=BRIDGE.replace('// Insert numeric exchange.',party[begin:party.index('\n}',begin)])
+    STUB=STUB.replace('int main(){',classifier+mission+panel+bridge+'int main(){'+checks)
     assert checks in STUB
     with tempfile.TemporaryDirectory() as d:
         (Path(d)/'panel.cpp').write_text(STUB,encoding='utf8')

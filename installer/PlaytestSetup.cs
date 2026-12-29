@@ -11,24 +11,39 @@ using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-sealed class PlaytestSetup : Form {
+sealed class PlaytestSetup : Ui.Dialog {
     const string TitleText = BuildInfo.Product;
     const string GameHash = "4ffb4d0a0cd9017bf7ddd5e4e8ba6e54b0b81cab76568710662a508e4252d8df";
     const string ApiHash = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da";
-    // Pinned local 1.1.0 manager. A matching version string alone never
-    // grants permission to replace another build or a user-modified file.
-    const string Manifest110 = "657eb6757687d51ecbfc60f7706d04dc25cf8dbc4db66330a11fda42a8be9f9c";
-    const string Front110 = "880170f37719812fa5215df3c0aeab41fc667e0591a7de22b9fdedc302f375ea";
-    static readonly string[] Payload110 = {
-        "1a6e55a6b109dd07e0c00bf01a551f25846129b8c726f28b133eb01da1f1edeb",
-        "300a1256a812bc57aaf12a7ab4b5269bb59ba64ac8c4fed85380a8ca016231b1", ApiHash
+    // Keep an exact set per manager. Matching a version string or mixing
+    // recognized files from different builds does not establish ownership.
+    sealed class PreviousBuild {
+        public readonly string Version,Manifest,Front;
+        public readonly string[] Payload;
+        public PreviousBuild(string version,string manifest,string front,string proxy,string relay){
+            Version=version;Manifest=manifest;Front=front;
+            Payload=new[]{proxy,relay,ApiHash};
+        }
+    }
+    static readonly PreviousBuild[] PreviousBuilds = {
+        new PreviousBuild("1.1.1",
+            "fc14421fdbcccbb103b501578cf6671d79d8e07e728a77b0ebbe62ab993467c6",
+            "6ced4c5ad6d4f945b137fd48cda2c3854dbf6be998acc115e99c728e97d31990",
+            "e86a88e5d79a5c6f69f8d28cc82edc2ae0b834748bedb6ccae98695eea6d47e0",
+            "6389a04d1cd23e5b3d3449243c211e659edcb89157deb87fc00fc2f6b5ea3ded"),
+        new PreviousBuild("1.1.0",
+            "657eb6757687d51ecbfc60f7706d04dc25cf8dbc4db66330a11fda42a8be9f9c",
+            "880170f37719812fa5215df3c0aeab41fc667e0591a7de22b9fdedc302f375ea",
+            "1a6e55a6b109dd07e0c00bf01a551f25846129b8c726f28b133eb01da1f1edeb",
+            "300a1256a812bc57aaf12a7ab4b5269bb59ba64ac8c4fed85380a8ca016231b1")
     };
     static readonly string[] Names = { "dinput8.dll", @"foc_coop\FoCRelay.exe",
         @"foc_coop\steam_api.dll", @"foc_coop\manifest.txt" };
 
     TextBox folder = new TextBox();
-    Label status = new Label();
-    Button install = new Button(), remove = new Button(), logs = new Button();
+    Label status = new Ui.Notice();
+    Button install = new Ui.CommandButton(), remove = new Ui.CommandButton(),
+           browse = new Ui.CommandButton(), logs = new Ui.CommandButton();
 
     static void Check(bool ok,string message) { if (!ok) throw new InvalidOperationException(message); }
     static string Hash(byte[] bytes) {
@@ -176,7 +191,7 @@ sealed class PlaytestSetup : Form {
     // Cache only the digest of the front menu generated from verified stock
     // by this process. Always hash live files, including both lobby menus.
     static string builtFront;
-    static void Menus(Plan plan,string bin,bool uninstall,bool upgrading109,bool upgrading110) {
+    static void Menus(Plan plan,string bin,bool uninstall,bool upgrading109,PreviousBuild previous) {
         string trans=Path.Combine(Directory.GetParent(bin).FullName,"TransGame"), cooked=Path.Combine(trans,"CookedPC");
         NoLink(trans); NoLink(cooked);
         for(int i=0;i<files.Length;i++) {
@@ -185,9 +200,10 @@ sealed class PlaytestSetup : Form {
             string saved=active+".foc-coop.previous";
             string savedHash=Digest(saved);
             Check(savedHash==null || savedHash==stock[i],T("Изменена резервная копия ","Backup modified for ")+files[i]+T(". Файлы сохранены.",". Files preserved."));
-            if(upgrading110)
-                Check(savedHash==stock[i] && current==(i==0?Front110:stock[i]),
-                    T("Не удалось подтвердить меню и копию 1.1.0. Файлы сохранены.","Could not verify the 1.1.0 menu and backup. Files preserved."));
+            if(previous!=null)
+                Check(savedHash==stock[i] && current==(i==0?previous.Front:stock[i]),
+                    T("Не удалось подтвердить меню и копию версии ","Could not verify the menu and backup for ")+
+                    previous.Version+T(". Файлы сохранены.",". Files preserved."));
             string source=current==stock[i] ? active : savedHash==stock[i] ? saved : null;
             if(source==null && upgrading109) {
                 string prior=active+".foc-dev109.previous";
@@ -207,13 +223,13 @@ sealed class PlaytestSetup : Form {
             if(uninstall && vanilla) continue;
             bool ours=current!=null && current==builtFront;
             byte[] updated=null;
-            if(!ours && !(uninstall && upgrading110)) {
+            if(!ours && !(uninstall && previous!=null)) {
                 updated=PartyPatch.Build(File.ReadAllBytes(source),i);
                 builtFront=Hash(updated);
                 ours=current==builtFront;
             }
             if(!vanilla && !ours && current!=null) {
-                Check(upgrading110 || (upgrading109 && new FileInfo(active).Length<=60000000 &&
+                Check(previous!=null || (upgrading109 && new FileInfo(active).Length<=60000000 &&
                       PartyPatch.MatchesPrevious(File.ReadAllBytes(active),i)),
                       T("Неизвестное меню ","Unrecognized menu ")+files[i]+T(". Файлы сохранены.",". Files preserved."));
             }
@@ -261,11 +277,14 @@ sealed class PlaytestSetup : Form {
         string[] before=Array.ConvertAll(dest,Digest);
         bool managed=before[3]!=null;
         bool upgrading109=!managed && before[0]!=null;
-        bool upgrading110=before[3]==Manifest110 && before[3]!=Hash(data[3]);
+        PreviousBuild previous=null;
         if(managed) {
-            Check(upgrading110 || before[3]==Hash(data[3]),T("Опись отличается от этой сборки. Файлы сохранены.","Manifest does not match this build. Files preserved."));
+            if(before[3]!=Hash(data[3])) {
+                previous=Array.Find(PreviousBuilds,build=>build.Manifest==before[3]);
+                Check(previous!=null,T("Опись отличается от этой сборки. Файлы сохранены.","Manifest does not match this build. Files preserved."));
+            }
             for(int i=0;i<3;i++)
-                Check(upgrading110 ? before[i]==Payload110[i] : before[i]==null || before[i]==Hash(data[i]),
+                Check(previous!=null ? before[i]==previous.Payload[i] : before[i]==null || before[i]==Hash(data[i]),
                     T("Файл изменён или отсутствует — ","Modified or missing file — ")+Names[i]+T(". Перезапись отменена.",". Overwrite cancelled."));
         } else {
             Check(before[1]==null && before[2]==null,T("В foc_coop найдены файлы без описи. Сторонние файлы сохранены.","Files in foc_coop have no manifest. They were left untouched."));
@@ -274,9 +293,9 @@ sealed class PlaytestSetup : Form {
                 CheckPrevious(bin,before[0]);
             }
         }
-        Menus(plan,bin,uninstall,upgrading109,upgrading110);
+        Menus(plan,bin,uninstall,upgrading109,previous);
         for(int i=0;i<dest.Length;i++)
-            plan.Set(dest[i],before[i],uninstall?null:data[i],!uninstall && (upgrading109 || upgrading110));
+            plan.Set(dest[i],before[i],uninstall?null:data[i],!uninstall && (upgrading109 || previous!=null));
         return plan.Commit(bin,relay);
     }
     static string FindGame() {
@@ -313,8 +332,11 @@ sealed class PlaytestSetup : Form {
         status.ForeColor=Ui.Text;
         status.Text=uninstall ? T("Проверяю резервные копии и восстанавливаю меню…","Verifying backups and restoring menus…") :
             T("Проверяю игру и обновляю меню кооператива…","Checking the game and updating the Co-op menu…");
+        var language=System.Globalization.CultureInfo.CurrentUICulture;
         var worker=new System.ComponentModel.BackgroundWorker();
-        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs e) { e.Result=Apply(path,uninstall); };
+        worker.DoWork+=delegate(object sender,System.ComponentModel.DoWorkEventArgs e) {
+            e.Result=Ui.Localized(language,()=>Apply(path,uninstall));
+        };
         worker.RunWorkerCompleted+=delegate(object sender,System.ComponentModel.RunWorkerCompletedEventArgs result) {
             worker.Dispose();
             Enabled=true;
@@ -327,34 +349,47 @@ sealed class PlaytestSetup : Form {
         };
         worker.RunWorkerAsync();
     }
+    void RefreshFolder() {
+        bool selected=!String.IsNullOrWhiteSpace(folder.Text.Trim().Trim('"'));
+        install.Enabled=logs.Enabled=remove.Enabled=selected;
+        status.Tag=null;
+        status.ForeColor=Ui.Hint;
+        status.Text=selected ?
+            T("Перед установкой закройте игру. Менеджер сохранит копию меню.\r\nВ разделе «Диагностика» можно собрать журналы в ZIP.",
+              "Close the game before installing. The original menus will be backed up.\r\nUse Diagnostics to save game logs as a ZIP file.") :
+            T("Выберите папку игры или Binaries через «Обзор» (Ctrl+O).\r\nМожно также вставить путь в поле выше.",
+              "Choose the game folder or Binaries using Browse (Ctrl+O).\r\nYou can also paste the path into the field above.");
+    }
+    protected override bool ProcessCmdKey(ref Message msg,Keys keys) {
+        if(keys==(Keys.Control|Keys.O)) {browse.PerformClick();return true;}
+        if(keys==(Keys.Control|Keys.D)) {logs.PerformClick();return true;}
+        return base.ProcessCmdKey(ref msg,keys);
+    }
     PlaytestSetup(string initialFolder) {
         FormClosing+=delegate(object sender, FormClosingEventArgs e) { if (!Enabled) e.Cancel=true; };
-        Ui.Window(this,"FoC Co-op",680,348);
-        Ui.Caption(this,T("Совместная кампания  /  1–4 игрока  /  Steam 12831",
-                          "Co-op campaign  /  1–4 players  /  Steam 12831"),26,62,628,26);
-        var label=Ui.Caption(this,T("Папка игры","Game folder"),26,100,620,24);
+        Ui.Window(this,"FoC Co-op",T("Совместная кампания   /   1–4 игрока   /   Steam 12831",
+                                    "Co-op campaign   /   1–4 players   /   Steam 12831"),680,350);
+        var label=Ui.Caption(this,T("Папка игры","Game folder"),23,104,628,24);
+        label.Font=new Font(Font,FontStyle.Bold);
         label.ForeColor=Ui.Text;
-        folder.SetBounds(26,136,502,30);
+        Ui.PathField(this,folder,label.Text,26,136,498);
         folder.Text=initialFolder;
-        folder.BackColor=BackColor;
-        folder.ForeColor=Ui.Text;
-        folder.Font=new Font("Segoe UI",11);
-        Controls.Add(folder);
-        var browse=new Button();
-        Ui.Action(this,browse,T("Обзор…","Browse…"),540,129,114);
+        Ui.Action(this,browse,T("Обзор…","Browse…"),1,536,136,118);
+        browse.AccessibleDescription=T("Выбрать папку игры (Ctrl+O)","Choose the game folder (Ctrl+O)");
         browse.Click+=delegate { using (var dlg=new FolderBrowserDialog()) {
-            dlg.SelectedPath=folder.Text; dlg.ShowNewFolderButton=false;
-            if(dlg.ShowDialog()==DialogResult.OK) folder.Text=dlg.SelectedPath;
+            dlg.Description=label.Text;
+            dlg.SelectedPath=folder.Text.Trim().Trim('"'); dlg.ShowNewFolderButton=false;
+            if(dlg.ShowDialog(this)==DialogResult.OK) folder.Text=dlg.SelectedPath;
         }};
-        status.SetBounds(26,183,628,84);
-        status.UseMnemonic=false;
-        status.ForeColor=Ui.Hint;
-        status.Text=T("Закройте игру перед установкой. Исходное меню сохранится в резервной копии.\r\nДиагностика сохраняет журналы на этом ПК.",
-                      "Close the game before installing. The original menus will be backed up.\r\nDiagnostics saves logs on this PC.");
+        status.SetBounds(26,198,628,68);
+        status.TabIndex=5;
         Controls.Add(status);
-        Ui.Action(this,install,T("Установить / исправить","Install / repair"),391,291,263,true);
-        Ui.Action(this,remove,T("Удалить мод","Remove mod"),26,291,155);
-        Ui.Action(this,logs,T("Диагностика","Diagnostics"),194,291,170);
+        Ui.Action(this,install,T("Установить / исправить","Install / repair"),2,391,284,263,true);
+        Ui.Action(this,remove,T("Удалить мод","Remove mod"),4,26,284,155);
+        Ui.Action(this,logs,T("Диагностика","Diagnostics"),3,193,284,170);
+        logs.AccessibleDescription=T("Собрать журналы игры (Ctrl+D)","Collect game logs (Ctrl+D)");
+        folder.TextChanged+=delegate{RefreshFolder();};
+        RefreshFolder();
         install.Click+=delegate {Run(false);};
         remove.Click+=delegate {Run(true);};
         logs.Click+=delegate {
@@ -363,7 +398,7 @@ sealed class PlaytestSetup : Form {
                 if(!File.Exists(Path.Combine(bin,"TFOC.exe"))) throw new IOException(T("Выберите папку игры или Binaries.","Select the game directory or Binaries."));
                 using(var dialog=new FoCLogs(bin,Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)))
                     dialog.ShowDialog(this);
-            } catch(Exception error) {status.ForeColor=Ui.Error;status.Text=error.Message;}
+            } catch(Exception error) {status.Tag=false;status.ForeColor=Ui.Error;status.Text=error.Message;}
         };
         ResumeLayout(true);
     }

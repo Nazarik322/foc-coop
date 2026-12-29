@@ -7,7 +7,7 @@
 static int metricConsent, metricHostAccept, metricLoadedSeq;
 static int metricRevokePending;
 static int metricAckEpoch;
-static DWORD metricLast[5], metricGrantAt;
+static DWORD metricLast, metricGrantAt;
 static uint64_t metricWriter[4], metricOwner;
 static int metricPart[4];
 static DWORD metricFrameAt,metricAckAt;
@@ -25,7 +25,7 @@ static void MetricsResetRun(void) {
 }
 static void MetricsDropPeer(uint64_t sid){
     for(int i=1;i<4;i++)if(metricWriter[i]==sid){
-        metricWriter[i]=0;metricLast[i]=0;
+        metricWriter[i]=0;
     }
 }
 static void MetricsSetRun(const unsigned char* value) {
@@ -41,7 +41,7 @@ static void MetricsRunScope(void) {
         metricConsent=metricHostAccept=metricRevokePending=metricLoadedSeq=metricAckEpoch=metricFrameSeq=0;
         metricFrameAt=metricGrantAt=metricAckAt=0;
         memset(metricWriter,0,sizeof(metricWriter));
-        memset(metricLast,0,sizeof(metricLast));
+        metricLast=0;
         for(int i=0;i<g_npeers;i++)memset(&g_peers[i].metrics,0,sizeof(PeerMetrics));
         metricRunLobby=g_lobby;metricRunOwner=owner;
     }
@@ -61,8 +61,9 @@ static int MetricsSequence(void){
 }
 /* During a checkpoint restart an independent load ACK may arrive before
    the next progress snapshot. A delayed frame must not undo that ACK. */
-static int OlderLoad(int mission,int epoch,DWORD now){
-    return metricLoadedSeq==mission && epoch<metricAckEpoch && now-metricAckAt<3200;
+static int OlderLoad(int mission,int epoch){
+    // Expiry removes readiness, not the ordering history for this mission.
+    return metricLoadedSeq==mission && epoch<metricAckEpoch;
 }
 static void MetricsCommand(const char *cmd){
     if (!g_inLobby || !g_lobby) return;
@@ -91,8 +92,8 @@ static void MetricsCommand(const char *cmd){
         if(sscanf(cmd+14,"%9d %10u %10u %1u %3u %2u %3u %1u %c",&n,&p[0],&p[1],&p[2],
                   &p[3],&p[4],&p[5],&p[6],&extra)!=8 || n<=0 || n!=MetricsSequence() || !ValidProgress(p)) return;
         DWORD now=GetTickCount();
-        if(!g_isHost && OlderLoad(n,(int)p[0],now))return;
-        if(metricFrameAt && metricFrameSeq==n && now-metricFrameAt<3200 &&
+        if(!g_isHost && OlderLoad(n,(int)p[0]))return;
+        if(metricFrameSeq==n &&
            (p[0]<metricProgress[0] || (p[0]==metricProgress[0] && p[1]<metricProgress[1])))return;
         memcpy(metricProgress,p,sizeof(p));metricFrameSeq=n;metricFrameAt=now;
         if(!g_isHost){metricLoadedSeq=n;metricAckEpoch=(int)p[0];metricAckAt=metricFrameAt;}
@@ -101,7 +102,7 @@ static void MetricsCommand(const char *cmd){
         if(!g_isHost && sscanf(cmd+15,"%9d %10d %c",&n,&epoch,&tail)==2 &&
            n>0 && n==MetricsSequence() && epoch>0) {
             DWORD now=GetTickCount();
-            if(OlderLoad(n,epoch,now))return;
+            if(OlderLoad(n,epoch))return;
             if(metricFrameSeq!=n || metricProgress[0]!=(uint32_t)epoch)metricFrameAt=0;
             metricLoadedSeq=n;metricAckEpoch=epoch;metricAckAt=now;
         }
@@ -119,12 +120,13 @@ static void MetricsValues(uint32_t *v){
     if(metricFrameAt && v[5]==(uint32_t)metricFrameSeq && GetTickCount()-metricFrameAt<3200)
         memcpy(v+7,metricProgress,sizeof(metricProgress));
 }
-static void MetricsWrite(int i,uint64_t who,const uint32_t* v){
+static void MetricsWrite(int i,uint64_t who,const uint32_t* v,DWORD* last){
     if(i<0 || i>4 || !MetricsEnabled() || metricBytes>=2097152 ||
        v[4]>13 || v[5]>999999999 || v[6]>1) return;
     DWORD now=GetTickCount();
-    if(metricLast[i] && now-metricLast[i]<950) return;
-    metricLast[i]=now;
+    // Rate limits belong to the connection; the slot only names a file.
+    if(*last && now-*last<950) return;
+    *last=now;
     SYSTEMTIME t; GetSystemTime(&t);
     if (!metricSession[0]) sprintf(metricSession,"%04u%02u%02u-%02u%02u%02u-%lu",
         t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,GetCurrentProcessId());
@@ -177,7 +179,7 @@ static void MetricsRecv(uint64_t sid,Peer* peer,int slot,const char* data,int si
         int seq,epoch; memcpy(&seq,data+2,4);memcpy(&epoch,data+6,4);
         if(seq>0 && seq==MetricsSequence() && epoch>0){
             DWORD now=GetTickCount();
-            if(m->mission==seq && epoch<m->epoch && now-m->loadedAt<3500)return;
+            if(m->mission==seq && epoch<m->epoch)return;
             m->epoch=epoch;m->mission=seq;m->loadedAt=now;
         }
     } else if(size==3 && data[1]=='C'){
@@ -190,28 +192,34 @@ static void MetricsRecv(uint64_t sid,Peer* peer,int slot,const char* data,int si
         if(v[4]>13 || v[5]!=(uint32_t)MetricsSequence() || v[6]>1) return;
         if(v[7]){
             if(!v[5] || !ValidProgress(v+7))return;
-            DWORD now=GetTickCount();
-            if(v[5]==(uint32_t)m->mission && now-m->loadedAt<3500 && v[7]<(uint32_t)m->epoch)return;
+            if(v[5]==(uint32_t)m->mission && v[7]<(uint32_t)m->epoch)return;
             /* MD can arrive out of order or before ML. Track progress per
                connection, independently of load ACKs and the file throttle. */
-            if(v[5]==m->sampleMission && now-m->sampleAt<3500 &&
+            if(v[5]==m->sampleMission &&
                (v[7]<m->sampleEpoch || (v[7]==m->sampleEpoch && v[8]<m->sampleSeq)))return;
-            m->sampleMission=v[5];m->sampleEpoch=v[7];m->sampleSeq=v[8];m->sampleAt=now;
+            m->sampleMission=v[5];m->sampleEpoch=v[7];m->sampleSeq=v[8];
         }
-        MetricsWrite(slot,sid,v);
+        MetricsWrite(slot,sid,v,&m->writtenAt);
     }
 }
 static void MetricsTick(const uint64_t ids[4], int n){
     if(!g_inLobby || !g_lobby || (!PrivateStory() && !g_waitInvite))return;
     MetricsRunScope();
-    uint32_t v[METRIC_FIELDS]={0}; MetricsValues(v);
     int on=MetricsEnabled();
+    // Lobby callbacks may lag the roster. Suspend optional sharing until
+    // both endpoints are members again and the host renews its grant.
+    // Preserve the local preference and the independent load ACK below.
+    if(on && !g_isHost && StorySlot(g_me)<1){
+        on=0;metricHostAccept=0;metricGrantAt=0;metricRevokePending=1;
+    }
+    uint32_t v[METRIC_FIELDS]={0};
+    if(on || !g_isHost)MetricsValues(v);
     char grant[3]={'M','C',(char)on};
     if(on && g_isHost && !metricRunTag[0]) {
         unsigned char run[16];
         if(BCryptGenRandom(NULL,run,sizeof(run),BCRYPT_USE_SYSTEM_PREFERRED_RNG)==0)MetricsSetRun(run);
     }
-    if(on) MetricsWrite(g_isHost?0:4,g_me,v);
+    if(on) MetricsWrite(g_isHost?0:4,g_me,v,&metricLast);
     if(g_isHost){
         for(int i=1;i<4;i++){
             if(i>=n || metricWriter[i]!=ids[i])metricWriter[i]=0;
@@ -228,7 +236,7 @@ static void MetricsTick(const uint64_t ids[4], int n){
             }
         }
     } else if(g_hostId){
-        if(v[6] && metricLoadedSeq && metricLoadedSeq==MetricsSequence()){
+        if(v[6] && metricLoadedSeq && metricLoadedSeq==(int)v[5]){
             char ack[10]={'M','L'};memcpy(ack+2,&metricLoadedSeq,4);memcpy(ack+6,&metricAckEpoch,4);
             SendTo(g_hostId,ack,sizeof(ack),SEND_RELIABLE_NONAGLE,CH_CTRL);
         }

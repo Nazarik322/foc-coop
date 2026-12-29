@@ -741,62 +741,7 @@ static unsigned storyChapterRev;
 static int storyAckEpoch[4];
 static int readyMask=0, selfSlot=-1, partyPing[4]={-1,-1,-1,-1}, partyMetrics=0, loadedMask=0, partyDifficulty=-1;
 static unsigned long long partyIds[8];
-static void ReadRelayStatus() {   // relay.status: key=value lines
-    wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t p[MAX_PATH]; _snwprintf_s(p, _TRUNCATE, L"%s\\relay.status", dir);
-    FILE* f = nullptr; _wfopen_s(&f, p, L"r"); if (!f) return;
-    char line[512]; int nm = 0; DWORD written=0;
-    storyChapterRev=0; memset(storyAckEpoch,0,sizeof(storyAckEpoch));
-    readyMask=loadedMask=partyMetrics=0; selfSlot=partyDifficulty=-1;
-    memset(partyIds,0,sizeof(partyIds)); memset(partyPing,0xff,sizeof(partyPing));
-    pendingLobby = 0; pendingName[0] = inviteResult[0] = 0;
-    while (fgets(line, sizeof(line), f)) {
-        size_t l = strlen(line); while (l && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = 0;
-        if (!strncmp(line, "member=", 7) && nm < 8) {   // "member=<steam id> <name>"; the host's name first
-            char* sp = strchr(line + 7, ' '); unsigned long long id = _strtoui64(line + 7, nullptr, 10);
-            const char* name = sp ? sp + 1 : "?";
-            partyIds[nm]=id;
-            if (id && id == g_relayHost && nm) { memmove(g_relayMembers[1], g_relayMembers[0], 64 * nm); strncpy_s(g_relayMembers[0], name, _TRUNCATE); }
-            else strncpy_s(g_relayMembers[nm], name, _TRUNCATE);
-            nm++;
-        }
-        else if (!strncmp(line, "host=", 5)) g_relayHost = _strtoui64(line + 5, nullptr, 10);
-        else if (!strncmp(line, "state=", 6)) strncpy_s(g_relayState, line + 6, _TRUNCATE);
-        else if (!strncmp(line, "lobby=", 6)) g_relayLobby = _strtoui64(line + 6, nullptr, 10);
-        else if (!strncmp(line, "peers=", 6)) g_relayPeers = atoi(line + 6);
-        else if (!strncmp(line, "role=", 5)) strncpy_s(g_relayRole, line + 5, _TRUNCATE);
-        else if (!strncmp(line, "persona=", 8)) strncpy_s(g_relayPersona, line + 8, _TRUNCATE);
-        else if (!strncmp(line, "go=", 3)) strncpy_s(g_relayGo, line + 3, _TRUNCATE);
-        else if (!strncmp(line,"pendingLobby=",13)) pendingLobby = _strtoui64(line+13,nullptr,10);
-        else if (!strncmp(line,"pendingName=",12)) strncpy_s(pendingName,line+12,_TRUNCATE);
-        else if (!strncmp(line,"inviteResult=",13)) strncpy_s(inviteResult,line+13,_TRUNCATE);
-        else if (!strncmp(line,"readyMask=",10)) readyMask=atoi(line+10);
-        else if (!strncmp(line,"selfSlot=",9)) selfSlot=atoi(line+9);
-        else if (!strncmp(line,"loadedMask=",11)) loadedMask=atoi(line+11);
-        else if (!strncmp(line,"ackEpoch",8) && line[8]>='1' && line[8]<='3' && line[9]=='=') storyAckEpoch[line[8]-'0']=atoi(line+10);
-        else if (!strncmp(line,"metrics=",8)) partyMetrics=atoi(line+8);
-        else if (!strncmp(line,"difficulty=",11)) partyDifficulty=atoi(line+11);
-        else if (!strncmp(line,"ping",4) && line[4]>='0' && line[4]<='3' && line[5]=='=') partyPing[line[4]-'0']=atoi(line+6);
-        else if (!strncmp(line,"chapter=",8)) storyChapter=atoi(line+8);
-        else if (!strncmp(line,"chapterRev=",11)) storyChapterRev=strtoul(line+11,nullptr,10);
-        else if (!strncmp(line,"writtenAt=",10)) written=strtoul(line+10,nullptr,10);
-    }
-    fclose(f);
-    g_relayMemberN = nm;
-    // Re-reading an old file does not prove that the relay is responsive.
-    storyStatusAt = written;
-}
-static void RelayCommand(const char* c) {
-    wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t p[MAX_PATH]; _snwprintf_s(p, _TRUNCATE, L"%s\\relay.cmd", dir);
-    wchar_t tmp[MAX_PATH];
-    if (_snwprintf_s(tmp,_TRUNCATE,L"%s.%lu.tmp",p,GetCurrentThreadId())<0) return;
-    FILE* f=nullptr;
-    if (_wfopen_s(&f,tmp,L"w")) return;
-    bool complete=fputs(c,f)>=0;
-    if (fclose(f) || !complete || !MoveFileExW(tmp,p,MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmp);
-        Log("partyui: command write failed");
-    }
-}
+#include "relay_ipc.inc"
 // host started with -steamrelay: once the game's real listen port is known, start the host relay
 static DWORD WINAPI HostRelayThread(LPVOID) {
     // the first bind in 7777..7800 is an early LAN socket, the listen socket comes when the map loads: wait for the map

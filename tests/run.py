@@ -9,8 +9,9 @@ from support import ROOT, PRODUCT
 from build import compile_manager, compiler_environment, compiler_tool, native, package
 
 NATIVE = (
-    "hotpath", "restart_level", "campaign", "movement", "netqueue", "activity",
-    "gfx", "stream", "kismet", "ready", "party", "panel_visual", "transport", "invite",
+    "hotpath", "restart_level", "campaign", "movement", "netqueue", "story_session", "activity",
+    "gfx", "stream", "kismet", "ready", "party", "relay_ipc", "command_race",
+    "panel_visual", "transport", "invite",
 )
 
 

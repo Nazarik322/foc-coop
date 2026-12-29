@@ -33,15 +33,25 @@ struct TickObjs { int npc,ngame,nuworld,nworld; BYTE *pc[4], *uworld[1], *world[
 static TickObjs host={2,1,1,1,{objects[0],objects[1],objects[2]},{objects[3]},{objects[4]},{objects[6]}};
 static BYTE** pauser=(BYTE**)(objects[4]+0x394);
 static BYTE* localPC=objects[0];
-static bool IsObjFast(BYTE* p){return p!=nullptr;}
+static BYTE* unavailable;
+static const void* missingField;
+static bool Rd(const void* ptr,size_t){return ptr && ptr!=missingField;}
+static bool IsObjFast(BYTE* p){return p && p!=unavailable;}
 static bool IsLocalPC(BYTE* p){return p==localPC;}
 static bool noLocal;
-static BYTE* PawnOf(BYTE* p){return spawned && !(noLocal && p==localPC)?p:nullptr;}
+static bool sharedPawn,exchangePawns;
+static BYTE* PawnOf(BYTE* p){
+    if(!spawned || (noLocal && p==localPC)) return nullptr;
+    if(exchangePawns && (p==objects[0] || p==objects[1])) return p==objects[0]?objects[1]:objects[0];
+    return sharedPawn && p==objects[2]?objects[1]:p;
+}
 static bool noId=false,viaSteam=false;
 static int PriPlayerId(BYTE* pc){return noId ? -1 : pc[0];}
 static const char* GuestMissionMap(){return level;}
 static void ClassNameOf(BYTE*,char* out,size_t n){strcpy_s(out,n,"TnPlayerControllerCampaign");}
 static bool PartyLoaded(int epoch,int required){return viaSteam && epoch>0 && required==2;}
+static bool originalParty=true;
+static bool PartyLaunchCurrent(int){return originalParty;}
 static bool MoviePlaying(){return movie;}
 static float position[3]={10.f,20.f,30.f};
 static float* LocOf(BYTE*){return position;}
@@ -276,7 +286,90 @@ int main(){
     if(stationary!=40 || moving!=80){puts("FAIL: redundant stationary position messages or missed movement");++failures;}
     assert(StoryLoadBlocked());
     host.ngame=1;g_lobbyGuest=0;
+    // A replacement may retain the same replicated PlayerID. Neither its
+    // predecessor's report nor its 500 ms settling interval may be reused.
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    auto start=[&](const char* map){
+        strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);
+        strcpy_s(level,map);launch=expected=2;TickWaitGuest(host);
+        report(1);report(2);TickWaitGuest(host);
+        assert(g_waitingGuest && g_loadReady==2 && !g_releaseEpoch);
+    };
+    start("L10_Test");
+    old=g_readyEpoch;
+    clockMs+=500;++objects[1][0x18];TickWaitGuest(host);
+    check(g_readyEpoch!=old && g_waitingGuest && !g_releaseEpoch && !g_loadReady,
+          "guest replacement inherited its previous PlayerID vote");
+    report(1,level,old);report(2,level,old);TickWaitGuest(host);
+    check(g_waitingGuest && !g_releaseEpoch,"late reports released a replacement");
+    report(1);report(2);TickWaitGuest(host);clockMs+=500;TickWaitGuest(host);
+    check(!g_waitingGuest && g_releaseEpoch==g_readyEpoch,"new controllers could not recover");
+    start("L11_Test");
+    old=g_readyEpoch;clockMs+=500;++objects[0][0x14];TickWaitGuest(host);
+    check(g_readyEpoch!=old && !g_releaseEpoch && g_waitingGuest,"replacement host inherited readiness");
+    start("L12_Test");
+    old=g_readyEpoch;clockMs+=500;host.pc[1]=objects[2];host.pc[2]=objects[1];TickWaitGuest(host);
+    check(g_releaseEpoch==old && !g_waitingGuest,"controller order restarted the settle timer");
+    host.pc[1]=objects[1];host.pc[2]=objects[2];
+    start("L13_Test");
+    sharedPawn=true;clockMs+=500;TickWaitGuest(host);
+    check(g_waitingGuest && !g_releaseEpoch,"two guests shared one pawn at release");
+    sharedPawn=false;TickWaitGuest(host);clockMs+=500;TickWaitGuest(host);
+    check(!g_waitingGuest && g_releaseEpoch==g_readyEpoch,"distinct pawns could not recover");
+    // A blank map sample is not a return to the main menu. It cannot grant
+    // a second minute, release the pause or lower the launch quorum.
+    start("L14_Test");
+    old=g_readyEpoch;clockMs+=58000;level[0]=0;TickWaitGuest(host);
+    check(g_waitingGuest && *pauser,"unidentified world cancelled the load");
+    strcpy_s(level,"L14_Test");TickWaitGuest(host);
+    check(g_readyEpoch==old && g_waitingGuest<=2,"briefly missing map restarted countdown");
+    int beforeAborts=aborts;
+    clockMs+=1500;TickWaitGuest(host);
+    check(aborts==beforeAborts+1 && g_loadFailed,"map gap extended the 60 s deadline");
+    start("L15_Test");launch=0;TickWaitGuest(host);
+    check(!g_waitingGuest && !*pauser && !g_releaseEpoch,"leaving the party kept the old load paused");
+    strcpy_s(level,"UI_FrontEnd");TickWaitGuest(host);
+    LoadPause(host,objects[5],true);unavailable=objects[4];
+    LoadPause(host,nullptr,false);clockMs+=150;unavailable=nullptr;TickWaitGuest(host);
+    check(!*pauser,"temporarily unreadable WorldInfo leaked the owned pause");
+    *pauser=nullptr;
+    LoadPause(host,objects[5],true);unavailable=objects[4];
+    LoadPause(host,nullptr,false);clockMs+=150;unavailable=nullptr;++objects[4][0x18];TickWaitGuest(host);
+    check(*pauser==objects[5],"delayed cleanup unpaused a different WorldInfo");
+    *pauser=nullptr;
+    // Unreal can reuse a pawn slot with its packed name unchanged.
+    PartyRespawn change={};
+    change.observe(host,2,clockMs);
+    noLocal=true;change.observe(host,2,clockMs);noLocal=false;
+    for(int i=0;i<3;i++) ++objects[i][0x18];
+    check(change.observe(host,2,clockMs+500),"full respawn missed recycled pawn indices");
+    PartyRespawn duplicated={};
+    duplicated.observe(host,2,clockMs);
+    noLocal=true;duplicated.observe(host,2,clockMs);noLocal=false;
+    for(int i=0;i<3;i++) ++objects[i][4];
+    sharedPawn=true;
+    check(!duplicated.observe(host,2,clockMs+500),"shared pawn counted as full checkpoint replacement");
+    sharedPawn=false;
+    PartyRespawn exchanged={};
+    host.npc=2;exchanged.observe(host,1,clockMs);
+    noLocal=true;exchanged.observe(host,1,clockMs);noLocal=false;
+    exchangePawns=true;
+    check(!exchanged.observe(host,1,clockMs+500),"exchanging existing pawns triggered a checkpoint");
+    exchangePawns=false;host.npc=3;
+    missingField=pauser;LoadPause(host,objects[5],true);
+    check(!*pauser,"wrote through an unreadable pause field");
+    missingField=nullptr;LoadPause(host,objects[5],true);
+    missingField=pauser;LoadPause(host,nullptr,false);
+    check(*pauser==objects[5],"cleared a pause in an unreadable field");
+    missingField=nullptr;TickWaitGuest(host);
+    check(!*pauser,"did not retry a temporarily unreadable pause field");
+    originalParty=false;start("L16_Test");
+    clockMs+=600;TickWaitGuest(host);
+    check(g_waitingGuest && !g_releaseEpoch,"controller reports released a different party of the same size");
+    originalParty=true;TickWaitGuest(host);clockMs+=500;TickWaitGuest(host);
+    check(!g_waitingGuest && g_releaseEpoch==g_readyEpoch,"original launch party could not recover");
     if(failures) return 1;
+    puts("PASS: readiness ownership, stable ordering, respawn identity, original deadline and pause cleanup");
     puts("PASS: transient world omission, pointer reuse and epoch-scoped progress reports");
     DeleteCriticalSection(&g_syncCs);
     puts("PASS readiness: multi-guest, map/reload, stale, pre-spawn, duplicate ID, movie, 60s abort, dropped peer, release, guest, solo");

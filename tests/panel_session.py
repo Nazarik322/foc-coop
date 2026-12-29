@@ -50,6 +50,8 @@ def verify(programs, ru, session=Session):
     assert solo.screen['_xscale'] == 100
 
     s = session(programs, ru)
+    s.click()  # No reply from the native bridge yet.
+    assert s.poll(0) == 4100
     assert not s.panel['join']['fallback']['_visible']
     for action in ['onRollOver','onPress','onReleaseOutside']:
         s.invoke(s.panel['join'],action,[])
@@ -64,8 +66,6 @@ def verify(programs, ru, session=Session):
     s.invoke(s.g, 'fcPick', [])
     s.run(s.me['openCoop'][1], {})
     assert not s.log
-    s.click()
-    assert s.poll(0) == 4100
     s.click()
     s.press('join')  # competing requests before a poll must not replace the first
     assert s.poll(0) == 4101
@@ -106,13 +106,14 @@ def verify(programs, ru, session=Session):
     assert s.poll(1,1) == 4110
     s.screen['gameDifficulty']=2
     s.choose(0)
+    s.frame(1)
     s.press('confirm')
     assert s.poll(1,1,1,difficulty=2) == 4241
     s.click()
     assert s.poll(1,1,1,difficulty=2) == 4141
     s.poll(1,2,1,slot=1,ready=1,ping=82,play=0)
     assert '82' in s.values()['role1']
-    assert not s.panel['enter']['enabled'] and s.panel['enter']['_alpha']==42
+    assert not s.panel['enter']['enabled'] and s.panel['enter']['_alpha']==65
     s.click()
     assert s.poll(1,2,1) == 4100
     s.frame(2501)

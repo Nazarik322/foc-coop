@@ -173,6 +173,48 @@ int main(){
           "concurrent receive looked two seconds old");
     assert(ReadGuestSnapshot(clockMs,true,"L01",empty,race,fresh)==SnapshotRead::fresh);
     check(fresh[snapshot(26).size()+1]==0x4a,"copied unused mailbox tail");
+    // A returning guest can keep the PlayerID and host socket but acquire
+    // a new local relay port and restart its position counter.
+    assert(feed("FOCP1\n120 20 3 Idle 0 3 21:12\n"));
+    clockMs+=1000;addr.sin_port=htons(7790);
+    assert(!feed("guest four") && feed("FOCP1\n400 20 3 Idle 0 4 21:55\n"));
+    assert(feed("FOCP1\n999 20 3 Idle 0 3 21:99\n"));
+    check(g_gp[0].p[0]==120,"another live route claimed a guest's position");
+    clockMs+=9500;addr.sin_port=htons(7799);
+    assert(!feed("guest three returns"));
+    check(!g_gp[0].at && g_gp[1].p[0]==400,"route replacement retired the wrong guest");
+    assert(feed("FOCR1\n3 21 L01\n") && feed("FOCP1\n200 20 3 Idle 0 3 21:1\n"));
+    check(g_gp[0].p[0]==200,"returning guest blocked by previous connection's sequence");
+    addr.sin_port=htons(7790);
+    assert(feed("FOCP1\n390 20 3 Idle 0 4 21:54\n"));
+    check(g_gp[1].p[0]==400,"route replacement lost a different guest's sequence");
+    assert(feed("FOCP1\n410 20 3 Idle 0 4 21:56\n"));
+    check(g_gp[1].p[0]==410,"other active route stopped receiving positions");
+    g_gp[0]={}; // controller reset, but the order slot must stay reserved
+    addr.sin_port=htons(7794);
+    assert(!feed("guest five") && feed("FOCP1\n500 20 3 Idle 0 5 21:3\n"));
+    addr.sin_port=htons(7799);
+    assert(feed("FOCP1\n190 20 3 Idle 0 3 21:1\n") && feed("FOCP1\n200 20 3 Idle 0 3 21:2\n"));
+    check(g_gp[0].p[0]==200 && g_gp[2].p[0]==500,"respawn split position slots from their ordering history");
+    addr.sin_port=htons(7778);
+    assert(feed("FOCP1\n990 20 3 Idle 0 3 21:100\n"));
+    check(g_gp[0].p[0]==200,"packet from retired port changed a live guest");
+    // A rapid reconnect may have registered its separate route while the
+    // previous one was still alive. Do not lose that guest indefinitely.
+    assert(!feed("guest three changes endpoint"));
+    assert(feed("FOCP1\n220 20 3 Idle 0 3 21:3\n"));
+    check(g_gp[0].p[0]==200,"registered port replaced an active position owner");
+    clockMs+=10001;
+    assert(!feed("game again") && feed("FOCR1\n3 21 L01\n"));
+    assert(feed("FOCP1\n230 20 3 Idle 0 3 21:1\n"));
+    check(g_gp[0].p[0]==230,"rapid reconnect never recovered after the previous route expired");
+    addr.sin_port=htons(7799);
+    assert(feed("FOCP1\n999 20 3 Idle 0 3 21:101\n"));
+    check(g_gp[0].p[0]==230,"late packet from an old registered route changed a returning guest");
+    addr.sin_port=htons(7778);
+    clockMs+=10001;assert(!feed("same endpoint"));
+    assert(feed("FOCP1\n240 20 3 Idle 0 3 21:1\n"));
+    check(g_gp[0].p[0]==230,"a quiet period reset ordering on the same connection");
     g_guestLoadedAt=GetTickCount();assert(StoryGuestLoaded());
     SyncClosed(8);assert(g_syncSock==9 && g_gp[0].pid==3 && !g_syncGeneration);
     SyncClosed(9);assert(g_syncSock==INVALID_SOCKET && !g_syncRxSeq && !g_syncNPeers && !g_syncRx[0]);

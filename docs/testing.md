@@ -4,12 +4,12 @@
 
 ## Русский
 
-На оба ПК поставьте один и тот же `FoCCoop-1.1.1.exe`. Сверьте SHA-256 и номер в меню. Используйте отдельное тестовое сохранение. До запуска откройте **Диагностику** в менеджере на каждом ПК. Обмен статистикой с хостом включайте только по согласию.
+На оба ПК поставьте один и тот же `FoCCoop-1.1.2.exe`. Сверьте SHA-256 и номер в меню. Используйте отдельное тестовое сохранение. До запуска откройте **Диагностику** в менеджере на каждом ПК. Обмен статистикой с хостом включайте только по согласию.
 
-На обоих ПК выполните команду в каталоге загрузки и сравните результат с файлом SHA-256 из [выпуска 1.1.1](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.1).
+На обоих ПК выполните команду в каталоге загрузки и сравните результат с файлом SHA-256 из [выпуска 1.1.2](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.2).
 
 ```powershell
-Get-FileHash .\FoCCoop-1.1.1.exe -Algorithm SHA256
+Get-FileHash .\FoCCoop-1.1.2.exe -Algorithm SHA256
 ```
 
 ### Первый прогон на двух ПК
@@ -24,9 +24,11 @@ Get-FileHash .\FoCCoop-1.1.1.exe -Algorithm SHA256
 
 Проверьте панель на русском и английском при 1280×720, 1920×1080 и 2560×1440. Попробуйте длинное имя на кириллице, смену фокуса, выбор и отмену главы, приглашение, исключение, готовность и её отмену. Сверьте текст обеих меток версии и видимость штатного меню вне кооператива.
 
+На экране приглашения сверьте имя отправителя. После смены главы проверьте, что предыдущая готовность сброшена. Убедитесь, что после выхода игрока его имя и задержка исчезают со строки, а новый участник не наследует запрос исключения. На экране загрузки должен остаться состав отряда. После отключения статистики для её повторного включения снова требуется подтверждение.
+
 ### Что сохранить
 
-На каждом ПК закройте игру и дождитесь ZIP на рабочем столе или нажмите **Сохранить последнюю игру** до нового запуска. Приложите два архива приватно. Укажите роль каждого, SHA-256, главу, точку, действие, время с часовым поясом, ожидаемый и наблюдаемый результат. При вылете сохраните соответствующий дамп отдельно. Не публикуйте исходные журналы и дампы в открытых задачах.
+На каждом ПК закройте игру и дождитесь ZIP на рабочем столе или нажмите **Сохранить журналы в ZIP** до нового запуска. Приложите два архива приватно. Укажите роль каждого, SHA-256, главу, точку, действие, время с часовым поясом, ожидаемый и наблюдаемый результат. При вылете сохраните соответствующий дамп отдельно. Не публикуйте исходные журналы и дампы в открытых задачах.
 
 ### Сравнение журналов
 
@@ -36,6 +38,8 @@ python tools/pair_logs.py host.zip guest.zip --limit 20
 
 Утилита читает указанные ZIP или журналы локально и выводит JSON. Когда оба игрока включили статистику, хост передаёт гостю случайную метку прогона. Она остаётся в `team.log`. В отчёт не попадают сама метка и локальные номера процессов. Без метки совпадения считаются предварительными. Часы двух ПК не сравниваются.
 
+Менеджер отбирает строки известных форматов. Вместо названия оружия в ZIP остаётся его состояние (`present`, `none` или `unknown`). Для проверки предохранителя используйте отдельное поле `carried`. Метка прогона в `team.log` нужна для сравнения двух ПК. Перед отправкой проверьте содержимое архива.
+
 Для длинных журналов менеджер сохраняет заголовок и последние 12 МиБ, пропуская незавершённую строку. Сначала смотрите `warnings`. Метка `collector_limit_reached` означает, что части истории может не быть. Предел входных данных на один ПК составляет 16 МиБ для выбранных файлов после распаковки. Параметр `--limit` от 0 до 200 меняет число примеров. Итоговые счётчики учитывают все прочитанные события.
 
 | Поле отчёта | Что оно означает |
@@ -44,18 +48,19 @@ python tools/pair_logs.py host.zip guest.zip --limit 20
 | `candidate_key` / `no_shared_sequence` | Привязка неполная или у журналов нет общих номеров снимков |
 | `blocked` / `mission_conflict` | Данные о прогоне или карте противоречат друг другу |
 | `same_map_game_replaced` | На той же карте сменился объект GameInfo. Для определения команды рестарта нужна запись игрока |
+| `guest_hud_apply` | Наблюдения на ПК гостя после обработки снимка. Сравните ожидаемую и фактическую цель, число отложенных и неоднозначных меток |
 | `watch` / `at_limit` | Номер операции Kismet действует только на своём ПК. При достижении лимита часть операций могла остаться вне наблюдения |
 
-`seq=0` в журнале означает отсутствие свежего снимка, а `carried=-1` — неизвестное состояние инвентаря. Пропуски записей сами по себе не доказывают потерю пакетов или исчезновение предмета.
+`seq=0` в журнале означает отсутствие свежего снимка, а `carried=-1` — неизвестное состояние инвентаря. В строке `hud_apply` значение `obj=-2` означает, что текущую цель прочитать не удалось. Значение `-1` у счётчика меток означает нехватку данных. Поля HUD не показывают, что именно увидел игрок. Для этого сохраните снимок экрана. Пропуски записей сами по себе не доказывают потерю пакетов или исчезновение предмета.
 
 ## English
 
-Use the same `FoCCoop-1.1.1.exe` on both PCs. Compare SHA-256 and the menu version. Use a separate test save. Open **Diagnostics** on each PC before launching. Only enable sharing with the host if everyone agrees.
+Use the same `FoCCoop-1.1.2.exe` on both PCs. Compare SHA-256 and the menu version. Use a separate test save. Open **Diagnostics** on each PC before launching. Only enable sharing with the host if everyone agrees.
 
-Run this command in the download folder on both PCs and compare the results with the SHA-256 file from the [1.1.1 release](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.1).
+Run this command in the download folder on both PCs and compare the results with the SHA-256 file from the [1.1.2 release](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.2).
 
 ```powershell
-Get-FileHash .\FoCCoop-1.1.1.exe -Algorithm SHA256
+Get-FileHash .\FoCCoop-1.1.2.exe -Algorithm SHA256
 ```
 
 ### First two-PC run
@@ -70,15 +75,19 @@ Repeat applicable checks in each available chapter and then with three and four 
 
 Check both languages at 1280×720, 1920×1080 and 2560×1440. Exercise long Cyrillic names, focus, selection, cancel, invite, removal, ready and unready. Verify both version labels and the original menus outside Co-op.
 
+Check the sender on the invitation screen. Changing chapter should clear previous votes. When a player leaves, their name and latency should disappear. A replacement must not inherit a kick confirmation. The roster should remain visible while loading. After stopping stats, turning them back on requires fresh consent.
+
 ### Evidence and comparison
 
-Wait for the desktop ZIP after closing the game or use **Save last game** before relaunching. Share both archives privately. Include roles, SHA-256, chapter, checkpoint, action, local time with zone, expected and actual results. Keep matching crash dumps separate. Keep raw logs and dumps out of public issues.
+Wait for the desktop ZIP after closing the game or use **Save logs as ZIP** before relaunching. Share both archives privately. Include roles, SHA-256, chapter, checkpoint, action, local time with zone, expected and actual results. Keep matching crash dumps separate. Keep raw logs and dumps out of public issues.
 
 ```powershell
 python tools/pair_logs.py host.zip guest.zip --limit 20
 ```
 
 The tool reads the supplied ZIPs or logs locally and prints JSON. When both players enable stats, the host sends the guest a random run label. It stays in `team.log`. The report omits the label and local process IDs. Without a shared label the tool shows candidate matches only. It never aligns the two PC clocks.
+
+The manager exports recognized record formats. The ZIP records weapon state as `present`, `none` or `unknown`. Use the separate `carried` field for the story fuse. The run label in `team.log` links the two PCs. Review each archive before sharing.
 
 For long logs, the manager keeps the header and the last 12 MiB and skips unfinished lines. Check `warnings` first. The `collector_limit_reached` warning means some history may be missing. The analyzer accepts up to 16 MiB of selected uncompressed files per PC. Set `--limit` from 0 to 200 to control examples. Counts cover all events read.
 
@@ -88,6 +97,7 @@ For long logs, the manager keeps the header and the last 12 MiB and skips unfini
 | `candidate_key` / `no_shared_sequence` | Evidence is incomplete or there are no common sequence numbers |
 | `blocked` / `mission_conflict` | Run or map evidence conflicts |
 | `same_map_game_replaced` | GameInfo changed on the same map. Use the player's notes to identify the restart command |
+| `guest_hud_apply` | Guest observations after processing a snapshot. Compare the expected and current objectives and check pending or ambiguous markers |
 | `watch` / `at_limit` | A Kismet watch number is local to one PC. Once the limit is reached, observations may be incomplete |
 
-In the log, `seq=0` means there is no fresh snapshot and `carried=-1` means inventory state is unknown. Gaps alone cannot establish packet loss or a missing item.
+In the log, `seq=0` means there is no fresh snapshot and `carried=-1` means inventory state is unknown. In a `hud_apply` row, `obj=-2` means the current objective could not be read. A marker count of `-1` means there was insufficient data. Save a screenshot to show what was actually visible. Gaps alone cannot establish packet loss or a missing item.

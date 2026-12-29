@@ -14,7 +14,13 @@ STUB = r'''
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 struct TickObjs { int ngame, npc; BYTE* pc[1]; };
-struct TArr { int Num; void** Data; };
+static int slotsRead;
+struct SlotTable {
+    void** values;
+    explicit operator bool() const {return values!=nullptr;}
+    void* operator[](int index)const {++slotsRead;return values[index];}
+};
+struct TArr { int Num; SlotTable Data; };
 struct Obj {
     const char* name; unsigned packed; const char* cls;
     Obj(const char* label,const char* type,unsigned number=0):name(label),packed(number),cls(type){}
@@ -30,7 +36,7 @@ static int accepted, lastInput, scanned, labels;
 static bool loading;
 static bool StoryLoadBlocked(){return loading;}
 static int g_guestLoadedEpoch=1;
-static LONG g_syncGeneration=0;
+static LONG g_syncGeneration=0,g_loadedGeneration=0;
 static bool IsObjFast(BYTE* p) { return p != nullptr; }
 static bool IsLocalPC(BYTE*) { return true; }
 static bool PawnOf(BYTE*) { return spawned; }
@@ -72,18 +78,18 @@ int main() {
     slots[16384] = &toggle;
     send("Toggle_1 0 L01"); tick();
     send("Toggle_1 1 L01"); tick();
-    assert(!scanned && !accepted);
+    assert(!slotsRead && !scanned && !accepted);
     spawned = true; tick();
-    assert(scanned == 8192 && !accepted);
+    assert(slotsRead == 8192 && !accepted);
     tick(); tick();
     assert(accepted == 1 && lastInput == 1);
-    int baselineCalls=labels;
+    int baselineCalls=labels,baselineClasses=scanned;
     send("Texture_2 0 L01"); tick();
     tick(10); tick(10); // finish its first lookup with the asset still absent
     slots[3] = &tex;
-    int before = scanned;
+    int before = slotsRead;
     for (int i=0; i<10; ++i) tick(10);
-    assert(scanned == before);
+    assert(slotsRead == before);
     accept = false; tick(1800); tick(); tick();
     assert(accepted == 1);
     accept = true; tick();
@@ -127,16 +133,18 @@ int main() {
     // Streaming can grow GObjects for several consecutive ticks. Keep
     // advancing through the old range and check the appended slots too.
     send("Toggle_1 0 L04"); tick();
-    int start=scanned;
+    int start=slotsRead;
     slots[data.Num++] = &duplicate; tick();
     slots[data.Num++] = &other; tick();
-    assert(accepted==5 && scanned-start==8195);
+    assert(accepted==5 && slotsRead-start==8195);
     data.Num=16385;tick();tick();tick();
     assert(accepted==6 && lastInput==0);
     puts("PASS: scan growth, a duplicate in the new tail and recovery after shrink");
     int failed=0;
     auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failed;}};
     printf("Label reads for one requested op among 16385 objects: %d\n",baselineCalls);
+    printf("Class checks for one requested op among 16385 objects: %d\n",baselineClasses);
+    check(baselineClasses<=3,"checked every unrelated class before its packed name");
     check(baselineCalls<=3,"looked up every unrelated operation label");
     auto drain=[](){tick(1700);tick(10);tick(10);tick(300);};
     int old=accepted;
@@ -149,12 +157,14 @@ int main() {
     check(accepted==old,"old load applied after a checkpoint on the same map");
     old=accepted;send("Toggle_1 0 L04 3:1");drain();
     check(accepted==old,"future load applied before its own ready state");
+    // Streaming can briefly hide the map name before the next snapshot.
+    chapter="";tick(300);chapter="L04";
     loading=true;++g_guestLoadedEpoch;drain();
     check(accepted==old,"guest visual changed while still loading");
     loading=false;drain();
     check(accepted==old+1 && lastInput==0,"early packet lost when the new snapshot arrived");
     old=accepted;
-    send("Toggle_1 1 L04 3:2");++g_syncGeneration;send("Toggle_1 0 L04 3:1");
+    send("Toggle_1 1 L04 3:2");++g_syncGeneration;g_loadedGeneration=g_syncGeneration;send("Toggle_1 0 L04 3:1");
     drain();
     check(accepted==old+1 && lastInput==0,"socket rotation discarded the new connection's first message");
     slots[1]=&shake; old=accepted;
@@ -173,6 +183,27 @@ int main() {
     check(syncCalls==1 && accepted==old && loading,"guest applied the old impulse before its new load");
     frame({1,1,{(BYTE*)&data}});
     check(syncCalls==2,"host must also dispatch sync exactly once");
+    // The new connection's first state can arrive before its snapshot.
+    // Its epoch may be lower than the old host's final epoch.
+    old=accepted;
+    ++g_syncGeneration;loading=true;
+    send("Toggle_1 1 L04 1:1");tick(10);tick(10);
+    check(accepted==old,"applied new connection state before its load was known");
+    g_guestLoadedEpoch=1;g_loadedGeneration=g_syncGeneration;loading=false;drain();
+    check(accepted==old+1 && lastInput==1,"early lower epoch was compared against a previous connection");
+    // One dispatch may consume 16 valid tagged records and leave an old
+    // untagged one in the same queue. It still belongs to the old load.
+    old=accepted;
+    for(int i=1;i<=16;++i)send(("Toggle_1 0 L04 2:"+std::to_string(i)).c_str());
+    send("Toggle_1 1 L04");
+    g_guestLoadedEpoch=2;
+    drain();drain();
+    check(accepted==old+1 && lastInput==0,"untagged tail crossed the 16-record load boundary");
+    old=accepted;loading=true;
+    send("Toggle_1 1 L04 2:17");tick();
+    chapter="";tick();chapter="L05";tick();
+    chapter="L04";loading=false;drain();
+    check(accepted==old,"blank frame hid a real chapter departure and revived an old impulse");
     if(failed)return 1;
     puts("PASS: bounded label reads, order, duplicate, early arrival, release, epoch and connection validation");
     DeleteCriticalSection(&g_syncCs);

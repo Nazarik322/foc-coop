@@ -200,6 +200,9 @@ static void TickKMirrorGuest(const TickObjs& t) {
     static int appliedLoad;
     static LONG connection;
     const LONG generation=g_syncGeneration;
+    // The first impulse can beat the first snapshot on a new socket. Keep
+    // the bounded queue intact until that connection supplies its own epoch.
+    if(g_syncOn && g_kMirror && !t.ngame && g_loadedGeneration!=generation) return;
     const bool reconnect=connection!=generation;
     const bool reset=reconnect || (appliedLoad>0 && appliedLoad!=g_guestLoadedEpoch);
     if(reset) {
@@ -213,9 +216,15 @@ static void TickKMirrorGuest(const TickObjs& t) {
     KmPacket batch[16]; int received = 0;
     EnterCriticalSection(&g_syncCs);
     if (!g_syncOn || !g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
+    // Invalidate untagged traffic across the entire old batch, including
+    // entries beyond this frame's 16-message dispatch budget.
+    if(reset && generation==g_syncGeneration) for(unsigned i=g_kmTail;i!=g_kmHead;++i) {
+        KmPacket& pkt=g_kmRx[i%256];
+        if(!pkt.epoch) pkt.label[0]=0;
+    }
     while (g_kmTail != g_kmHead && received < 16 && generation==g_syncGeneration) {
         const KmPacket& pkt=g_kmRx[g_kmTail++ % 256];
-        if(pkt.generation!=generation || (reset && !pkt.epoch) ||
+        if(pkt.generation!=generation || !pkt.label[0] ||
            (pkt.epoch && pkt.epoch<g_guestLoadedEpoch)) continue;
         batch[received++]=pkt;
     }
@@ -230,13 +239,18 @@ static void TickKMirrorGuest(const TickObjs& t) {
     char map[96]; MapName(t, map, sizeof(map));
     bool story = map[0] == 'L' && map[1] >= '0' && map[1] <= '9';
     if (strcmp(map, indexedMap)) {
-        // Retire requests from the departed chapter. Tagged requests for a new
-        // map may already have arrived before the guest left the loading screen.
-        int keep = 0;
-        for (int i = 0; i < count; ++i)
-            if (strcmp(pending[i].map, indexedMap)) pending[keep++] = pending[i];
-        count = keep; ops.clear(); end = 0; scannedAt = now - 1500;
-        strncpy_s(indexedMap, map, _TRUNCATE);
+        // A streaming frame may have no map name. Invalidate object lookups,
+        // but retire old requests only after the next map is known. A future
+        // epoch can already be queued for a later load of the same chapter.
+        if(map[0]) {
+            int keep = 0;
+            for (int i = 0; i < count; ++i)
+                if (pending[i].epoch>g_guestLoadedEpoch || strcmp(pending[i].map,indexedMap))
+                    pending[keep++] = pending[i];
+            count = keep;
+            strncpy_s(indexedMap, map, _TRUNCATE);
+        }
+        ops.clear(); end = 0; scannedAt = now - 1500;
     }
     bool ready = false;
     for (int i = 0; story && !StoryLoadBlocked() && i < t.npc; ++i)
@@ -300,7 +314,7 @@ static void TickKMirrorGuest(const TickObjs& t) {
         while (cursor < end && cursor < go->Num && budget-- > 0) {
             int idx = cursor++;
             BYTE* o = (BYTE*)go->Data[idx];
-            if (!o || !TraceIsSeqOp(o) || !names.possible(o)) continue;
+            if (!o || !names.possible(o) || !TraceIsSeqOp(o)) continue;
             char lab[96] = ""; ObjLabel(o, lab, sizeof(lab));
             auto requested=ops.find(lab);
             if(requested!=ops.end()) requested->second=requested->second==-1 ? idx : -2;

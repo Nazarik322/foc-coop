@@ -48,6 +48,12 @@ struct StoryObject {
         return p && p==object && name==*(unsigned*)(p+4) &&
             cls==(*(unsigned*)(p+0x14)&0x1fff) && index==(*(unsigned*)(p+0x18)&0x3ffff);
     }
+    // A briefly absent object can return during streaming. Keep only a
+    // bounded cleanup record and revalidate the full identity on return.
+    static bool deferCleanup(DWORD& missingSince,DWORD now) {
+        if(!missingSince) missingSince=now?now:~DWORD(0);
+        return now-missingSince<2000;
+    }
 };
 static BYTE* StoryGame(const TickObjs& t,const StoryObject& previous) {
     BYTE* first=nullptr;
@@ -126,7 +132,7 @@ static void TickCollect(TArr* go, TickObjs& t) {
         if (!k || !RegisteredClassCurrent(cid)) continue;
         // A named movie can have instance number zero. Filter templates by name instead.
         if (k == K_MENU_MOVIE) {
-            if (t.nmovies>=16 || !IsObjFast(obj) || !*(DWORD*)(obj+0x30)) continue;
+            if (t.nmovies>=16 || !IsObjFast(obj) || !Rd(obj+0x30,sizeof(DWORD)) || !*(DWORD*)(obj+0x30)) continue;
             char label[128]={};
             if (!ObjNameStr(obj,label,sizeof(label)) || !label[0] || !strncmp(label,"Default__",9)) continue;
         }
@@ -266,6 +272,61 @@ static void TickHostFirst(const TickObjs& t) {
 // exists, B15/B27). Walking down a level is not a fall (2b goes down 6000 uu in steps). No absolute height limit:
 // chapter 8b lies around z = -64000. Never write a position if the engine rejects the move.
 #include "movement.h"
+// Track only the actual single-bit changes made to player permissions and
+// Matinee flags. Never infer ownership from a pawn's current state alone.
+struct StoryFlagChanges {
+    struct Change {
+        StoryObject pawn;
+        int offset;
+        unsigned mask;
+        bool value;
+        DWORD missingSince;
+    };
+    // Two full pawn rosters, including a streaming overlap. Each controller
+    // can change eight action flags and each player pawn one Matinee bit.
+    static constexpr int capacity=2*(16*8+48);
+    Change items[capacity];
+    int count;
+    bool restoring;
+    bool set(BYTE* pawn,int offset,unsigned mask,bool enabled) {
+        if(!mask || (mask&(mask-1)) || offset<=0 || !IsObjFast(pawn)) return false;
+        unsigned* word=(unsigned*)(pawn+offset);
+        if(((*word&mask)!=0)==enabled) return false;
+        int i=0;
+        for(;i<count;++i)
+            if(items[i].pawn.object==pawn && items[i].offset==offset && items[i].mask==mask) break;
+        if(i<count && items[i].pawn.matches(pawn) && items[i].value!=enabled) {
+            // A second transition undid our own first change.
+            items[i]=items[--count];
+        } else {
+            if(i==capacity) return false;
+            if(i==count) ++count;
+            items[i]={StoryObject::capture(pawn),offset,mask,enabled,0};
+        }
+        if(enabled) *word|=mask; else *word&=~mask;
+        return true;
+    }
+    void release(const TickObjs& t,bool leaving) {
+        bool collect=count>=capacity/2;
+        if(!count || (!leaving && !restoring && !collect)) return;
+        restoring=false;
+        for(int i=0;i<count;) {
+            Change& c=items[i];BYTE* pawn=c.pawn.object;
+            if(!leaving && !c.missingSince && (!collect || InList(pawn,t.pawn,t.npawn))) {++i;continue;}
+            if(!IsObjFast(pawn) || !Rd(pawn+c.offset,4)) {
+                if(StoryObject::deferCleanup(c.missingSince,GetTickCount())) {
+                    restoring=true;
+                    ++i;continue;
+                }
+            } else if(c.pawn.matches(pawn)) {
+                unsigned* word=(unsigned*)(pawn+c.offset);
+                if(((*word&c.mask)!=0)==c.value) *word^=c.mask;
+            }
+            items[i]=items[--count];
+        }
+    }
+};
+static StoryFlagChanges storyFlags;
 static bool StoryCoopRunning();
 static bool StoryRoleCurrent(const TickObjs& t);
 static bool StoryLoadBlocked();
@@ -1265,31 +1326,57 @@ static void TickCoopDeath(const TickObjs& t) {
 struct BleedOverride {
     StoryObject pawn;
     float original[2],applied[2];
+    DWORD missingSince;
     bool seen;
 };
+static bool bleedCleanupPending;
 static void TickDowned(const TickObjs& t,bool enabled=true) {
     static BleedOverride saved[16];
+    static DeathVictim party[16];
+    static int partySize;
     bool active=enabled && t.ngame && t.npc>=2 && g_coopDeath && StoryMapNow(t);
+    BYTE* pawns[16]={};
     int up=0,downed=0,locals=0;
     for(int i=0;active && i<t.npc;++i) {
         BYTE* pc=t.pc[i];
         if(!IsObjFast(pc) || InList(pc,t.pc,i)) {active=false;break;}
+        BYTE* p=pawns[i]=PawnOf(pc);
+        if(p && InList(p,pawns,i)) {active=false;break;}
         if(IsLocalPC(pc)) ++locals;
         if(PawnAlive(pc)) ++up;
-        else if(PawnDowned(PawnOf(pc))) ++downed;
+        else if(PawnDowned(p)) ++downed;
     }
     active=active && locals==1;
     if(!active || up || !downed || ScriptedMomentNow(t)) {
-        allDownSince=0;g_allDown=false;
-    } else if(!allDownSince) allDownSince=GetTickCount();
-    else if(!g_allDown && GetTickCount()-allDownSince>5000) {
-        g_allDown=true;
-        Log("downed: every player is down -> bleeding out (mission failed, restart from checkpoint)");
+        allDownSince=0;g_allDown=false;partySize=0;
+    } else {
+        // The entire current party must have shared the same five seconds.
+        // A table reorder is harmless. A new teammate or pawn gets a fresh window.
+        bool same=allDownSince && partySize==t.npc;
+        for(int i=0;same && i<t.npc;++i) {
+            BYTE* pc=t.pc[i];BYTE* pawn=pawns[i];
+            same=false;
+            for(int j=0;j<partySize;++j) if(party[j].pc.matches(pc)) {
+                same=pawn ? party[j].pawn.matches(pawn) : (!party[j].pawn.object || g_allDown);
+                break;
+            }
+        }
+        if(!same) {
+            partySize=t.npc;
+            for(int i=0;i<partySize;++i) {
+                BYTE* pawn=pawns[i];
+                party[i]={StoryObject::capture(t.pc[i]),pawn?StoryObject::capture(pawn):StoryObject{}};
+            }
+            allDownSince=GetTickCount();g_allDown=false;
+        } else if(!g_allDown && GetTickCount()-allDownSince>5000) {
+            g_allDown=true;
+            Log("downed: every player is down -> bleeding out (mission failed, restart from checkpoint)");
+        }
     }
     const float big=1.0e9f,rate=g_downedSec>0 ? big/(float)g_downedSec : 0.0f;
     for(auto& record:saved) record.seen=false;
     for(int i=0;active && i<t.npc;++i) {
-        BYTE* p=PawnOf(t.pc[i]);
+        BYTE* p=pawns[i];
         if(!p || !Rd(p+0x84c,8)) continue;
         BleedOverride* owner=nullptr;
         for(auto& record:saved) {
@@ -1309,7 +1396,7 @@ static void TickDowned(const TickObjs& t,bool enabled=true) {
                 Log("downed: %s DownedHealth %.0f -> %.0f, drain %.1f -> %.1f/s",pn,fields[0],big,fields[1],rate);
             }
         }
-        owner->seen=true;
+        owner->seen=true;owner->missingSince=0;
         // A script may take control of these fields during a cutscene.
         // Leave script changes intact, including on subsequent cleanup.
         if(fields[0]!=owner->applied[0] || fields[1]!=owner->applied[1]) continue;
@@ -1318,9 +1405,15 @@ static void TickDowned(const TickObjs& t,bool enabled=true) {
         if(fields[0]!=health) fields[0]=owner->applied[0]=health;
         if(fields[1]!=drain) fields[1]=owner->applied[1]=drain;
     }
+    bleedCleanupPending=false;
     for(auto& record:saved) if(record.pawn.object && !record.seen) {
         BYTE* p=record.pawn.object;
-        if(IsObjFast(p) && record.pawn.matches(p) && Rd(p+0x84c,8)) {
+        if(!IsObjFast(p) || !Rd(p+0x84c,8)) {
+            if(StoryObject::deferCleanup(record.missingSince,GetTickCount())) {
+                bleedCleanupPending=true;
+                continue;
+            }
+        } else if(record.pawn.matches(p)) {
             float* fields=(float*)(p+0x84c);
             for(int j=0;j<2;++j) if(fields[j]==record.applied[j]) fields[j]=record.original[j];
         }
@@ -1363,6 +1456,7 @@ static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickO
 static void TickSync(const TickObjs& t);   // sync.inc
 static void TickWaitGuest(const TickObjs& t);  // sync.inc
 static void ExitStoryScene(const TickObjs& t);
+static void RetrySceneCleanup(const TickObjs& t);
 static void TickGfxDiag(const TickObjs& t);
 static void GameTick() {
     TArr* go = GObj();
@@ -1381,7 +1475,12 @@ static void GameTick() {
     // Resolve the new load BEFORE any movement, input or scene correction.
     TickWaitGuest(t);
     static bool wasCoop=false;
+    storyFlags.release(t,!coop);
     if (wasCoop && !coop) {TpLeave();TickDowned(t,false);ExitStoryScene(t);}
+    else if(!coop) {
+        if(bleedCleanupPending) TickDowned(t,false);
+        RetrySceneCleanup(t);
+    }
     wasCoop=coop;
     if(coop && !StoryRoleCurrent(t)) return;
     if (!coop) {

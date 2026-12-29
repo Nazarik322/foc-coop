@@ -53,6 +53,8 @@ def store(i):
     return op(135,bytes([i]))+op(23)
 
 def iff(test,yes,no=b''):
+    # Both ActionIf and ActionJump use signed 16-bit offsets.
+    ensure(len(no)<=32767 and len(yes)+(5 if no else 0)<=32767,'AVM1 branch exceeds its signed offset')
     skip=op(153,pack('<h',len(no))) if no else b''
     return test+op(18)+op(157,short(len(yes+skip)))+yes+skip+no
 

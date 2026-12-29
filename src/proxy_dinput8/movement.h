@@ -18,18 +18,23 @@ struct Trail {
     const Point& at(unsigned back) const { return samples[(head-1-back)%capacity]; }
     bool cooling(unsigned now) const { return moved && now-lastMove<6000; }
     void resetAfterMove(unsigned now) { count=0; moved=true; lastMove=now; }
-    void sample(const float* p, unsigned now) {
-        if (!Valid(p)) { count=0; return; }
+    // A height discontinuity invalidates landing points, yet can be a
+    // continuous fast fall. False means even motion timers must restart.
+    bool sample(const float* p, unsigned now) {
+        if (!Valid(p)) { count=0; return false; }
+        bool continuous=true;
         if (count) {
             unsigned elapsed=now-at(0).at;
             const float* q=at(0).xyz;
-            if (elapsed>500 || std::fabs(q[2]-p[2])>200 ||
-                std::fabs(q[0]-p[0])>900 || std::fabs(q[1]-p[1])>900) count=0;
-            else if (elapsed<100) return;
+            if (elapsed>500 || std::fabs(q[0]-p[0])>900 || std::fabs(q[1]-p[1])>900) {
+                count=0;continuous=false;
+            } else if(std::fabs(q[2]-p[2])>200) count=0;
+            else if (elapsed<100) return true;
         }
         Point& next=samples[head++ % capacity];
         std::memcpy(next.xyz,p,sizeof(next.xyz)); next.at=now;
         if (count<capacity) ++count;
+        return continuous;
     }
     bool stable(const float* p, unsigned now) const {
         if (!count || !Valid(p) || now-at(0).at>400) return false;

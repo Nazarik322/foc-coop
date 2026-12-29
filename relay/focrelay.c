@@ -147,13 +147,14 @@ typedef struct {
     int mission, epoch, consent, runSent;
     DWORD loadedAt, consentAt;
     uint32_t sampleMission, sampleEpoch, sampleSeq;
-    DWORD sampleAt;
+    DWORD writtenAt;
 } PeerMetrics;
 enum { EVENT_CAPACITY=32, EVENT_TTL_MS=250, EVENT_RETRY_MS=10 };
 typedef struct { DWORD at; int size; char data[240]; } ScriptEvent;
 typedef struct { ScriptEvent items[EVENT_CAPACITY]; int first, count; DWORD lastTry; } EventQueue;
 typedef struct {
-    uint64_t id; SOCKET s; DWORD seen, probe, pingAt;
+    uint64_t id; SOCKET s; DWORD seen, pingAt, vote;
+    DWORD firstProbe, probes[5]; unsigned nextProbe;
     int ready, ping; unsigned long long tx, rx;
     PeerMetrics metrics;
     EventQueue events;
@@ -231,6 +232,10 @@ typedef struct {
 static PartyMsg g_snapshot;
 static DWORD g_snapshotAt;
 static unsigned g_chapterRev;
+static int CurrentSnapshot(DWORD now){
+    return g_snapshot.lobby && now-g_snapshotAt<5000 && g_snapshot.lobby==g_lobby &&
+           g_snapshot.id[0]==g_hostId && g_snapshot.revision==g_chapterRev;
+}
 static uint64_t g_removed[16];
 static int g_removedCount;
 static int Removed(uint64_t id) {
@@ -241,11 +246,12 @@ static int StoryMembers(uint64_t ids[4]) {
     if(!g_inLobby || !g_lobby || !g_hostId || g_isSvc) return 0;
     int n=SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm,g_lobby);
     if(n<1 || n>4 || SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm,g_lobby)!=g_hostId) return 0;
-    int count=1, owner=0;
+    int count=1, owner=0,self=0;
     ids[0]=g_hostId;
     for(int i=0;i<n;i++) {
         uint64_t id=SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex(g_mm,g_lobby,i);
         if(!id) return 0;
+        if(id==g_me)++self;
         if(id==g_hostId){owner++;continue;}
         if(Removed(id)) continue;
         if(count>=4) return 0;
@@ -254,7 +260,9 @@ static int StoryMembers(uint64_t ids[4]) {
         ids[j]=id;
     }
     for(int i=1;i<count;i++) if(ids[i]==ids[i-1]) return 0;
-    return owner==1?count:0;
+    // During join/leave Steam can briefly report the other members only.
+    // Never publish nonempty slots with selfSlot=-1.
+    return owner==1 && self==1 ? count:0;
 }
 static int StorySlot(uint64_t id) {
     uint64_t ids[4]; int n=StoryMembers(ids);
@@ -280,7 +288,7 @@ static int Snapshot(PartyMsg* m) {
             if(p->ready && m->chapter && m->probe-p->seen<6000) m->mask|=1<<i;
             if(p->pingAt && m->probe-p->pingAt<5000) m->ping[i]=p->ping;
         }
-    } else if(g_snapshotAt && m->probe-g_snapshotAt<5000 && !memcmp(g_snapshot.id,m->id,sizeof(m->id))){
+    } else if(CurrentSnapshot(m->probe) && !memcmp(g_snapshot.id,m->id,sizeof(m->id))){
         m->mask=g_snapshot.mask;
         memcpy(m->ping,g_snapshot.ping,sizeof(m->ping));
     }
@@ -288,7 +296,9 @@ static int Snapshot(PartyMsg* m) {
 }
 static void Status(void) {
     if (g_isList) return;   /* the lobby browser must not overwrite the session relay's status */
-    char p[MAX_PATH], t[MAX_PATH]; sprintf(p, "%s\\%s", g_dir, g_isSvc ? "relay_svc.status" : "relay.status"); sprintf(t, "%s.tmp", p);
+    char p[MAX_PATH], t[MAX_PATH];
+    if(_snprintf_s(p,sizeof(p),_TRUNCATE,"%s\\%s",g_dir,g_isSvc?"relay_svc.status":"relay.status")<0 ||
+       _snprintf_s(t,sizeof(t),_TRUNCATE,"%s.tmp",p)<0)return;
     FILE* f = fopen(t, "w"); if (!f) return;
     fprintf(f, "role=%s\nstate=%s\nme=%llu\nlobby=%llu\nhost=%llu\npeers=%d\ntx=%llu\nrx=%llu\ngamePort=%d\nlocalPort=%d\npid=%lu\n",
             g_isSvc ? "svc" : g_isHost ? "host" : "join", g_state, g_me, g_lobby, g_hostId, g_isHost ? g_npeers : (g_hostId ? 1 : 0), g_tx, g_rx,
@@ -313,8 +323,8 @@ static void Status(void) {
         for(int i=0;i<4;i++) fprintf(f,"ping%d=%d\n",i,m.ping[i]);
         MetricsStatus(f,m.id,n);
     }
-    fclose(f);
-    MoveFileExA(t, p, MOVEFILE_REPLACE_EXISTING);
+    int failed=ferror(f);
+    if(fclose(f) || failed || !MoveFileExA(t,p,MOVEFILE_REPLACE_EXISTING))DeleteFileA(t);
 }
 static void SetState(const char* s) { if (strcmp(s, g_state)) { strncpy(g_state, s, sizeof(g_state) - 1); printf("state: %s\n", s); Status(); } }
 
@@ -328,6 +338,7 @@ static int SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
         /* Periodic messages retry on the next tick. Avoid blocking every
            other player when a peer cannot accept a refresh. */
         if (ch == CH_CTRL && ((n == 1 && *(const char*)d == 'K') ||
+                             (n == sizeof(PartyMsg) && *(const char*)d == 'R') ||
                              (n >= 2 && *(const char*)d == 'M'))) break;
         if (tries < 4) Sleep(5);
     }
@@ -790,16 +801,28 @@ static void PartyTick(void){
         for(int i=1;i<n;i++){
             Peer* p=FindPeer(m.id[i]);
             if(!p) continue;
-            if(p->probe && m.probe-p->probe<4000) continue;
-            if(SendTo(p->id,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL)) p->probe=m.probe;
+            // A dropped ping reply must not stall chapter and Ready updates.
+            if(SendTo(p->id,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL)){
+                if(!p->nextProbe)p->firstProbe=m.probe;
+                p->probes[p->nextProbe++ % _countof(p->probes)]=m.probe;
+            }
         }
     }
     MetricsTick(m.id,n);
 }
-static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
+typedef struct {int count;uint64_t ids[4];} PartyRoster;
+static int BatchSlot(PartyRoster* roster,uint64_t id){
+    if(roster->count<0)roster->count=StoryMembers(roster->ids);
+    for(int i=0;i<roster->count;i++)if(roster->ids[i]==id)return i;
+    return -1;
+}
+static void PartyReceiveBatch(PartyRoster* roster,uint64_t sid,Peer* p,const char *data,int size) {
     if(!g_inLobby || !sid || size<=0 || g_isSvc) return;
+    // Neither a queued vote nor a load/consent refresh may initialize a
+    // returning peer. The host must first offer it a new party snapshot.
+    if(p && !p->nextProbe)return;
     if(data[0]=='M'){
-        int slot=StorySlot(sid);
+        int slot=BatchSlot(roster,sid);
         if((p && slot>0) || (!p && slot==0)) MetricsRecv(sid,p,slot,data,size);
         return;
     }
@@ -807,14 +830,26 @@ static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
     PartyMsg m; memcpy(&m,data,sizeof(m));
     if(m.lobby!=g_lobby) return;
     if(p){
-        if(!PrivateStory() || StorySlot(sid)<1) return;
-        if(m.type=='P' && p->probe && m.probe==p->probe) {
+        if(!PrivateStory() || p->id!=sid || BatchSlot(roster,sid)<1) return;
+        if(m.type=='P' && m.probe) {
             DWORD now=GetTickCount();
-            if(now-p->probe<5000){p->ping=(int)(now-p->probe);p->pingAt=now;}
-            p->probe=0;
+            for(int i=0;i<_countof(p->probes);++i) if(p->probes[i]==m.probe){
+                p->probes[i]=0;
+                if(now-m.probe<5000 && (!p->pingAt || now-p->pingAt>=5000 ||
+                   (LONG)(m.probe-(p->pingAt-p->ping))>0)){
+                    p->ping=(int)(now-m.probe);p->pingAt=now;
+                }
+                break;
+            }
         }
         if(m.type=='R' && !g_goSeq && g_storyChapter && m.chapter==g_storyChapter &&
-           m.revision==g_chapterRev && (m.mask==0 || m.mask==1)) p->ready=m.mask;
+           m.revision==g_chapterRev && (m.mask==0 || m.mask==1) &&
+           (m.probe ? (LONG)(m.probe-p->firstProbe)>=0 &&
+                      (!p->vote || (LONG)(m.probe-p->vote)>0) : !p->vote)){
+            // Legacy guests use zero. New votes use the host's probe clock,
+            // so a delayed click from a previous connection stays stale.
+            p->ready=m.mask;p->vote=m.probe;
+        }
         return;
     }
     if(g_isHost || sid!=g_hostId || SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm,g_lobby)!=sid) return;
@@ -824,18 +859,30 @@ static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
     if(m.type!='S' || m.difficulty < -1 || m.difficulty>3 || m.chapter<0 || m.chapter>13 || m.revision<g_chapterRev ||
        m.mask<0 || m.mask>15 || m.id[0]!=sid) return;
     /* A delayed snapshot must not relight Ready after it was cancelled. */
-    if(g_snapshotAt && g_snapshot.lobby==m.lobby && m.revision==g_snapshot.revision &&
+    if(g_snapshot.lobby && g_snapshot.lobby==m.lobby && m.revision==g_snapshot.revision &&
        (LONG)(m.probe-g_snapshot.probe)<=0) return;
     g_snapshot=m;g_snapshotAt=GetTickCount();
     g_storyChapter=m.chapter;g_storyDifficulty=m.difficulty;g_chapterRev=m.revision;
     m.type='P';
     SendTo(sid,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL);
 }
+// A rejected reliable submission is not queued by Steam. Retry only the
+// latest user choice, at command-poll cadence, in the same chapter and room.
+static struct {PartyMsg msg;uint64_t host;DWORD since;} pendingVote;
+static void FlushVote(void){
+    if(!pendingVote.host)return;
+    DWORD now=GetTickCount();
+    PartyMsg* m=&pendingVote.msg;
+    if(!g_inLobby || g_isHost || g_hostId!=pendingVote.host || g_lobby!=m->lobby ||
+       g_go[0] || m->chapter!=g_storyChapter || m->revision!=g_chapterRev ||
+       !CurrentSnapshot(now) || now-pendingVote.since>=1500 ||
+       SendTo(g_hostId,m,sizeof(*m),SEND_RELIABLE_NONAGLE,CH_CTRL))pendingVote.host=0;
+}
 static void PartyCommand(const char* c) {
     if(!g_inLobby || g_isSvc) return;
     if(!strncmp(c,"metrics ",8)){ MetricsCommand(c); return; }
     PartyMsg m; memset(&m,0,sizeof(m)); m.lobby=g_lobby;
-    if(!g_isHost && g_storyChapter && !g_go[0] && g_snapshotAt && GetTickCount()-g_snapshotAt<5000 &&
+    if(!g_isHost && g_storyChapter && !g_go[0] && CurrentSnapshot(GetTickCount()) &&
        !strncmp(c,"ready ",6)){
         /* The guest clicked on the chapter shown by the UI. Never apply
            the click to a different difficulty or a newer selection. */
@@ -844,8 +891,15 @@ static void PartyCommand(const char* c) {
            (vote!=0 && vote!=1) || lobby!=g_lobby || rev!=g_chapterRev) {
             printf("party: ignored stale ready command\n"); return;
         }
+        DWORD now=GetTickCount();
+        const PartyMsg* last=&pendingVote.msg;
         m.type='R'; m.mask=vote; m.revision=rev; m.chapter=g_storyChapter;
-        SendTo(g_hostId,&m,sizeof(m),SEND_RELIABLE_NONAGLE,CH_CTRL);
+        m.probe=g_snapshot.probe;
+        if(last->lobby==m.lobby && last->revision==rev && (LONG)(m.probe-last->probe)<=0)
+            m.probe=last->probe+1;
+        if(!m.probe)m.probe=1;
+        pendingVote.msg=m;pendingVote.host=g_hostId;pendingVote.since=now;
+        FlushVote();
     }
     if(PrivateStory() && !strncmp(c,"kick ",5) && g_removedCount<16) {
         int slot; unsigned long long id; char extra;
@@ -862,6 +916,13 @@ static void PumpSteam(void) {
     void* msgs[64];
     for (int ch = 0; ch < (g_isSvc ? 3 : 2); ch++) {
         int n = SteamAPI_ISteamNetworkingMessages_ReceiveMessagesOnChannel(g_nm, ch, msgs, 64);
+        if(n<=0)continue;
+        // One receive operation is one arrival time. Roster queries are
+        // lazy, local to this batch, and invalidated on a peer transition.
+        DWORD received=GetTickCount();
+        int sawHost=0;
+        PartyRoster roster;
+        roster.count=-1;
         if (n == 64) g_backlog = 1;
         for (int i = 0; i < n; i++) {
             uint8_t* m = (uint8_t*)msgs[i];
@@ -874,21 +935,30 @@ static void PumpSteam(void) {
             if (ch == CH_SVC) { SvcRaw('M', sid, data, size); }
             else if (hosting) {
                 Peer* p = FindPeer(sid);
-                if (!p && (g_isSvc || IsLobbyMember(sid))) p = AddPeer(sid);
+                if (!p) {
+                    int hello=ch==CH_GAME || (size==1 && (*data=='H' || *data=='K'));
+                    if(g_isSvc || ((hello || !PrivateStory()) && IsLobbyMember(sid))){
+                        p=AddPeer(sid);roster.count=-1;
+                    }
+                }
                 if (p) {
-                    p->seen = GetTickCount();
+                    p->seen=received;
                     if (ch == CH_GAME) {
                         if (send(p->s, data, size, 0) == size) { p->rx += size; g_rx += size; }
                         else g_localDrops++;
                     }
-                    else if (size == 1 && data[0] == 'B') { for (int k = 0; k < g_npeers; k++) if (&g_peers[k] == p) { DropPeer(k, "said goodbye"); break; } }
-                    else PartyReceive(sid,p,data,size);
+                    else if (size == 1 && data[0] == 'B') {
+                        DropPeer((int)(p-g_peers),"said goodbye");roster.count=-1;
+                    }
+                    else PartyReceiveBatch(&roster,sid,p,data,size);
                 }
             } else if (sid && sid == g_hostId) {
-                g_hostSeen = GetTickCount();
-                if (!strcmp(g_state,"host silent for 20 s"))
-                    SetState(g_haveGame?"connected: game traffic flows through Steam":"joined: waiting for the game to connect");
-                if (ch == CH_CTRL) PartyReceive(sid,NULL,data,size);
+                if(!sawHost){
+                    sawHost=1;g_hostSeen=received;
+                    if (!strcmp(g_state,"host silent for 20 s"))
+                        SetState(g_haveGame?"connected: game traffic flows through Steam":"joined: waiting for the game to connect");
+                }
+                if (ch == CH_CTRL) PartyReceiveBatch(&roster,sid,NULL,data,size);
                 if (ch == CH_GAME) {
                     if (g_haveGame && sendto(g_cs, data, size, 0, (struct sockaddr*)&g_gameAddr, sizeof(g_gameAddr)) == size) g_rx += size;
                     else g_localDrops++;
@@ -918,11 +988,16 @@ static void PumpLocal(void) {
     if ((!g_isHost || g_isSvc) && g_cs != INVALID_SOCKET) {
         struct sockaddr_in from; int fl = sizeof(from), n;
         for (int j = 0; j < LOCAL_BATCH && (n = recvfrom(g_cs, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0; j++) {
-            if (!g_haveGame || from.sin_port != g_gameAddr.sin_port) { g_gameAddr = from; g_haveGame = 1; SetState("connected: game traffic flows through Steam"); }
-            if(g_hostId){
+            // A listener can receive late local traffic before accepting
+            // an invitation. Do not retain that endpoint for the next host.
+            if(g_hostId && (g_isSvc || g_inLobby) && !g_quit){
+                if (!g_haveGame || from.sin_port != g_gameAddr.sin_port) {
+                    g_gameAddr = from; g_haveGame = 1;
+                    SetState("connected: game traffic flows through Steam");
+                }
                 if(SendTo(g_hostId,buf,n,SEND_UNRELIABLE_NONAGLE,CH_GAME))g_tx+=n;
                 else ++g_sendDrops;
-            }
+            } else ++g_sendDrops;
             if (j + 1 == LOCAL_BATCH) g_backlog = 1;
             fl = sizeof(from);
         }
@@ -955,8 +1030,108 @@ static uint64_t FindHostingFriend(void) {
     return 0;
 }
 
-/* A mission is one operation. Retry with the same sequence if metadata publication
- * fails or relay.status is delayed. Never announce a map before the local port. */
+/* Keep the producer's path intact until a complete read. Readers allowing
+ * delete sharing can stay open; an active writer defers the whole batch. */
+static int TakeInput(const char* path,char* buf,DWORD capacity){
+    HANDLE file=CreateFileA(path,GENERIC_READ|DELETE,FILE_SHARE_READ,
+                            NULL,OPEN_EXISTING,FILE_FLAG_OPEN_REPARSE_POINT,NULL);
+    if(file==INVALID_HANDLE_VALUE)return 0;
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD got=0;
+    if(!GetFileInformationByHandle(file,&info) || (info.dwFileAttributes&FILE_ATTRIBUTE_READONLY)){
+        CloseHandle(file);return 0;
+    }
+    int ok=info.nNumberOfLinks==1 && !(info.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT) &&
+           !info.nFileSizeHigh && info.nFileSizeLow>0 && info.nFileSizeLow<capacity;
+    if(ok && (!ReadFile(file,buf,info.nFileSizeLow,&got,NULL) || got!=info.nFileSizeLow)){
+        CloseHandle(file);return 0;
+    }
+    // Rename the open object, not whatever might next occupy its path.
+    // A competing receiver cannot claim the same input while we hold DELETE.
+    static DWORD serial;
+    enum { CLAIM_PATH=MAX_PATH+48 };
+    union {FILE_RENAME_INFO info;BYTE storage[sizeof(FILE_RENAME_INFO)+CLAIM_PATH*sizeof(WCHAR)];} target={0};
+    WCHAR* name=target.info.FileName;
+    DWORD len=GetFinalPathNameByHandleW(file,name,CLAIM_PATH,FILE_NAME_OPENED);
+    if(!len || len>=CLAIM_PATH ||
+       _snwprintf_s(name+len,CLAIM_PATH-len,_TRUNCATE,L".read.%lx.%lx",GetCurrentProcessId(),++serial)<0){
+        CloseHandle(file);return 0;
+    }
+    target.info.FileNameLength=(DWORD)(wcslen(name)*sizeof(WCHAR));
+    if(!SetFileInformationByHandle(file,FileRenameInfo,&target.info,sizeof(target))){
+        CloseHandle(file);return 0;
+    }
+    FILE_DISPOSITION_INFO disposition={TRUE};
+    BOOL removed=SetFileInformationByHandle(file,FileDispositionInfo,&disposition,sizeof(disposition));
+    BOOL closed=CloseHandle(file);
+    if(!removed)DeleteFileW(name);
+    if(!closed || !ok || memchr(buf,0,got))return 0;
+    buf[got]=0;
+    return 1;
+}
+// A producer that collides with a rename can wait for this PID's claim.
+// The relay never waits for a writer. Release before interpreting commands.
+static HANDLE g_relayReadGate;
+static int TakeCommandBatch(const char* path,char* buf,DWORD capacity){
+    if(!g_relayReadGate){
+        WCHAR name[64];
+        swprintf_s(name,_countof(name),L"Local\\FoCCoop-RelayCmd-%lu",GetCurrentProcessId());
+        g_relayReadGate=CreateMutexW(NULL,FALSE,name);
+    }
+    if(!g_relayReadGate)return TakeInput(path,buf,capacity);
+    DWORD state=WaitForSingleObject(g_relayReadGate,0);
+    if(state!=WAIT_OBJECT_0 && state!=WAIT_ABANDONED)return 0;
+    int ok=TakeInput(path,buf,capacity);
+    ReleaseMutex(g_relayReadGate);
+    return ok;
+}
+static int RelayCommand(const char* c){
+    if(!strcmp(c,"quit"))return 1;
+    if(!strncmp(c,"stop ",5))return ParseId(c+5)==GetCurrentProcessId();
+    PartyCommand(c);
+    if(!strncmp(c,"send ",5) && PrivateStory())SendSelectedInvite(ParseId(c+5));
+    if(!strncmp(c,"accept ",7) && g_waitInvite && g_pendingLobby && ParseId(c+7)==g_pendingLobby)
+        AcceptStory(g_pendingLobby);
+    if(!strcmp(c,"invite") && PrivateStory() && g_inLobby && g_lobby)
+        SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr,g_lobby);
+    if(!strncmp(c,"port ",5) && !PrivateStory() && g_isHost) {
+        g_gamePort=atoi(c+5);
+        char v[16];sprintf(v,"%d",g_gamePort);
+        if(g_lobby)SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"port",v);
+        struct sockaddr_in a={0};a.sin_family=AF_INET;a.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+        a.sin_port=htons((u_short)g_gamePort);
+        for(int i=0;i<g_npeers;i++)connect(g_peers[i].s,(struct sockaddr*)&a,sizeof(a));
+        printf("game port %d\n",g_gamePort);Status();
+    }
+    if(!strncmp(c,"go ",3) && !PrivateStory() && g_isHost && g_lobby) {
+        strncpy(g_map,c+3,sizeof(g_map)-1);SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"map",g_map);
+        sprintf(g_go,"%d|%s",++g_goSeq,g_map);SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"go",g_go);
+        printf("go: %s\n",g_go);Status();
+    }
+    return 0;
+}
+static int ReadCommands(void){
+    char cp[MAX_PATH],batch[4097];
+    const char* name=g_isList?"list.cmd":g_isSvc?"relay_svc.cmd":"relay.cmd";
+    if(_snprintf_s(cp,sizeof(cp),_TRUNCATE,"%s\\%s",g_dir,name)<0 ||
+       !TakeCommandBatch(cp,batch,sizeof(batch)))return 0;
+    char* line=batch;
+    while(*line){
+        char* next=strchr(line,'\n');
+        // Legacy producers write a single command without a final newline.
+        // A partial tail of a multi-command batch must never be executed.
+        if(!next && line!=batch)break;
+        char* end=next?next:line+strlen(line);
+        if(end>line && end[-1]=='\r')--end;
+        if(end>line && end-line<160 && !memchr(line,'\r',end-line)){
+            *end=0;
+            if(RelayCommand(line))return 1;
+        }
+        if(!next)break;
+        line=next+1;
+    }
+    return 0;
+}
 static void ChapterPreview(void) {
     if (!g_inLobby || !g_lobby || g_isSvc) return;
     if (PrivateStory()) {
@@ -974,7 +1149,7 @@ static void ChapterPreview(void) {
         char number[8]; sprintf(number,"%d",chapter);
         if (SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"chapter",number)){
             g_storyChapter=chapter;g_storyDifficulty=difficulty;g_chapterRev++;
-            for(int i=0;i<g_npeers;i++) g_peers[i].ready=0;
+            for(int i=0;i<g_npeers;i++) {g_peers[i].ready=0;g_peers[i].vote=0;}
         }
     }
 }
@@ -1004,14 +1179,12 @@ static void RestorePeerPorts(int changed){
         closesocket(g_peers[i].s);g_peers[i].s=replacement;
     }
 }
+/* A mission is one operation. Retry with the same sequence if metadata publication
+ * fails or relay.status is delayed. Never announce a map before the local port. */
 static void ReadMission(void) {
     if (!g_isHost || g_isSvc || !g_lobby || !g_inLobby) return;
-    FILE* f = fopen("mission.cmd", "r");
-    if (!f) return;
     char line[192] = "", map[96], extra;
-    fgets(line, sizeof(line), f);
-    fclose(f);
-    if (!DeleteFileA("mission.cmd")) return;
+    if(!TakeInput("mission.cmd",line,sizeof(line)))return;
     unsigned long long lobby;
     int seq, port;
     if (sscanf(line, "%20llu %9d %5d %95[A-Za-z0-9_] %c", &lobby, &seq, &port, map, &extra) != 4 ||
@@ -1188,31 +1361,8 @@ int main(int argc, char** argv) {
         static DWORD lastCommand;
         if(now-lastCommand>=100){
             lastCommand=now;
-            char cp[MAX_PATH]; sprintf(cp, "%s\\%s", g_dir, g_isList ? "list.cmd" : g_isSvc ? "relay_svc.cmd" : "relay.cmd"); FILE* f = fopen(cp, "r");
-            if (f) {
-                char c[160] = ""; fgets(c, sizeof(c), f); fclose(f);
-                if (!DeleteFileA(cp)) continue;   /* consume once before acting */
-                c[strcspn(c, "\r\n")] = 0;
-                PartyCommand(c);
-                if (!strcmp(c, "quit")) break;
-                if (!strncmp(c, "stop ", 5) && strtoul(c + 5, NULL, 10) == GetCurrentProcessId()) break;
-                if (!strncmp(c, "send ", 5) && PrivateStory()) SendSelectedInvite(ParseId(c + 5));
-                if (!strncmp(c, "accept ", 7) && g_waitInvite && g_pendingLobby && ParseId(c + 7) == g_pendingLobby)
-                    AcceptStory(g_pendingLobby);
-                if (!strcmp(c, "invite") && PrivateStory() && g_inLobby && g_lobby) SteamAPI_ISteamFriends_ActivateGameOverlayInviteDialog(g_fr, g_lobby);
-                if (!strncmp(c, "port ", 5) && !PrivateStory() && g_isHost) {   /* the hosting game opened its listen socket */
-                    g_gamePort = atoi(c + 5);
-                    char v[16]; sprintf(v, "%d", g_gamePort); if (g_lobby) SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "port", v);
-                    struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons((u_short)g_gamePort);
-                    for (int i = 0; i < g_npeers; i++) connect(g_peers[i].s, (struct sockaddr*)&a, sizeof(a));
-                    printf("game port %d\n", g_gamePort); Status();
-                }
-                if (!strncmp(c, "go ", 3) && !PrivateStory() && g_isHost && g_lobby) {   /* the host started a mission: guests follow */
-                    strncpy(g_map, c + 3, sizeof(g_map) - 1); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "map", g_map);
-                    sprintf(g_go, "%d|%s", ++g_goSeq, g_map); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", g_go);
-                    printf("go: %s\n", g_go); Status();
-                }
-            }
+            if(ReadCommands())break;
+            if(pendingVote.host && GetTickCount()-pendingVote.since>=100)FlushVote();
         }
         if (g_backlog) { SwitchToThread(); continue; }
         if (timer && (g_hostId || g_npeers || (g_isSvc && g_haveDll))) {
@@ -1224,11 +1374,13 @@ int main(int argc, char** argv) {
         Sleep(1);
     }
     if (timer) CloseHandle(timer);
+    if (g_relayReadGate) CloseHandle(g_relayReadGate);
     for(int i=0;i<g_npeers;i++)DiscardEvents(&g_peers[i]);
     if (g_isHost) for (int i = 0; i < g_npeers; i++) SendTo(g_peers[i].id, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     else if (g_hostId) SendTo(g_hostId, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     if (g_isHost && !g_isSvc && g_lobby) { SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", ""); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "closed", "1"); }   /* a closed lobby: no stale start for a late joiner */
     if (g_lobby) SteamAPI_ISteamMatchmaking_LeaveLobby(g_mm, g_lobby);
+    g_inLobby=0;  /* The final status must not query or expose a departed roster. */
     SteamAPI_ISteamFriends_ClearRichPresence(g_fr);
     SetState(g_stopWhy[0] ? g_stopWhy : "stopped");
     if (PrivateStory()) DeleteFileA("friends.txt");

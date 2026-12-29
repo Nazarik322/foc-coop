@@ -231,7 +231,12 @@ __declspec(dllexport) uint64_t API SteamAPI_SteamNetworkingIdentity_GetSteamID64
 __declspec(dllexport) void* API SteamAPI_SteamNetworkingMessages_SteamAPI_v002(void) { return (void*)4; }
 __declspec(dllexport) int API SteamAPI_ISteamNetworkingMessages_SendMessageToUser(void* s, const uint8_t* id, const void* d, uint32_t n, int flags, int ch) {
     (void)s; if (n > 4000) return 2;
-    static int refused;
+    static int refused,busyVotes;
+    if(ch==1 && (flags&8) && n && *(const char*)d=='R' && getenv("FOC_MOCK_BUSY_VOTE")){
+        if(busyVotes<6){++busyVotes;return 25;}
+        FILE* file=fopen("ready.mock","w");
+        if(file){fprintf(file,"%d",busyVotes);fclose(file);}
+    }
     if(!ch && (flags&8) && n>=6 && !memcmp(d,"FOCK1\n",6) &&
        refused<2 && getenv("FOC_MOCK_BUSY_EVENTS")){++refused;return 25;}
     uint64_t to; memcpy(&to, id, 8); char buf[4096 + 9]; memcpy(buf, &g_me, 8); buf[8] = (char)ch; memcpy(buf + 9, d, n);

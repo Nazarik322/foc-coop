@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 import json
 import lzma
 from pathlib import Path
@@ -13,26 +14,51 @@ import zlib
 LIMIT = 16 * 1024 * 1024
 MEMBERS = {"game.log", "session.txt", "team.log"}
 PREFIX = re.compile(r"^(?:\[?\s*\d{1,12}\s*ms(?:\s+t\d+)?\]?\s*)?")
+BAD_RECORD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufffd]")
 BUILD = re.compile(r"\d{1,3}\.\d{1,3}\.\d{1,3}(?: Dev(?: (?:Trace|Campaign|Team)(?: Restart-Fuse Test \d{1,3})?)?)?")
-SESSION = re.compile(r"session=([0-9]{8}-[0-9]{6}-[0-9]{1,10})")
 DECLARED_EVENTS = re.compile(r"Game events: ([0-9]{1,9}) / elapsed ms: [0-9]{1,12}")
+DECLARED_TEAM = re.compile(r"Team rows: ([0-9]{1,9})")
+# Match the complete consented row produced by the relay. The manager strips
+# its writer-local session field. Older exports may still carry that field.
 RUN = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z "
                  r"(?:session=[0-9]{8}-[0-9]{6}-[0-9]{1,10} )?"
-                 r"run=([0-9a-f]{32}) player=[0-4] part=[0-9]{1,5}(?: |$)")
-MAP = re.compile(r"L[0-9][A-Za-z0-9_]{0,90}")
+                 r"run=(?P<run>[0-9a-f]{32}) player=[0-4] part=[0-9]{1,5} "
+                 r"tx=(?P<tx>[0-9]{1,10}) rx=(?P<rx>[0-9]{1,10}) "
+                 r"steamDrops=(?P<steam>[0-9]{1,10}) localDrops=(?P<local>[0-9]{1,10}) "
+                 r"chapter=(?:[0-9]|1[0-3]) mission=(?P<mission>[0-9]{1,9}) loaded=[01]"
+                 r"(?: epoch=(?P<epoch>[0-9]{1,10}) seq=(?P<seq>[0-9]{1,10}) release=[01] "
+                 r"obj=(?P<obj>-?[0-9]{1,3}) markers=(?P<markers>-?[0-9]{1,2}) "
+                 r"actions=(?P<actions>-?[0-9]{1,3}) flags=[0-7])?")
+# The only text fields emitted in event samples come from these fixed enums.
+# Never echo a plausible-looking label supplied by the input itself.
+STORY_MAPS = (
+    "L01_TheExodus_BASE_m", "L02a_DefendTheArk_BASE_m", "L02b_DestroyAllMortars_BASE_m",
+    "L03a_EyeOfTheStorm_BASE_m", "L03b_CutAndRun_BASE_m", "L04a_BridgeAssault_BASE_m",
+    "L04b_StopTheTransport_BASE_m", "L04c_FlyingFortress_BASE_m", "L05_Soundwave_BASE_m",
+    "L06_Megatron_BASE_m", "L08a_Starscream_BASE_m", "L08b_GrimlockSmash_BASE_m", "L09_FinalFight_BASE_m",
+)
+MAP_BY_NAME = {name.lower(): name for name in STORY_MAPS}
+MAP_EVENTS = {"load_wait", "load_confirmed", "checkpoint_restart", "same_map_game_replaced"}
 INTEGER = re.compile(r"-?[0-9]{1,10}")
 COUNTS = re.compile(r"[0-9]{1,10}(?:,[0-9]{1,10}){5}")
 MASK = re.compile(r"[0-9a-fA-F]{1,8}")
-OP = re.compile(r"(?:Tn)?Seq(?:Act|Event)_[A-Za-z0-9_]{1,70}")
+FUSE_OPS = frozenset((
+    "SeqAct_GiveInventory_3285", "SeqAct_DestroyInventoryWeapons_6928",
+    "SeqEvent_PlayerSpawned_11300", "SeqAct_Gate_7412", "SeqEvent_RemoteEvent_11319",
+    "SeqEvent_RemoteEvent_14074", "TnSeqEvent_WalkToLocation_12493", "SeqAct_Interp_60",
+))
 MAX_EXAMPLES = 200
 EVENT_FIELDS = {"local", "carried", "pawn", "boxes", "hidden", "instances", "baseline", "count",
                 "mirrored", "pending", "total", "ambiguous", "fields", "watch", "index", "at_limit",
                 "members", "roster", "crates", "classReady", "actions", "scene"}
 FIELDS = ("release", "obj", "markers", "actions", "chapter", "anim")
+HUD_FIELDS = ("epoch", "seq", "target", "obj", "markers", "mirrored", "pending", "ambiguous", "revision")
+HUD_APPLY = re.compile("sync: hud_apply " + " ".join(f"{key}=(-?[0-9]{{1,10}})" for key in HUD_FIELDS))
 EVENTS = (
     ("checkpoint_restart", r"waitguest: full party respawn"),
     ("checkpoint_input", r"autorestart: Enter"),
     ("same_map_game_replaced", r"waitguest: game replaced "),
+    ("controller_replaced", r"waitguest: controller replaced "),
     ("level_restart", r"(?:restart|waitguest): (?:restart level|full level restart)\b"),
     ("load_wait", r"waitguest: L\d"),
     ("load_release", r"waitguest: host released"),
@@ -90,7 +116,12 @@ def read_export(path):
 class Trace:
     builds: set = field(default_factory=set)
     sessions: set = field(default_factory=set)
+    missions: dict = field(default_factory=lambda: defaultdict(set))
+    snapshot_roles: set = field(default_factory=set)
+    hud_samples: dict = field(default_factory=lambda: defaultdict(Counter))
+    hud_counts: dict = field(default_factory=lambda: defaultdict(Counter))
     maps: dict = field(default_factory=lambda: defaultdict(set))
+    unknown_maps: set = field(default_factory=set)
     snapshots: dict = field(default_factory=dict)
     ambiguous: set = field(default_factory=set)
     waiting: set = field(default_factory=set)
@@ -104,6 +135,70 @@ class Trace:
         if message not in self.warnings:
             self.warnings.append(message)
 
+    def record(self, event):
+        name, epoch = event["type"], event["epoch"]
+        self.events[name].append(event)
+        self.totals[name] += 1
+        if epoch and epoch > 0:
+            self.per_epoch[epoch][name] += 1
+
+
+def parse_hud_apply(trace, line, lineno):
+    match = HUD_APPLY.fullmatch(line)
+    if not match:
+        trace.warn("malformed_hud_apply")
+        return
+    fields = dict(zip(HUD_FIELDS, map(int, match.groups())))
+    epoch, seq = fields["epoch"], fields["seq"]
+    target, obj = fields["target"], fields["obj"]
+    if (min(epoch, seq) < 1 or max(fields.values()) > 2147483647 or min(target, obj) < -2 or
+            min(fields[key] for key in HUD_FIELDS[4:]) < -1):
+        trace.warn("malformed_hud_apply")
+        return
+    trace.snapshot_roles.add("guest")
+    trace.record({"type": "hud_apply", "line": lineno, **fields})
+    trace.hud_samples[epoch][seq] += 1
+    counts = trace.hud_counts[epoch]
+    counts["observations"] += 1
+    counts["objective_unknown" if -2 in (target, obj) else
+           "objective_matches" if target == obj else "objective_differences"] += 1
+    counts["with_pending_markers"] += int(fields["pending"] > 0)
+    counts["with_ambiguous_markers"] += int(fields["ambiguous"] > 0)
+
+
+def hud_summary(guest, epoch, accepted):
+    # A guest may sample the same snapshot more than once. Count observations,
+    # not draws or distinct network deliveries. Never join across load epochs.
+    counts = guest.hud_counts[epoch].copy()
+    for seq, samples in guest.hud_samples[epoch].items():
+        key = ("without_logged_accept" if seq not in accepted else
+               "ambiguous_accept" if (epoch, seq) in guest.ambiguous else "with_logged_accept")
+        counts[key] += samples
+    return {key: counts[key] for key in (
+        "observations", "with_logged_accept", "without_logged_accept", "ambiguous_accept",
+        "objective_matches", "objective_differences", "objective_unknown",
+        "with_pending_markers", "with_ambiguous_markers")}
+
+
+def team_session(line):
+    row = RUN.fullmatch(line)
+    if not row:
+        return None
+    try:
+        datetime.fromisoformat(line[:19])
+    except ValueError:
+        return None
+    if any(int(row[key]) > 0xffffffff for key in ("tx", "rx", "steam", "local")):
+        return None
+    # Mirror ValidProgress and the signed offsets used by relay MetricsWrite.
+    if row["epoch"] and not (
+        int(row["mission"]) > 0 and 1 <= int(row["epoch"]) <= 2147483647 and
+        1 <= int(row["seq"]) <= 2147483647 and -2 <= int(row["obj"]) <= 199 and
+        -1 <= int(row["markers"]) <= 64 and -1 <= int(row["actions"]) <= 255
+    ):
+        return None
+    return row
+
 
 def parse(files, role):
     trace = Trace()
@@ -113,48 +208,77 @@ def parse(files, role):
     text = data.decode("utf-8-sig", errors="replace")
     if "\ufffd" in text:
         trace.warnings.append("invalid_utf8")
-    if data and not data.endswith((b"\n", b"\r")):
+    if data and not data.endswith(b"\n"):
         trace.warnings.append("unterminated_final_line")
         text = text.rsplit("\n", 1)[0] if "\n" in text else ""
-    metadata_builds, metadata_variants = set(), set()
-    declared_events = None
+    metadata_builds, metadata_variants, relay_builds = set(), set(), set()
+    declared_events = declared_team = None
+    observed_team = 0
     for member in ("session.txt", "team.log"):
         raw_metadata = files.get(member, b"")
         metadata = raw_metadata.decode("utf-8-sig", "replace")
-        if "\ufffd" in metadata or (raw_metadata and not raw_metadata.endswith((b"\n", b"\r"))):
+        if "\ufffd" in metadata or (raw_metadata and not raw_metadata.endswith(b"\n")):
             trace.incomplete_metadata = True
             trace.warnings.append("incomplete_" + member.split(".")[0] + "_metadata")
-            if not raw_metadata.endswith((b"\n", b"\r")):
+            if not raw_metadata.endswith(b"\n"):
                 metadata = metadata.rpartition("\n")[0]
-        for line in metadata.splitlines():
-            # A relay's session= in team.log is a local timestamp and PID.
-            # Only an explicit session header or the consented run tag is shared.
-            session = RUN.match(line) if member == "team.log" else SESSION.fullmatch(line)
-            if member == "team.log" and " run=" in line and (not session or line.count(" run=") != 1):
+        # Match the writer's LF / CRLF framing. splitlines() also treats a
+        # stray CR or Unicode separator inside a field as a fresh record.
+        for line in metadata.split("\n"):
+            line = line.removesuffix("\r")
+            if BAD_RECORD.search(line):
                 trace.incomplete_metadata = True
-                trace.warn("malformed_run_metadata")
+                trace.warn("malformed_" + member.split(".")[0] + "_metadata")
                 continue
-            if session:
-                trace.sessions.add(session[1])
-            if member == "session.txt":
-                if line == "Team samples: incomplete":
+            # A timestamp/PID in either file identifies a local writer only.
+            if member == "team.log":
+                if line:
+                    observed_team += 1
+                if "run=" not in line:
+                    continue
+                session = team_session(line)
+                if not session:
                     trace.incomplete_metadata = True
-                    trace.warn("team_samples_incomplete")
-                if line == "Network log: incomplete":
-                    trace.warn("network_log_incomplete")
-                if line.startswith("Game events:"):
-                    declared = DECLARED_EVENTS.fullmatch(line)
-                    if not declared or declared_events is not None:
-                        trace.incomplete_metadata = True
-                        trace.warn("malformed_event_count")
-                    else:
-                        declared_events = int(declared[1])
-                for prefix, values in (("Game build: ", metadata_builds), ("Game variant: ", metadata_variants)):
-                    if line.startswith(prefix) and BUILD.fullmatch(line[len(prefix):]):
-                        values.add(line[len(prefix):])
+                    trace.warn("malformed_run_metadata")
+                    continue
+                trace.sessions.add(session["run"])
+                mission, epoch = int(session["mission"]), int(session["epoch"] or 0)
+                if mission and epoch:
+                    trace.missions[epoch].add(mission)
+                continue
+            if line == "Team samples: incomplete":
+                trace.incomplete_metadata = True
+                trace.warn("team_samples_incomplete")
+            if line == "Network log: incomplete":
+                trace.warn("network_log_incomplete")
+            if line.startswith("Team rows:"):
+                declared = DECLARED_TEAM.fullmatch(line)
+                if not declared or declared_team is not None:
+                    trace.incomplete_metadata = True
+                    trace.warn("malformed_team_count")
+                else:
+                    declared_team = int(declared[1])
+            if line.startswith("Game events:"):
+                declared = DECLARED_EVENTS.fullmatch(line)
+                if not declared or declared_events is not None:
+                    trace.incomplete_metadata = True
+                    trace.warn("malformed_event_count")
+                else:
+                    declared_events = int(declared[1])
+            for prefix, values in (("Game build: ", metadata_builds), ("Game variant: ", metadata_variants),
+                                   ("Relay marker: ", relay_builds)):
+                if line.startswith(prefix) and BUILD.fullmatch(line[len(prefix):]):
+                    values.add(line[len(prefix):])
+    if declared_team is not None and declared_team != observed_team:
+        trace.incomplete_metadata = True
+        trace.warn("team_row_count_mismatch")
     observed_events = 0
-    for lineno, raw in enumerate(text.splitlines(), 1):
+    for lineno, raw in enumerate(text.split("\n"), 1):
+        raw = raw.removesuffix("\r")
         if not raw:
+            continue
+        if BAD_RECORD.search(raw):
+            trace.warn("malformed_game_record")
             continue
         line = PREFIX.sub("", raw, count=1)
         if line == "limit reached":
@@ -169,34 +293,44 @@ def parse(files, role):
         if line.startswith("sync: audit="):
             parse_snapshot(trace, line, role)
             continue
+        if line.startswith("sync: hud_apply"):
+            parse_hud_apply(trace, line, lineno)
+            continue
         match = EVENT.match(line)
         if not match:
             continue
         name = match.lastgroup
         values = fields(line)
         epoch = number(values, "epoch" if "epoch" in values else "load")
-        mission = line.split()[1] if name == "load_wait" else values.get("map", "")
         seq = number(values, "seq")
         event = {"type": name, "line": lineno, "epoch": epoch, "seq": seq if seq and seq > 0 else None}
-        if MAP.fullmatch(mission):
-            event["mission"] = mission
-            if epoch and epoch > 0:
-                trace.maps[epoch].add(mission.casefold())
+        if name in MAP_EVENTS:
+            label = line.split()[1] if name == "load_wait" else values.get("map")
+            if label is not None:
+                mission = MAP_BY_NAME.get(label.lower()) if label.isascii() else None
+                if mission:
+                    event["mission"] = mission
+                    if epoch and epoch > 0:
+                        trace.maps[epoch].add(mission.lower())
+                else:
+                    trace.warn("unrecognized_mission")
+                    if epoch and epoch > 0:
+                        trace.unknown_maps.add(epoch)
         for key in values:
             if key not in EVENT_FIELDS:
                 continue
             value = number(values, key)
             if value is not None:
                 event[key] = value
-        if name == "fuse_op" and OP.fullmatch(values.get("op", "")):
+        if name == "fuse_op" and values.get("op") in FUSE_OPS:
             event["op"] = values["op"]
-        trace.events[name].append(event)
-        trace.totals[name] += 1
-        if epoch and epoch > 0:
-            trace.per_epoch[epoch][name] += 1
+        trace.record(event)
     if declared_events is not None and declared_events != observed_events:
         trace.incomplete_metadata = True
         trace.warn("event_count_mismatch")
+    if len(trace.snapshot_roles) > 1:
+        trace.incomplete_metadata = True
+        trace.warn("mixed_snapshot_roles")
     if not trace.builds:
         trace.builds = metadata_variants or metadata_builds
     if ((metadata_variants and metadata_variants != trace.builds) or
@@ -204,6 +338,10 @@ def parse(files, role):
                 for base in metadata_builds for version in trace.builds)):
         trace.incomplete_metadata = True
         trace.warnings.append("build_metadata_conflict")
+    if len(relay_builds) > 1 or any(version != relay and not version.startswith(relay + " ")
+                                    for relay in relay_builds for version in trace.builds):
+        trace.incomplete_metadata = True
+        trace.warn("game_relay_build_mismatch")
     if not trace.builds:
         trace.warnings.append("build_unavailable")
     if not trace.snapshots:
@@ -217,6 +355,8 @@ def parse_snapshot(trace, line, role):
     epoch, seq = number(values, "epoch"), number(values, "seq")
     if epoch is None or seq is None or epoch <= 0 or seq <= 0:
         return
+    if kind in ("host", "guest_wait", "guest_accepted"):
+        trace.snapshot_roles.add("host" if kind == "host" else "guest")
     if kind == "guest_wait" and role == "guest":
         trace.waiting.add((epoch, seq))
         return
@@ -231,9 +371,6 @@ def parse_snapshot(trace, line, role):
     sent = values.get("acceptedMask", "")
     if role == "host":
         row["any_send_accepted"] = bool(int(sent, 16)) if MASK.fullmatch(sent) else None
-    mission = values.get("map", "")
-    if MAP.fullmatch(mission):
-        trace.maps[epoch].add(mission.casefold())
     if key in trace.snapshots and trace.snapshots[key] != row:
         trace.ambiguous.add(key)
     trace.snapshots[key] = row
@@ -282,12 +419,17 @@ def compare(host, guest, limit):
         host_by_epoch[epoch][seq] = row
     for (epoch, seq), row in guest.snapshots.items():
         guest_by_epoch[epoch][seq] = row
-    for epoch in sorted(host_by_epoch.keys() | guest_by_epoch.keys()):
+    for epoch in sorted(host_by_epoch.keys() | guest_by_epoch.keys() | guest.hud_samples.keys()):
         left, right = host_by_epoch[epoch], guest_by_epoch[epoch]
         shared = left.keys() & right.keys()
         maps_host, maps_guest = host.maps[epoch], guest.maps[epoch]
-        mission_ok = len(maps_host) == 1 and maps_host == maps_guest
-        mission_conflict = bool(maps_host and maps_guest and not mission_ok) or max(len(maps_host), len(maps_guest)) > 1
+        mission_ok = (len(maps_host) == 1 and maps_host == maps_guest
+                      and epoch not in host.unknown_maps and epoch not in guest.unknown_maps)
+        mission_conflict = bool(maps_host and maps_guest and maps_host != maps_guest) or max(len(maps_host), len(maps_guest)) > 1
+        if len(host.missions[epoch] | guest.missions[epoch]) > 1:
+            mission_conflict = True
+            if "different_mission_numbers" not in pair:
+                pair.append("different_mission_numbers")
         row = {
             "epoch": epoch, "host_missions": sorted(maps_host), "guest_missions": sorted(maps_guest),
             "host_logged": len(left), "guest_accepted_logged": len(right),
@@ -296,6 +438,8 @@ def compare(host, guest, limit):
             "confirmed_key" if shared_session and mission_ok and same_build else "candidate_key",
         }
         report["epochs"].append(row)
+        if epoch in guest.hud_samples:
+            row["guest_hud_apply"] = hud_summary(guest, epoch, right)
         if mission_conflict:
             continue
         # Context counts describe what each PC logged. The two sides can

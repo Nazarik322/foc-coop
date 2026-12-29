@@ -18,30 +18,32 @@ struct TArr {void** Data;int Num,Max;};
 DWORD clockMs=100;
 #define GetTickCount() clockMs
 BYTE obj[13][1024]={};
-bool loaded=false;
+bool loaded=false,duplicateDoor=false;
 char logged[2048];
 void Log(const char* fmt,...){va_list args;va_start(args,fmt);vsnprintf(logged,sizeof(logged),fmt,args);va_end(args);}
 bool IsObjFast(BYTE* p){return p!=nullptr;}
 namespace Movement { bool Valid(const float* p){return p && p[0]>=-10000000 && p[0]<=10000000;} }
-static int locationReads, classReads, tableReads;
+static int locationReads, classReads, tableReads, labelChecks, typeWalks;
 static float* LocOf(BYTE* p){++locationReads;return (float*)(p+0xe4);}
 static unsigned ClassIdByName(const char* s){++classReads;return !strcmp(s,"TargetPoint") ? 17u:0;}
-static void* actors[3]={obj[2],obj[6],obj[7]};
+static void* actors[4]={obj[2],obj[6],obj[7],obj[8]};
 static TArr all={actors,3,3};
 static TArr* GObj(){++tableReads;return &all;}
 static constexpr unsigned kGNamesRva=0;
 static bool NameCandidate(const TArr*,const BYTE* p,const char* label,unsigned,unsigned number=0) {
-    return !number && ((loaded && p==obj[2] && !strcmp(label,"Door_1")) ||
+    ++labelChecks;
+    return !number && ((loaded && (p==obj[2] || (p==obj[8] && duplicateDoor)) && !strcmp(label,"Door_1")) ||
             (p==obj[7] && !strcmp(label,"Door_2")));
 }
-BYTE* FindInstanceOfClass(const char*,BYTE** cls){*cls=obj[3];return obj[4];}
+BYTE* FindInstanceOfClass(const char*,BYTE** cls){++typeWalks;*cls=obj[3];return obj[4];}
 const char* markerType="TnObjectiveMarkerTypeGoal";
 const char* ownerType="TnPanel";
 void ClassNameOf(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[2]?ownerType:markerType);}
 void ObjLabel(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[7]?"Door_2":"Door_1");}
 void* GameRealloc(void*,int){return nullptr;}
 struct FStr {wchar_t* Data;int Num,Max;};
-bool Rd(const void* ptr,size_t){return ptr!=nullptr;}
+const void* unreadable;
+bool Rd(const void* ptr,size_t){return ptr && ptr!=unreadable;}
 struct TickObjs {int ngame,npc; BYTE* pc[4];};
 bool g_camView=true;
 bool IsLocalPC(BYTE* p){return p==obj[5];}
@@ -220,6 +222,108 @@ int main(){
     if(a->Num!=1 || *(BYTE**)(obj[1]+0xc)!=obj[12]) {
         puts("FAIL: kept the mirror and removed a native row inserted before it");++failures;
     }
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    a->Num=0;
+    MarkerObservation result;
+    ApplyMarkers(obj[0],text,25,12,&result);
+    check(a->Num==1,"unique actor was not applied");
+    check(result.mirrored==1 && !result.pending && !result.ambiguous,"missing mirror observation");
+    duplicateDoor=true;all.Num=all.Max=4;clockMs+=800;
+    ApplyMarkers(obj[0],text,25,12,&result);
+    check(a->Num==0,"new streamed duplicate kept the old marker on the wrong door");
+    check(!result.mirrored && result.pending==1 && result.ambiguous==1,"ambiguous mirror was reported as applied");
+    ApplyMarkers(obj[0],text,25,12,&result);
+    check(!result.mirrored && result.pending==1 && result.ambiguous==1,"cached observation lost its ambiguity");
+    duplicateDoor=false;all.Num=all.Max=3;clockMs+=800;
+    ApplyMarkers(obj[0],text,25,12);
+    check(a->Num==1,"marker did not recover after the duplicate left");
+    labelChecks=typeWalks=0;
+    for(int tick=0;tick<40;tick++){clockMs+=15;ApplyMarkers(obj[0],text,25,12);}
+    check(!labelChecks && !typeWalks,"unchanged marker set rescanned on a short frame");
+    // A streamed object can take an empty slot without growing GObjects.
+    actors[1]=obj[8];duplicateDoor=true;
+    for(int tick=0;tick<5;tick++){clockMs+=250;ApplyMarkers(obj[0],text,25,12,&result);}
+    check(!a->Num && result.ambiguous==1 && result.pending==1,"same-size slot reuse left a false target");
+    actors[1]=obj[6];duplicateDoor=false;clockMs+=800;
+    ApplyMarkers(obj[0],text,25,12,&result);
+    check(a->Num==1 && result.mirrored==1,"same-size unique target did not recover");
+    const char* anchored="\nmk=Door_1,TnObjectiveMarkerTypeGoal,5,TargetPoint,1500,0,0\nmkdone=1\n";
+    ApplyMarkers(obj[0],anchored,25,13,&result);
+    check(a->Num==1 && result.mirrored==1,"anchor missing before movement");
+    LocOf(obj[2])[0]=1700;
+    clockMs+=1100;ApplyMarkers(obj[0],anchored,25,13,&result);
+    check(!a->Num && result.pending==1,"landmark outside the requested radius still shown");
+    LocOf(obj[2])[0]=1500;
+    ApplyMarkers(obj[0],text,25,14);
+    // New storage with a native row that happens to reuse a mirror's ID.
+    // Exact actor matches may travel with a reallocation, guesses may not.
+    alignas(4) BYTE replacement[0x1c*3]={};
+    for(int replaceType=0;replaceType<2;replaceType++){
+        memcpy(replacement,obj[1],0x1c);
+        *(BYTE**)(replacement+0xc)=obj[12];
+        if(replaceType)++obj[4][4];
+        *a={(void**)replacement,1,3};
+        ApplyMarkers(obj[0],"\nmkdone=1\n",25,15);
+        check(a->Num==1 && *(BYTE**)(replacement+0xc)==obj[12],"cleared unrelated native marker in replacement array");
+        *a={(void**)obj[1],0,4};ApplyMarkers(obj[0],text,25,14);
+    }
+    memcpy(replacement,obj[1],0x1c);
+    *a={(void**)replacement,1,3};
+    ApplyMarkers(obj[0],"\nmkdone=1\n",25,15);
+    check(a->Num==0,"mirror survived relocation of an otherwise identical array");
+    *(int*)(replacement+0x10)=17;
+    *(BYTE**)(replacement+0x18)=nullptr;
+    a->Num=1;ApplyMarkers(obj[0],text,25,16,&result);
+    check(a->Num==2 && result.mirrored==1 && *(int*)(replacement+0x10)==17,"incomplete native row hid a valid host marker");
+    *(BYTE**)(replacement+0x18)=obj[4];
+    ApplyMarkers(obj[0],text,25,16,&result);
+    check(a->Num==1 && result.mirrored==0 && *(int*)(replacement+0x10)==17,"native type recovery left a second marker");
+    // A readable object can occupy the old type address with a different
+    // class. Keep the native row but do not count it as a valid replacement.
+    *(unsigned*)(obj[4]+0x14)=18;
+    *(unsigned*)(obj[11]+0x14)=37;
+    *(BYTE**)(replacement+0x18)=obj[11];
+    ApplyMarkers(obj[0],text,25,16,&result);
+    check(a->Num==2 && result.mirrored==1,"unrelated live object passed as an objective marker type");
+    *(unsigned*)(obj[11]+0x14)=18;
+    ApplyMarkers(obj[0],text,25,16,&result);
+    check(a->Num==1 && !result.mirrored,"different instance of correct marker class was rejected");
+    *a={(void**)obj[1],0,4};
+    void* population[512]={obj[2],obj[6],obj[7]};
+    for(int k=3;k<512;k++)population[k]=obj[11];
+    all={population,400,512};clockMs+=1100;
+    ApplyMarkers(obj[0],text,25,17);
+    labelChecks=typeWalks=0;
+    for(int tick=0;tick<40;++tick){++all.Num;clockMs+=250;ApplyMarkers(obj[0],text,25,17);}
+    printf("Marker growth, 40 updates: labels=%d type searches=%d\n",labelChecks,typeWalks);
+    check(a->Num==1 && !typeWalks && labelChecks<10000,"growth repeated full actor and type searches");
+    population[all.Num++]=obj[8];duplicateDoor=true;clockMs+=50;
+    ApplyMarkers(obj[0],text,25,17,&result);
+    check(!a->Num && result.ambiguous==1,"new duplicate in appended tail was ignored");
+    duplicateDoor=false;all={actors,3,3};clockMs+=800;
+    ApplyMarkers(obj[0],text,25,12);
+    unreadable=a->Data;
+    check(HostMarkers(obj[0],out,sizeof(out))<0,"unavailable host rows became a complete set");
+    ApplyMarkers(obj[0],"\nmkdone=1\n",25,13);
+    check(a->Num==1,"guest wrote to unavailable marker storage");
+    unreadable=nullptr;
+    *(FStr*)(obj[0]+0x54)={deferred,17,16};
+    check(!SetFStr(obj[0]+0x54,L"Changed"),"invalid deferred objective storage was overwritten");
+    *(FStr*)(obj[0]+0x54)={deferred,0,16};unreadable=deferred;
+    check(!SetFStr(obj[0]+0x54,L"Changed"),"unavailable deferred caption was overwritten");
+    unreadable=nullptr;
+    check(!CompleteMarkers("\nmkdone=1\nmk=Door_1,TnObjectiveMarkerTypeGoal,5\n",25,0),
+          "accepted marker data after a completion flag");
+    check(!CompleteMarkers("\nmkdone=1\nmkdone=1\n",25,0),"accepted duplicate marker completion");
+    markerType="TnObjectiveMarkerTypeGoal";loaded=true;
+    MarkerQuery repeats[64]={};
+    for(auto& q:repeats)strcpy_s(q.label,"Door_1");
+    labelChecks=0;
+    ResolveMarkerActors(repeats,64);
+    int unresolved=0;
+    for(auto& q:repeats) if(q.result(unresolved)!=obj[2]) ++unresolved;
+    printf("Marker names repeated 64 times: comparisons=%d\n",labelChecks);
+    check(!unresolved && labelChecks<=6,"identical actor queries repeated lookups");
     if(!failures) puts("PASS: 64 landmarks in one scan, actor reuse, malformed sets and clear during retry");
     if(failures) return 1;
     puts("PASS: native marker ownership, ID collision and order-independent landmark matches");
@@ -238,6 +342,21 @@ int main(){
     PacketAudit("guest_accepted",packet,bytes,0,0);
     assert(strstr(logged,"audit=guest_accepted seq=71"));
     puts(logged);
+    ApplyMarkers(obj[0],"\nmkdone=1\n",21,previewEvents.revision,&result);
+    ObserveGuestHud(obj[0],21,71,0,1,previewEvents.revision,result,clockMs);
+    assert(strstr(logged,"hud_apply epoch=21 seq=71 target=1 obj=1 markers=0 mirrored=0 pending=0 ambiguous=0 revision=1"));
+    puts(logged);
+    logged[0]=0;
+    ObserveGuestHud(obj[0],21,72,0,1,1,result,clockMs+4999);
+    assert(!logged[0]);
+    ObserveGuestHud(obj[0],21,73,0,1,1,result,clockMs+5000);
+    assert(strstr(logged,"seq=73 "));
+    ObserveGuestHud(nullptr,21,74,0,1,1,{},clockMs+5100);
+    assert(strstr(logged,"target=1 obj=-2 markers=-1 mirrored=-1 pending=-1 ambiguous=-1"));
+    ObserveGuestHud(obj[0],21,75,0,0,1,{},clockMs+5200);
+    assert(strstr(logged,"target=0 obj=1 markers=0 mirrored=-1"));
+    ObserveGuestHud(obj[0],21,76,1,0,1,{},clockMs+5300);
+    assert(strstr(logged,"seq=76 "));
     puts("PASS: solo observation, packet contents, partial sends and guest correlation");
     TickCamView(t);assert(!views);
     *(DWORD*)(obj[5]+0x360)=0x20000;*(BYTE**)(obj[5]+0x378)=obj[9];
@@ -268,8 +387,12 @@ with tempfile.TemporaryDirectory() as work:
         print(sample.decode("utf8",errors="replace"))
         result.check_returncode()
     events=[line for line in sample.splitlines() if line.startswith(b"sync: audit=")]
+    hud, = (line for line in sample.splitlines() if line.startswith(b"sync: hud_apply "))
+    events[1]+=b"\n"+hud
     host,guest=[parse({"game.log":line+b"\n"},role) for role,line in zip(("host","guest"),events,strict=True)]
     comparison=compare(host,guest,1)["epochs"][0]
     assert comparison["equal"]==1 and not comparison["incomplete_or_ambiguous"]
-    print("\n".join(line.decode() for line in sample.splitlines() if line.startswith((b"PASS:",b"Marker batch"))))
-    print("PASS: actual StoryPacket and PacketAudit -> paired report")
+    applied=comparison["guest_hud_apply"]
+    assert applied["observations"]==applied["with_logged_accept"]==applied["objective_matches"]==1
+    print("\n".join(line.decode() for line in sample.splitlines() if line.startswith((b"PASS:",b"Marker "))))
+    print("PASS: actual StoryPacket, PacketAudit and post-update HUD -> paired report")

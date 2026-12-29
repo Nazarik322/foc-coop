@@ -9,7 +9,11 @@
 //    (exec TestDowned / TestRevive on their pawns); combat downs are not mirrored. ini `scriptdown` (default 1).
 // g_ptrace, g_scriptDown are declared in dinput8.cpp
 
-static void TraceRot(BYTE* a, int* r) { r[0] = r[1] = r[2] = 0; if (IsObjFast(a)) { r[0] = *(int*)(a + 0xf0) & 0xffff; r[1] = *(int*)(a + 0xf4) & 0xffff; r[2] = *(int*)(a + 0xf8) & 0xffff; } }
+static void TraceRot(BYTE* a, int* r) {
+    r[0]=r[1]=r[2]=0;
+    if(!IsObjFast(a) || !Rd(a+0xf0,12)) return;
+    for(int i=0;i<3;i++) r[i]=*(int*)(a+0xf0+4*i)&0xffff;
+}
 struct TraceLast { BYTE* pc; char pcSt[48]; char pwSt[48]; int downed, hidden, cine; BYTE* view; };
 static TraceLast g_traceLast[16];
 
@@ -25,13 +29,15 @@ static void TickTrace(const TickObjs& t) {
         int downed = pw && (*(unsigned*)(pw + 0x5d0) & 0x80000) ? 1 : 0;
         int hidden = pw && (*(unsigned*)(pw + 0x84) & 4) ? 1 : 0;
         int cine = (*(unsigned*)(pc + 0x360) & 0x20000) ? 1 : 0;
-        int mat = (pw && g_mpMatAnim.off > 0 && g_mpMatAnim.mask) ? ((*(DWORD*)(pw + g_mpMatAnim.off) & g_mpMatAnim.mask) ? 1 : 0) : -1;
-        const char* who = IsLocalPC(pc) ? "local" : "remote";
-        float ds = (!IsLocalPC(pc) && t.ngame > 0) ? TpGuestDesync(pw) : -1.0f;
         TraceLast& L = g_traceLast[a];
         if (L.pc != pc) { memset(&L, 0, sizeof(L)); L.pc = pc; L.downed = L.hidden = L.cine = -1; }
         bool chg = strcmp(L.pcSt, pcSt) || strcmp(L.pwSt, pwSt) || L.downed != downed || L.hidden != hidden || L.cine != cine || L.view != view;
         if (!full && !chg) continue;
+        int mat = (pw && g_mpMatAnim.off > 0 && g_mpMatAnim.mask && Rd(pw+g_mpMatAnim.off,4)) ?
+            ((*(DWORD*)(pw+g_mpMatAnim.off)&g_mpMatAnim.mask) ? 1 : 0) : -1;
+        bool local=IsLocalPC(pc);
+        const char* who=local?"local":"remote";
+        float ds=(!local && pw && t.ngame>0)?TpGuestDesync(pw):-1.0f;
         ObjLabel(pw, pwn, sizeof(pwn)); ObjLabel(view, vn, sizeof(vn));
         float* l = pw ? LocOf(pw) : nullptr; float* v = pw && Rd(pw + 0xfc, 12) ? (float*)(pw + 0xfc) : nullptr;
         int pr[3], cr[3]; TraceRot(pw, pr); TraceRot(pc, cr);
@@ -86,8 +92,14 @@ static bool TraceIsSeqOp(BYTE* o) {
     return info.sequence;
 }
 static int TraceCount(BYTE* o) {
-    int off=traceClasses[*(unsigned*)(o+0x14)&0x1fff].offset;
-    return *(int*)(o+off);
+    // A readable object header does not guarantee its counter is still
+    // mapped. Keep a failed sample local, without a page query per op.
+    __try {
+        int off=traceClasses[*(unsigned*)(o+0x14)&0x1fff].offset;
+        if(off<=0) return -1;
+        int count=*(const volatile int*)(o+off);
+        return count<0?-1:count;
+    } __except(EXCEPTION_EXECUTE_HANDLER) {return -1;}
 }
 // Host-only sharing for standard ammo crates. A script notification by itself
 // does not prove a pickup: require the actual factory state transition.
@@ -126,6 +138,7 @@ static int InventoryObjectField(const char* owner,const char* field) {
         char cls[64]={},label[64]={};unsigned num=0;
         if(!ObjNameStr(o,label,sizeof(label),&num) || num || strcmp(label,field) ||
            !ClassNameOf(o,cls,sizeof(cls)) || strcmp(cls,"ObjectProperty") || !MirrorOuterIs(o,owner)) continue;
+        if(!Rd(o+0x30,4)) return 0;
         int off=*(unsigned*)(o+0x30)>>20;
         if(off<0x100 || off>0x900 || off%4 || (result && result!=off)) return 0;
         result=off;
@@ -158,7 +171,7 @@ static void ShareReserve(const TickObjs& t,BYTE* crate) {
         BYTE* pawn=PawnOf(pc);
         if(!IsObjFast(pawn) || !Rd(pawn+off,4)) continue;
         BYTE* gun=*(BYTE**)(pawn+off);
-        if(!IsObjFast(gun) || !ClassIsA(g_classObjById[*(unsigned*)(gun+0x14)&0x1fff],g_classObjById[weaponClass])) continue;
+        if(!ProbeObject(gun) || !ClassIsA(g_classObjById[*(unsigned*)(gun+0x14)&0x1fff],g_classObjById[weaponClass])) continue;
         DWORD empty[4]={};
         bool called=CallScript(gun,"FillReserveAmmo",empty,0);
         Log("activity: ammo picker=%d target=%d reserveCall=%d",picker,i,(int)called);
@@ -187,33 +200,50 @@ static StoryActivity previewEvents;
 // inventory, mutating story items or replaying one-shot level scripts.
 static void AuditEquipment(const TickObjs& t) {
     if(!g_ptrace) return;
-    struct Seen {BYTE* pc;BYTE* pawn;BYTE* weapon;int permissions;};
+    struct Seen {
+        StoryObject pc,pawn,weapon;
+        int permissions;
+        bool local,scene,readable,unbound,needsName;
+    };
     static Seen seen[16];
-    static int off;
+    static int off,epoch=-1;
+    static bool guest;
+    static LONG connection=-1;
     static DWORD retry,last,period;
     DWORD now=GetTickCount();
-    if(now-last<300) return;
+    int load=t.ngame?g_readyEpoch:g_guestLoadedEpoch;
+    bool changed=epoch!=load || guest!=!t.ngame || connection!=g_syncGeneration;
+    if(!changed && now-last<300) return;
+    epoch=load;guest=!t.ngame;connection=g_syncGeneration;
     last=now;
-    if(!off && (!retry || now-retry>10000)) {retry=now;off=PawnWeaponField();}
-    bool full=!period || now-period>=5000;
+    if(!off && (changed || !retry || now-retry>=10000)) {retry=now;off=PawnWeaponField();}
+    bool full=changed || !period || now-period>=5000;
     if(full) period=now;
-    for(int i=0;i<t.npc && i<16;++i) {
-        BYTE* pc=t.pc[i];
-        if(!IsObjFast(pc)) continue;
+    int seq=ProgressSequence(guest);
+    for(int i=0;i<16;++i) {
+        Seen& old=seen[i];
+        BYTE* pc=i<t.npc?t.pc[i]:nullptr;
+        if(!IsObjFast(pc)) {old.pc={};continue;}
         BYTE* pawn=PawnOf(pc);
         bool hasField=off && IsObjFast(pawn) && Rd(pawn+off,sizeof(BYTE*));
         BYTE* weapon=hasField?*(BYTE**)(pawn+off):nullptr;
         if(weapon && !ProbeObject(weapon)) {weapon=nullptr;hasField=false;}
         int permissions=IsObjFast(pawn) && AbilityProps()?ReadActions(pawn):-1;
-        Seen& old=seen[i];
-        if(!full && old.pc==pc && old.pawn==pawn && old.weapon==weapon && old.permissions==permissions) continue;
+        bool local=IsLocalPC(pc),scene=SceneScripted(pc);
+        bool unchanged=!full && !(old.unbound && seq) && old.pc.matches(pc) &&
+           (pawn?old.pawn.matches(pawn):!old.pawn.object) && (weapon?old.weapon.matches(weapon):!old.weapon.object) &&
+           old.permissions==permissions && old.local==local && old.scene==scene && old.readable==hasField;
+        if(unchanged && !old.needsName) continue;
         char cls[80]={};
-        if(weapon) ClassNameOf(weapon,cls,sizeof(cls));
+        if(weapon && !ClassNameOf(weapon,cls,sizeof(cls))) cls[0]=0;
         if(strspn(cls,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=strlen(cls)) cls[0]=0;
+        bool needsName=weapon && !cls[0];
+        if(unchanged && needsName) continue;
         Log("activity: equipment role=%s index=%d epoch=%d seq=%d local=%d pawn=%d weapon=%s actions=%d scene=%d",
-            t.ngame?"host":"guest",i,t.ngame?g_readyEpoch:g_guestLoadedEpoch,ProgressSequence(!t.ngame),
-            (int)IsLocalPC(pc),(int)!!pawn,!hasField?"unknown":!weapon?"none":cls[0]?cls:"unknown",permissions,(int)SceneScripted(pc));
-        old={pc,pawn,weapon,permissions};
+            guest?"guest":"host",i,epoch,seq,(int)local,(int)!!pawn,
+            !hasField?"unknown":!weapon?"none":cls[0]?cls:"unknown",permissions,(int)scene);
+        old={StoryObject::capture(pc),pawn?StoryObject::capture(pawn):StoryObject{},
+             weapon?StoryObject::capture(weapon):StoryObject{},permissions,local,scene,hasField,!seq,needsName};
     }
 }
 // Read-only checkpoint evidence. An absent manager, stale link, cycle or
@@ -225,7 +255,10 @@ struct FuseFields {
         BYTE* inv=*(BYTE**)(pawn+manager);
         if(!ProbeObject(inv) || !Rd(inv+first,4)) return -1;
         BYTE* item=*(BYTE**)(inv+first);
+        BYTE* visited[64];
         for(int count=0;item && count<64;++count) {
+            for(int i=0;i<count;++i) if(visited[i]==item) return -1;
+            visited[count]=item;
             char cls[96]={};
             if(!ProbeObject(item) || !ClassNameOf(item,cls,sizeof(cls)) || !cls[0]) return -1;
             if(!strcmp(cls,"TnWeaponFuse")) return 1;
@@ -239,37 +272,47 @@ struct FuseFields {
 static void AuditFuse(const TickObjs& t,bool preview,DWORD now) {
     static FuseFields fields;
     static DWORD retry,last,sample;
-    static BYTE* previousPawn[16];
-    static int previous[16],epoch=-1,previousRole=-1;
+    struct Last {StoryObject pc,pawn; int carried; bool local,known,unbound;};
+    static Last previous[16];
+    static int epoch=-1,previousRole=-1;
     static LONG connection=-1;
     int load=preview?0:t.ngame?g_readyEpoch:g_guestLoadedEpoch;
     const int role=preview?0:t.ngame?1:2;
     const bool changed=epoch!=load || previousRole!=role || connection!=g_syncGeneration;
     if(!changed && now-sample<200) return;
     sample=now;
-    // Spread property discovery across ticks and retry only missing metadata.
-    static unsigned cursor;
-    if(!retry || now-retry>=5000) {
+    // At most one reflection scan per sample. Do not spend the first ten
+    // seconds of the mission waiting between the three initial lookups.
+    static unsigned cursor,initial;
+    if(changed) initial=(!fields.manager)+(!fields.first)+(!fields.next);
+    if(!(fields.manager && fields.first && fields.next) && (initial || now-retry>=5000)) {
         retry=now;
-        switch(cursor++%3) {
-        case 0: if(!fields.manager) fields.manager=InventoryObjectField("Pawn","InvManager"); break;
-        case 1: if(!fields.first) fields.first=InventoryObjectField("InventoryManager","InventoryChain"); break;
-        case 2: if(!fields.next) fields.next=InventoryObjectField("Inventory","Inventory"); break;
+        for(int i=0;i<3;++i) {
+            unsigned field=cursor++%3;
+            if(field==0 && !fields.manager) fields.manager=InventoryObjectField("Pawn","InvManager");
+            else if(field==1 && !fields.first) fields.first=InventoryObjectField("InventoryManager","InventoryChain");
+            else if(field==2 && !fields.next) fields.next=InventoryObjectField("Inventory","Inventory");
+            else continue;
+            if(initial) --initial;
+            break;
         }
     }
     bool full=changed || now-last>=5000;
     if(full) {epoch=load;last=now;previousRole=role;connection=g_syncGeneration;}
-    for(int i=0;i<t.npc && i<16;++i) {
-        BYTE* pc=t.pc[i];
-        if(!IsObjFast(pc)) continue;
+    int seq=preview?0:ProgressSequence(!t.ngame);
+    bool known=fields.manager && fields.first && fields.next;
+    for(int i=0;i<16;++i) {
+        Last& old=previous[i];
+        BYTE* pc=i<t.npc?t.pc[i]:nullptr;
+        if(!IsObjFast(pc)) {old.pc={};continue;}
         BYTE* pawn=PawnOf(pc);
         int carried=fields.carried(pawn);
-        if(!full && previousPawn[i]==pawn && previous[i]==carried) continue;
-        previousPawn[i]=pawn;
-        previous[i]=carried;
+        bool local=IsLocalPC(pc);
+        if(!full && !(old.unbound && seq) && old.pc.matches(pc) && (pawn?old.pawn.matches(pawn):!old.pawn.object) &&
+           old.local==local && old.known==known && old.carried==carried) continue;
+        old={StoryObject::capture(pc),pawn?StoryObject::capture(pawn):StoryObject{},carried,local,known,!seq};
         Log("activity: fuse mode=%s epoch=%d seq=%d index=%d local=%d pawn=%d carried=%d fields=%d",
-            preview?"solo":t.ngame?"host":"guest",load,preview?0:ProgressSequence(!t.ngame),
-            i,(int)IsLocalPC(pc),(int)!!pawn,carried,(int)(fields.manager && fields.first && fields.next));
+            preview?"solo":t.ngame?"host":"guest",load,seq,i,(int)local,(int)!!pawn,carried,(int)known);
     }
 }
 
@@ -315,6 +358,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     // Keep lookup constant-time even on maps with thousands of sequence ops.
     static std::unordered_map<BYTE*,int> have;
     char map[96]; MapName(t, map, sizeof(map));
+    if(!map[0]) return;
     bool fuseAudit=g_ptrace && !_stricmp(map,"L01_TheExodus_BASE_m");
     if(fuseAudit) AuditFuse(t,preview,GetTickCount());
     if (t.ngame < 1) return;
@@ -350,6 +394,9 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         crateClass=ClassIdByName("TnAmmoCratePickupFactory");
     }
     // collect: 20000 objects per tick; drop entries whose slot was freed
+    static int lastSize;
+    if(scanPos && go->Num<lastSize) scanPos=0;
+    lastSize=go->Num;
     int to = scanPos + (preview?8192:20000); if (to > go->Num) to = go->Num;
     if(!scanPos) boxes=hiddenBoxes=fuses=0;
     for (int i = scanPos; i < to; i++) {
@@ -382,7 +429,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         if(!known) have.emplace(o,slot);
         WatchedOp& entry=ops[slot];
         entry={StoryObject::capture(o),++watch,TraceCount(o),TraceVersion(o)};
-        if(fuseAudit) AuditFuseOp(o,preview,true,entry.count,entry.watch);
+        if(fuseAudit && entry.count>=0) AuditFuseOp(o,preview,true,entry.count,entry.watch);
     }
     if(preview && scanPos==0 && !lastCheck) Log("activity: solo baseline slots=%d",go->Num);
     scanPos = to >= go->Num ? 0 : to;
@@ -413,6 +460,14 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         int c = TraceCount(o);
         if (c == entry.count) continue;
         int was=entry.count; entry.count=c;
+        if(c<0) continue;
+        // A gap can contain a reset. Re-establish the baseline without
+        // replaying an action on the first readable observation.
+        if(was<0) {
+            entry.watch=++watch;
+            if(fuseAudit) AuditFuseOp(o,preview,true,c,entry.watch);
+            continue;
+        }
         if(fuseAudit) AuditFuseOp(o,preview,false,c,entry.watch);
         if (c < was) continue;
         char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
@@ -455,7 +510,10 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         KMirrorHostOp(o, cn);
         SceneNoteOp(t, o, cn);   // scene.inc: who triggered it (activator of the next cutscene)
         if (!strcmp(cn, "TnSeqAct_SetChapter") && g_chapterSync) {   // B16: the chapter title for the guests (ChapterSnap sends it)
-            g_chapNum = (int)*(float*)(o + 0x8c); g_chapSeq++;
+            if(!Rd(o+0x8c,4)) continue;
+            float number=*(float*)(o+0x8c);
+            if(!(number>=1 && number<=13) || number!=(int)number) continue;
+            g_chapNum=(int)number; ++g_chapSeq;
             Log("title: host chapter %d (activateCount %d)", g_chapNum, c);
         }
     }

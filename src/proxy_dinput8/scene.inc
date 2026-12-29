@@ -145,6 +145,7 @@ static bool SceneScripted(BYTE* pc) {
 // game ends only when everybody is down - TickDowned g_allDown), and every other player while one player is in a
 // scripted moment. Only the flags set here are cleared again. Ini scenetp (with the gathering).
 static MirrorProp g_spGod = {};
+static bool shieldCleanupPending;
 static int SceneMask(const TickObjs& t) {
     int mask=0;
     for(int i=0;i<t.npc;++i) {
@@ -154,44 +155,53 @@ static int SceneMask(const TickObjs& t) {
     return mask;
 }
 static void TickProtect(const TickObjs& t,bool enabled=true,int scripted=-1) {
-    static StoryObject owned[16];
+    struct Shield { StoryObject owner;DWORD missingSince; };
+    static Shield owned[16];
     static DWORD retry;
     if(g_spGod.off<=0 || !g_spGod.mask) {
         if(!enabled || (retry && GetTickCount()-retry<3000)) return;
         retry=GetTickCount(); g_spGod={};
         if(!MirrorPropFind("Controller","_bGodMode",g_spGod) || !g_spGod.mask || g_spGod.off<=0) return;
     }
+    const bool allow=enabled && !g_allDown && t.ngame && t.npc>=2;
+    shieldCleanupPending=false;
     for(auto& slot:owned) {
-        BYTE* pc=slot.object;
+        BYTE* pc=slot.owner.object;
         if(!pc) continue;
-        if(!IsObjFast(pc) || !slot.matches(pc)) {slot={};continue;}
-        if(!InList(pc,t.pc,t.npc)) {
-            if(Rd(pc+g_spGod.off,4)) *(unsigned*)(pc+g_spGod.off)&=~g_spGod.mask;
+        if(!IsObjFast(pc) || !Rd(pc+g_spGod.off,4)) {
+            if(StoryObject::deferCleanup(slot.missingSince,GetTickCount())) shieldCleanupPending=true;
+            else slot={};
+            continue;
+        }
+        if(!slot.owner.matches(pc)) {slot={};continue;}
+        slot.missingSince=0;
+        if(!allow || !InList(pc,t.pc,t.npc)) {
+            *(unsigned*)(pc+g_spGod.off)&=~g_spGod.mask;
             slot={};
         }
     }
-    const bool allow=enabled && !g_allDown && t.ngame && t.npc>=2;
-    if(allow && scripted<0) scripted=SceneMask(t);
-    bool shieldGuests=allow && storyActivity.scriptedShield(GetTickCount());
+    if(!allow) return;
+    if(scripted<0) scripted=SceneMask(t);
+    bool shieldGuests=storyActivity.scriptedShield(GetTickCount());
     for(int i=0;i<t.npc;i++) {
         BYTE* pc=t.pc[i];
         if(!IsObjFast(pc)) continue;
-        StoryObject *slot=nullptr,*empty=nullptr;
+        Shield *slot=nullptr,*empty=nullptr;
         for(auto& entry:owned) {
-            if(entry.object==pc) {slot=&entry;break;}
-            if(!entry.object) empty=&entry;
+            if(entry.owner.object==pc) {slot=&entry;break;}
+            if(!entry.owner.object) empty=&entry;
         }
-        BYTE* p=allow?PawnOf(pc):nullptr;
+        BYTE* p=PawnOf(pc);
         bool downed=p && PawnDowned(p);
         bool shield=p && scripted && !(scripted&(1<<i));
         bool guest=p && shieldGuests && !IsLocalPC(pc);
-        if((!slot && !downed && !shield && !guest) || !Rd(pc+g_spGod.off,4)) continue;
+        if(slot ? slot->missingSince!=0 : ((!downed && !shield && !guest) || !Rd(pc+g_spGod.off,4))) continue;
         unsigned* w=(unsigned*)(pc+g_spGod.off);
         if(downed || shield || guest) {
             if(*w & g_spGod.mask) continue; // includes a bit set by the game
             if(!slot) {
                 if(!empty) continue;
-                *empty=StoryObject::capture(pc);
+                *empty={StoryObject::capture(pc),0};
             }
             *w|=g_spGod.mask;
             Log("protect: controller=%d enabled downed=%d scene=%d guest=%d",i,downed,shield,guest);
@@ -211,6 +221,7 @@ static const char* kAbilityFlags[] = { "_TransformingEnabled", "_JumpingEnabled"
     "_Ability0Enabled", "_Ability1Enabled", "_WeaponEquipEnabled", "_HandednessEnabled" };
 static const int kNAbility = sizeof(kAbilityFlags) / sizeof(kAbilityFlags[0]);
 static MirrorProp g_spAbility[8], g_spForceNet = {};
+static int actionStart,actionBytes;
 static bool AbilityProps() {
     static bool ok;
     static DWORD retry;
@@ -223,12 +234,21 @@ static bool AbilityProps() {
                 if(!MirrorPropFind("TnPawn",kAbilityFlags[i],prop) || !prop.mask) ok=false;
             }
         }
+        if(ok) {
+            int low=g_spAbility[0].off,high=low;
+            for(const auto& prop:g_spAbility) {
+                if(prop.off<low) low=prop.off;
+                if(prop.off>high) high=prop.off;
+            }
+            actionStart=low;actionBytes=high-low+4;
+        }
         MirrorPropFind("Actor","bForceNetUpdate",g_spForceNet);
         Log("abilities: permissions %s",ok?"ready":"pending");
     }
     return ok;
 }
 static unsigned ReadActions(BYTE* p) {
+    if(!actionBytes || !IsObjFast(p) || !Rd(p+actionStart,actionBytes)) return ~0u;
     unsigned bits=0;
     for(int i=0;i<kNAbility;i++)
         if(*(unsigned*)(p+g_spAbility[i].off)&g_spAbility[i].mask) bits|=1u<<i;
@@ -259,7 +279,9 @@ static void TutorialActions(const TickObjs& t,int epoch,int value) {
     // A flicker of jump/melee, or even a different tutorial flag, must not
     // cancel an already stable request to restore shooting or transformation.
     const unsigned tutorial=(1u<<0)|(1u<<3)|(1u<<6);
-    unsigned diff=(ReadActions(p)^value)&tutorial, fixed=0;
+    unsigned actual=ReadActions(p);
+    if(actual>255) {last={};return;}
+    unsigned diff=(actual^value)&tutorial, fixed=0;
     DWORD now=GetTickCount();
     for(int i=0;i<kNAbility;i++) {
         Pending& q=pending[i];
@@ -268,9 +290,8 @@ static void TutorialActions(const TickObjs& t,int epoch,int value) {
         if(!q.active || q.want!=want || now-q.since>1300) {q={now,true,want}; continue;}
         if(now-q.since<400) continue;
         const MirrorProp& prop=g_spAbility[i];
-        unsigned* w=(unsigned*)(p+prop.off);
-        if(want) *w|=prop.mask; else *w&=~prop.mask;
-        fixed|=1u<<i; q={};
+        if(storyFlags.set(p,prop.off,prop.mask,want)) fixed|=1u<<i;
+        q={};
     }
     if(fixed) Log("activity: tutorial permissions fixed mask=%u actions=%d load=%d",fixed,value,epoch);
 }
@@ -307,6 +328,7 @@ static void TickAbilities(const TickObjs& t,bool enabled=true,int scripted=-1) {
     }
     for(auto& g:known) if(g.pc.object && !InList(g.pc.object,t.pc,t.npc)) g={};
     unsigned cur=ReadActions(hp);
+    if(cur>255) {lastHost={};return;}
     g_storyActions=(int)cur;
     for(int a=0;a<t.npc;a++) {
         BYTE* pc=t.pc[a];
@@ -321,15 +343,15 @@ static void TickAbilities(const TickObjs& t,bool enabled=true,int scripted=-1) {
         if(!IsObjFast(gp) || PawnDowned(gp) || (scripted&(1<<a))) { *g={};continue; }
         unsigned diff=g->pc.matches(pc) && g->pawn.matches(gp) ? (cur^g->applied) : 0xffu;
         if(!diff) continue;
+        if(!Rd(gp+actionStart,actionBytes)) {*g={};continue;}
         int set=0;
         for(int i=0;i<kNAbility;i++) if(diff&(1u<<i)) {
-            unsigned* w=(unsigned*)(gp+g_spAbility[i].off);
-            unsigned mask=g_spAbility[i].mask;
-            unsigned next=(cur&(1u<<i))?(*w|mask):(*w&~mask);
-            if(next!=*w) { *w=next; ++set; }
+            const auto& prop=g_spAbility[i];
+            if(storyFlags.set(gp,prop.off,prop.mask,(cur&(1u<<i))!=0)) ++set;
         }
         if(set) {
-            if(g_spForceNet.off>0 && g_spForceNet.mask) *(unsigned*)(gp+g_spForceNet.off)|=g_spForceNet.mask;
+            if(g_spForceNet.off>0 && g_spForceNet.mask && Rd(gp+g_spForceNet.off,4))
+                *(unsigned*)(gp+g_spForceNet.off)|=g_spForceNet.mask;
             Log("abilities: controller=%d flags=%d load=%d",a,set,load);
         }
         *g={StoryObject::capture(pc),StoryObject::capture(gp),cur};
@@ -613,7 +635,7 @@ static void TickCineHide(const TickObjs& t,bool restore=false) {
     if(restore && !g_cineHideOn) return;
     if(!restore && ((!g_cineHide && !g_cineHideOn) || (next && (LONG)(now-next)<0))) return;
     next=now+250;
-    struct HiddenPart {StoryObject mesh,owner;};
+    struct HiddenPart {StoryObject mesh,owner;DWORD missingSince;};
     static HiddenPart hidden[256];
     static int nh;
     BYTE* players[16];int count=0;
@@ -639,13 +661,19 @@ static void TickCineHide(const TickObjs& t,bool restore=false) {
     MirrorPropFind("PrimitiveComponent","HiddenGame",hid);
     MirrorPropFind("ActorComponent","bNeedsReattach",reat);
     if(hid.off<=0 || !hid.mask) return;
+    auto fieldsReady=[](BYTE* mesh) {
+        return Rd(mesh+hid.off,4) && (reat.off<=0 || !reat.mask || Rd(mesh+reat.off,4));
+    };
     int shown=0;
     for(int i=0;i<nh;) {
-        const auto& part=hidden[i];
+        auto& part=hidden[i];
         BYTE* o=part.mesh.object;
         BYTE* owner=part.owner.object;
-        if(IsObjFast(o) && part.mesh.matches(o) && *(BYTE**)(o+0x3c)==owner &&
-           IsObjFast(owner) && part.owner.matches(owner) && KindOf(owner)==K_PAWN) {
+        if(!IsObjFast(o) || !IsObjFast(owner) || !Rd(o+0x3c,sizeof(BYTE*)) || !fieldsReady(o)) {
+            if(StoryObject::deferCleanup(part.missingSince,now)) {++i;continue;}
+        } else if(part.mesh.matches(o) && *(BYTE**)(o+0x3c)==owner &&
+                  part.owner.matches(owner) && KindOf(owner)==K_PAWN) {
+            part.missingSince=0;
             unsigned* w=(unsigned*)(o+hid.off);
             if(*w & hid.mask) {
                 if(InList(owner,players,count)) {++i;continue;}
@@ -657,7 +685,7 @@ static void TickCineHide(const TickObjs& t,bool restore=false) {
         hidden[i]=hidden[--nh];
     }
     if(shown) Log("cinehide: %d mesh(es) shown again",shown);
-    g_cineHideOn=count>0;
+    g_cineHideOn=count>0 || nh>0;
     if(!count || nh>=256) return;
     unsigned skeletal=SceneMeshClass(true),fixed=SceneMeshClass(false);
     if(!skeletal && !fixed) return;
@@ -666,13 +694,14 @@ static void TickCineHide(const TickObjs& t,bool restore=false) {
         BYTE* o=(BYTE*)go->Data[i];if(!o) continue;
         unsigned cid=*(unsigned*)(o+0x14)&0x1fff;
         if(!cid || (cid!=skeletal && cid!=fixed)) continue;
+        if(!IsObjFast(o) || !Rd(o+0x3c,sizeof(BYTE*))) continue;
         BYTE* owner=*(BYTE**)(o+0x3c);
-        if(!InList(owner,players,count) || !IsObjFast(o)) continue;
+        if(!InList(owner,players,count) || !fieldsReady(o)) continue;
         unsigned* w=(unsigned*)(o+hid.off);
         if(*w & hid.mask) continue;
         *w|=hid.mask;
         if(reat.off>0 && reat.mask) *(unsigned*)(o+reat.off)|=reat.mask;
-        hidden[nh++]={StoryObject::capture(o),StoryObject::capture(owner)};
+        hidden[nh++]={StoryObject::capture(o),StoryObject::capture(owner),0};
         ++added;
     }
     if(added) Log("cinehide: scene - %d mesh(es) of player pawns hidden on this guest",added);
@@ -686,6 +715,12 @@ static void TickPartShow(const TickObjs& t) {
     if (!StoryMapNow(t)) return;
     int n = PartShowPass(t, false);
     static volatile LONG logged = 0; if (n && InterlockedIncrement(&logged) <= 20) Log("partshow: %d hidden body part(s) of other players shown", n);
+}
+// A transiently unreadable object on the final co-op tick may reappear
+// in the front end. Only process records we already own during cleanup.
+static void RetrySceneCleanup(const TickObjs& t) {
+    if(shieldCleanupPending) TickProtect(t,false);
+    if(g_cineHideOn) TickCineHide(t,true);
 }
 
 // `meshinfo <owner class part>` (test command, 2026-10-25, B5: NPC robots black on guests in scenes): every

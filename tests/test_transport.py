@@ -112,6 +112,8 @@ def test(root, tmp):
         if name=='host':
             env['FOC_MOCK_REJECT_NEW_GO']='1'
             env['FOC_MOCK_BUSY_EVENTS']='1'
+        if name=='guest':
+            env['FOC_MOCK_BUSY_VOTE']='1'
         processes.append(subprocess.Popen([exe,*args],cwd=d,env=env,creationflags=subprocess.CREATE_NO_WINDOW))
         return d
     try:
@@ -136,6 +138,7 @@ def test(root, tmp):
             assert not status(host)['go'] and not status(guest)['go']
             vote(guest)
             wait(host,lambda s:s.get('readyMask')=='3')
+            assert (guest/'ready.mock').read_text()=='6', 'vote failed to survive six queue refusals'
             lobby_data = tmp/'foc_mock_steam'/'lobbies'/f'{lobby}.txt'
             previous = {'port':'0', 'map':'-', 'go':''}
             for seq,sock in enumerate((server,second),1):
@@ -178,6 +181,7 @@ def test(root, tmp):
                 two_guest_rtt(second,[(client,port),(newcomer,lateport)])
                 write(late,'relay.cmd','quit')
                 assert processes[2].wait(timeout=8)==0
+                assert 'member' not in status(late) and 'readyMask' not in status(late), 'terminal status kept a live roster'
                 wait(host,lambda s:s.get('peers')=='1')
                 exchange(client,port,second,b'still here')
             write(host,'relay.cmd',f'stop {processes[0].pid}')
@@ -195,6 +199,21 @@ def test(root, tmp):
             wait(solo,lambda s:s.get('go')=='1|L01_Solo')
             write(solo,'relay.cmd','quit')
             assert processes[-1].wait(timeout=8)==0
+            # A late datagram from the previous game must not register an
+            # endpoint or switch the invitation listener to "connected".
+            with udp() as old, udp() as reserve:
+                reserved = reserve.getsockname()[1]
+                reserve.close()
+                listener = start('listener',76561198000001005,'join','wait',str(reserved))
+                wait(listener,lambda s:s.get('state')=='waiting for invitation')
+                old.sendto(b'delayed packet from previous game',(LOCAL,reserved))
+                observed = wait(listener,lambda s:s.get('steamGameDrops')=='1' or
+                                s.get('state','').startswith('connected'))
+                assert observed['state']=='waiting for invitation' and observed['host']=='0',observed
+                assert observed['steamGameDrops']=='1' and observed['tx']==observed['rx']=='0',observed
+                write(listener,'relay.cmd','quit')
+                assert processes[-1].wait(timeout=8)==0
+                print('PASS: stale local traffic did not take over a waiting listener')
             print('PASS: solo, unready rejection, rollback, stale missions, large UDP, late join and departures')
     finally:
         for p in processes:

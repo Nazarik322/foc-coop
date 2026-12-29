@@ -12,6 +12,7 @@ struct TpTrack {
     BYTE* pawn;
     StoryObject controller,character;
     int player;
+    bool idPending;
     Movement::Trail trail;
     Movement::Drift drift;
     DWORD fallSample,leashSince;
@@ -41,9 +42,11 @@ static DWORD doorAt;
 static bool panelActivated;
 static unsigned routeGeneration;
 static DWORD collisionAt;
+static bool routeAmbiguous;
 static bool TpLoading() { return StoryLoadBlocked(); }
 static TpTrack* TpFind(BYTE* pawn) {
-    if (pawn) for (auto& s : tracks) if (s.pawn==pawn && s.current()) return &s;
+    if (pawn && !routeAmbiguous) for(auto& s:tracks)
+        if(s.pawn==pawn && !s.idPending && s.current()) return &s;
     return nullptr;
 }
 static bool TpLeaderActive(const TickObjs& t,DWORD now) {
@@ -70,14 +73,18 @@ static StoryObject routeWorld;
 static int routeEpoch=-1;
 static LONG routeConnection;
 static bool TpRouteCurrent() {
-    return !TpLoading() && routeEpoch==g_readyEpoch && routeConnection==g_syncGeneration &&
+    return !routeAmbiguous && !TpLoading() && routeEpoch==g_readyEpoch && routeConnection==g_syncGeneration &&
            IsObjFast(routeWorld.object) && routeWorld.matches(routeWorld.object);
 }
-static void TpLeave() {
+static void TpCancelRally() {
     ++routeGeneration;
     rallyLast=collisionAt=barrierChangedAt=0;
     panelActivated=rallyPending=false;
-    routeWorld={}; rallyLeader=rallyPawn=doorAnchor=nullptr;
+    rallyLeader=rallyPawn=doorAnchor=nullptr;
+}
+static void TpLeave() {
+    TpCancelRally();
+    routeWorld={};routeAmbiguous=false;
     memset(tracks,0,sizeof(tracks));
     if (g_gpCsInit) {
         EnterCriticalSection(&g_gpCs);
@@ -96,25 +103,56 @@ static void TpSample(const TickObjs& t) {
     }
     if (!active) return;
     DWORD now=GetTickCount();
+    // During possession transfer two controllers can briefly share one
+    // pawn. Discard movement evidence, but retain completed move cooldowns.
+    BYTE* live[16]={};
+    int locals=0;
+    bool conflict=false;
+    for(int i=0;i<t.npc && i<16;++i) {
+        BYTE* pc=t.pc[i];if(!IsObjFast(pc)) continue;
+        if(IsLocalPC(pc)) ++locals;
+        BYTE* p=live[i]=PawnOf(pc);
+        if(p && InList(p,live,i)) conflict=true;
+    }
+    if(conflict || locals!=1) {
+        if(!routeAmbiguous) {
+            TpCancelRally();
+            for(auto& s:tracks) if(s.pc) {s.trail.count=0;s.resetMotion();}
+        }
+        routeAmbiguous=true;
+        return;
+    }
+    routeAmbiguous=false;
     // Keep trails in stable slots. Object enumeration can reorder every
     // frame, and copying the entire history to follow it is unnecessary.
     for (auto& s:tracks)
-        if(s.pc && (!InList(s.pc,t.pc,t.npc) || !s.current(true))) TpForget(s);
+        if(s.pc && (!InList(s.pc,t.pc,t.npc) || !s.current())) TpForget(s);
     for (int i=0;i<t.npc && i<16;++i) {
-        BYTE* pc=t.pc[i]; if(!IsObjFast(pc)) continue;
-        BYTE* pawn=PawnOf(pc); if(!IsObjFast(pawn)) continue;
+        BYTE* pc=t.pc[i];BYTE* pawn=live[i];if(!pawn) continue;
         TpTrack* slot=nullptr;
         for(auto& s:tracks) {
             if(s.pc==pc) {slot=&s;break;}
             if(!s.pc && !slot) slot=&s;
         }
         if(!slot) continue;
+        int player=PriPlayerId(pc);
+        if(slot->pc && slot->player!=player) {
+            if(player<0) {
+                // A missing PRI is not a new owner. Wait for identity to
+                // settle before moving or trusting any more route samples.
+                slot->idPending=true;slot->trail.count=0;slot->resetMotion();
+                if(slot->pawn==doorAnchor) doorAnchor=nullptr;
+                continue;
+            }
+            TpForget(*slot);
+        }
         if(!slot->pc) {
-            slot->pc=pc;slot->pawn=pawn;slot->player=PriPlayerId(pc);
+            slot->pc=pc;slot->pawn=pawn;slot->player=player;
             slot->controller=StoryObject::capture(pc);
             slot->character=StoryObject::capture(pawn);
         }
-        slot->trail.sample(LocOf(pawn),now);
+        slot->idPending=false;
+        if(!slot->trail.sample(LocOf(pawn),now)) slot->resetMotion();
         if (pawn==doorAnchor && slot->trail.count<2) doorAnchor=nullptr;
     }
 }
@@ -144,14 +182,21 @@ static float TpDist(const float* a, const float* b) { float dx = a[0] - b[0], dy
 // Move `guest` next to `host`. off = explicit offset from the host pawn (nullptr = try a list). Returns true when the
 // engine accepts the landing. Never retry a successful move at a different offset.
 static bool TpGuestReport(BYTE*,GuestPos*);
-static bool TpTravelReady(TpTrack* s,DWORD now) {
+static DWORD TpReportAge(DWORD frame,const GuestPos& report) {
+    // The network thread can publish a sample during lock acquisition.
+    // Re-read the clock in that case, preserving unsigned tick wrap.
+    DWORD age=frame-report.at;
+    return (LONG)age<0 ? GetTickCount()-report.at : age;
+}
+static bool TpTravelReady(TpTrack* s,DWORD now,bool close=false) {
     if (!s || !s->current() ||
         !PawnAlive(s->pc) || SceneScripted(s->pc) || TpLoading()) return false;
     if (IsLocalPC(s->pc)) return true;
     GuestPos r;
-    return TpGuestReport(s->pawn,&r) && now-r.at<=800 && !r.cine &&
-        strcmp(r.st,"AnimControl") && strcmp(r.st,"InputDisabled") &&
-        TpDist(LocOf(s->pawn),r.p)<1500.f;
+    if(!TpGuestReport(s->pawn,&r) || TpReportAge(now,r)>(close?400u:800u) ||
+       r.cine || !strcmp(r.st,"AnimControl") || !strcmp(r.st,"InputDisabled")) return false;
+    float d=TpDist(LocOf(s->pawn),r.p);
+    return close?d<=160.f:d<1500.f;
 }
 static bool TpCanAnchor(BYTE* pawn) {
     return TpStable(pawn) && TpTravelReady(TpFind(pawn),GetTickCount());
@@ -160,10 +205,7 @@ static bool TpCanAnchor(BYTE* pawn) {
 // the normal rally distance. Require a stalled follower and an observed
 // forward route on the activator's side after that change.
 static bool TpCloseReady(TpTrack* track,DWORD now) {
-    if (!TpTravelReady(track,now) || !TpStable(track->pawn)) return false;
-    GuestPos report;
-    return IsLocalPC(track->pc) || (TpGuestReport(track->pawn,&report) &&
-        now-report.at<=400 && TpDist(LocOf(track->pawn),report.p)<=160.f);
+    return TpTravelReady(track,now,true) && TpStable(track->pawn);
 }
 static bool TpDoorRoute(TpTrack* anchor,TpTrack* target,DWORD now) {
     if (!doorAnchor || !anchor || anchor->pawn!=doorAnchor || now-doorAt<1400 ||
@@ -226,7 +268,7 @@ static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* w
         if (!rescue || PawnOf(target->pc)!=guest || !PawnAlive(target->pc) ||
             h[2]-before[2]<1500.f || SceneScripted(target->pc)) return false;
         GuestPos report;
-        if (TpGuestReport(guest,&report) && stamp-report.at<800 &&
+        if (TpGuestReport(guest,&report) && TpReportAge(stamp,report)<800 &&
             (report.cine || !strcmp(report.st,"AnimControl") || !strcmp(report.st,"InputDisabled"))) return false;
     }
     bool ok=false;
@@ -286,14 +328,14 @@ static bool TpGuestNear(BYTE* host, BYTE* guest, const float* off, const char* w
 // A fall needs consecutive observations of one controller/pawn pair on
 // this route. Streaming, travel or a successful relocation starts over.
 static void TickRescue(const TickObjs& t) {
-    if(!g_rescue || !g_tpSync || t.npc<2 || TpLoading() || TpAnyCinematic()) {
+    if(!g_rescue || !g_tpSync || t.npc<2 || routeAmbiguous || TpLoading() || TpAnyCinematic()) {
         for(auto& s:tracks) s.fallSample=s.drops=0;
         return;
     }
     DWORD now=GetTickCount();
     TpTrack* falling[16];int count=0;
     for(auto& s:tracks) {
-        if(!s.pc || (s.fallSample && now-s.fallSample<1000)) continue;
+        if(!s.pc || s.idPending || (s.fallSample && now-s.fallSample<1000)) continue;
         if(!s.current() || !Movement::Valid(LocOf(s.pawn)) || !PawnAlive(s.pc) || SceneScripted(s.pc)) {
             s.fallSample=s.drops=0;
             continue;
@@ -328,21 +370,20 @@ static bool TpGuestReport(BYTE* gp, GuestPos* out) {
     TpTrack* track=TpFind(gp);
     if (!track || !IsObjFast(track->pc) || IsLocalPC(track->pc)) return false;
     int pid=track->player;
-    if(pid<0 || PriPlayerId(track->pc)!=pid) return false;
-    for (int i=0; i<g_to.npc; ++i) {
-        BYTE* other=g_to.pc[i];
-        if (other!=track->pc && IsObjFast(other) && PriPlayerId(other)==pid) return false;
-    }
+    if(pid<0 || !g_gpCsInit) return false;
     bool found = false;
-    if (pid >= 0 && g_gpCsInit) {
-        EnterCriticalSection(&g_gpCs);
-        DWORD now=GetTickCount();
-        for(const auto& sample:g_gp) if(sample.at && sample.pid==pid && now-sample.at<=2000) {
-            *out=sample;found=true;break;
-        }
-        LeaveCriticalSection(&g_gpCs);
+    EnterCriticalSection(&g_gpCs);
+    DWORD now=GetTickCount();
+    for(const auto& sample:g_gp) if(sample.at && sample.pid==pid && now-sample.at<=2000) {
+        *out=sample;found=true;break;
     }
-    return found;
+    LeaveCriticalSection(&g_gpCs);
+    if(!found || PriPlayerId(track->pc)!=pid) return false;
+    for(int i=0;i<g_to.npc;++i) {
+        BYTE* other=g_to.pc[i];
+        if(other!=track->pc && IsObjFast(other) && PriPlayerId(other)==pid) return false;
+    }
+    return true;
 }
 // Host: distance between the guest pawn on the server and where the guest sees it; -1 = unknown.
 static bool StoryGuestCine(BYTE* pc,int* cine) {
@@ -521,15 +562,14 @@ static void TickLeash(const TickObjs& t) {
 // Reconcile only after sustained divergence from distinct reports. The server
 // remains authoritative. Never relocate the server pawn to an unverified point.
 static void TickReconcile(const TickObjs& t) {
-    if (!g_reconcile || !g_tpSync || t.npc<2) return;
+    if (!g_reconcile || !g_tpSync || t.npc<2 || routeAmbiguous) return;
     DWORD now=GetTickCount();
     for (auto& s : tracks) {
-        if (!IsObjFast(s.pc) || IsLocalPC(s.pc) || !IsObjFast(s.pawn)) continue;
+        if (!s.pc || s.idPending || !IsObjFast(s.pc) || IsLocalPC(s.pc) || !IsObjFast(s.pawn)) continue;
         GuestPos r;
-        if (TpLoading() || !PawnAlive(s.pc) || PawnOf(s.pc)!=s.pawn ||
-            s.trail.cooling(now) || !TpStable(s.pawn) || !TpGuestReport(s.pawn,&r) ||
-            now-r.at>800 || r.cine || !strcmp(r.st,"AnimControl") || !strcmp(r.st,"InputDisabled") ||
-            TpAnyCinematic()) {
+        if (TpLoading() || s.trail.cooling(now) || !TpGuestReport(s.pawn,&r) ||
+            TpReportAge(now,r)>800 || r.cine || !strcmp(r.st,"AnimControl") || !strcmp(r.st,"InputDisabled") ||
+            !PawnAlive(s.pc) || !TpStable(s.pawn) || TpAnyCinematic()) {
             s.drift={};
             continue;
         }

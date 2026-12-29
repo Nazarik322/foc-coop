@@ -12,19 +12,23 @@ code=r"""
 #include <cstdio>
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 static DWORD clockMs=10000;
 #define GetTickCount() clockMs
-struct TickObjs { int npc,ngame,nuworld; BYTE *pc[4], *game[2], *uworld[3]; };
+struct TickObjs { int npc,ngame,nuworld; BYTE *pc[4], *game[2], *uworld[3]; int npawn; BYTE* pawn[48]; };
 static BYTE data[10][2048];
 static char mission[]="L01_TheExodus_BASE_m";
 static int g_urlOff=32;
 static bool menu=false,g_cineSync=true,g_allDown=false,ok=true;
 static int delivered,mode,reported=-1;
-static bool Rd(BYTE* p,int){return p!=nullptr;}
+static BYTE *missingObject,*unreadableField,*extraLocal;
+static bool Rd(BYTE* p,int n){
+    return p && (!unreadableField || (UINT_PTR)unreadableField-(UINT_PTR)p>=(UINT_PTR)n);
+}
 static TickObjs g_to;
 static const char* GuestMissionMap(){return mission;}
-static bool IsObjFast(BYTE* p){return p!=nullptr;}
-static bool IsLocalPC(BYTE* p){return p==data[0];}
+static bool IsObjFast(BYTE* p){return p && p!=missingObject;}
+static bool IsLocalPC(BYTE* p){return p==data[0] || p==extraLocal;}
 static bool WideIs(BYTE*,const wchar_t*){return true;}
 static void FStrAscii(BYTE* f,char* o,size_t n){strcpy_s(o,n,f==data[3]+60?mission:"UI_FrontEnd_m");}
 static bool activeHost=false;
@@ -53,6 +57,7 @@ static bool StoryLoadBlocked(){return loadBlocked;}
 static BYTE* wounded;
 static bool MirrorPropFind(const char*,const char* name,MirrorProp& p){
     if(!strcmp(name,"_bGodMode")) {p={128,4};return true;}
+    if(!strcmp(name,"_MatineeAnimationEnabled")) {p={176,4};return true;}
     if(!strcmp(name,"bForceNetUpdate")) {p={156,1};return true;}
     p={144,!strcmp(name,"_ShootingEnabled")?1u:!strcmp(name,"_TransformingEnabled")?2u:!strcmp(name,"_WeaponEquipEnabled")?4u:8u};return true;
 }
@@ -70,7 +75,7 @@ static void TpPrefer(BYTE* pc){preferred=pc;}
 static void SceneGather(const TickObjs&,BYTE* pc,const char*){assert(pc==preferred && anchor);++groups;}
 static void TpStreamGuard(const char*){++guards;}
 static void ObjLabel(BYTE*,char* s,size_t){*s=0;}
-"""+section("gametick","struct StoryObject","// Offsets discovered")+section("gametick","static char g_pendingMap","static int g_outerOff")+section("sync","struct StoryActivity","static bool NewStorySnapshot")+section("sync","static void TickCinematic(const TickObjs& t) {","static char g_relayPersona")+section("scene","struct SceneCue","static int g_sceneForced")+section("scene","static MirrorProp g_spGod","static void SceneCommand(")+r"""
+"""+section("gametick","struct StoryObject","// Offsets discovered")+section("gametick","struct StoryFlagChanges","static bool StoryCoopRunning")+section("gametick","static char g_pendingMap","static int g_outerOff")+section("sync","struct StoryActivity","static bool NewStorySnapshot")+section("sync","static void TickCinematic(const TickObjs& t) {","static char g_relayPersona")+section("scene","struct SceneCue","static int g_sceneForced")+section("scene","static MirrorProp g_spGod","static void SceneCommand(")+r"""
 static BYTE* g_classObjById[8192];
 static bool g_waitingGuest,g_loadFailed,cut;
 static bool TpAnyCinematic(){return cut;}
@@ -83,6 +88,18 @@ static unsigned ClassIdByName(const char*){return 11;}
 static bool ClassIsA(BYTE*,BYTE*){return true;}
 static bool visible;
 static void StateName(BYTE*,char* name,size_t n){strcpy_s(name,n,visible?"Pickup":"Sleeping");}
+static bool g_camView=true;
+static int cameraCalls;
+static BYTE* targets[10];
+static MirrorProp g_mpMatAnim;
+static bool MirrorSetView(BYTE* pc,BYTE* target,const char*){
+    for(int i=0;i<10;++i) if(pc==data[i]) {
+        targets[i]=target;++cameraCalls;return true;
+    }
+    assert(false);return false;
+}
+"""+section("mirror","static int g_mirrorMatAnim","static void TickCamView(const TickObjs& t);")+section("mirror","static void TickCamView(const TickObjs& t) {","\n}")+r"""
+}
 static bool ObjNameStr(BYTE*,char* name,size_t n){strcpy_s(name,n,"TnAmmoCratePickupFactory");return true;}
 """+section("trace","struct CrateSample","static int InventoryObjectField")+section("trace","static void ShareReserve","static void AuditEquipment")+section("trace","struct FuseFields","static void AuditFuse")+r"""
 static void TestFuseInventory(){
@@ -107,17 +124,43 @@ static void TestFuseInventory(){
 static int requested,loadHud=1;
 static bool g_chapterSync=true;
 static bool MoviePlaying(){return false;}
-static int SyncGetInt(const char*,const char* field,int){return !strcmp(field,"load")?loadHud:1;}
+"""+section("sync","static int SyncGetInt(const char* snap,","static void SyncGetStr(")+r"""
 static bool ShowChapterHud(const TickObjs&,float num,int){++requested;return num==1;}
 """+section("story_title","static void ChapterApply(const TickObjs& t, const char* body) {","\n}")+r"""
+}
+// Exercise the real session boundary without the window, lobby or network.
+static bool bleedCleanupPending,g_cineHideOn;
+static void TpLeave(){}
+static void TickDowned(const TickObjs&,bool){}
+static void TickCineHide(const TickObjs&,bool){}
+static void ExitStoryScene(const TickObjs& t){TickProtect(t,false);TickAbilities(t,false);}
+"""+section("scene","static void RetrySceneCleanup(","\n}")+r"""
+}
+static void session(const TickObjs& t,bool coop){
+"""+section("gametick","    static bool wasCoop=false;","    if(coop && !StoryRoleCurrent(t))")+r"""
 }
 int main(){
     TestFuseInventory();
     TickObjs t={1,0,3,{data[0],data[1]},{data[2]},{data[4],data[3],data[5]}};
     *(BYTE**)(data[0]+0x3b4)=data[5]; scripted=data[0];
-    ChapterApply(t,"");clockMs+=1800;ChapterApply(t,"");assert(!requested);
-    scripted=nullptr;ChapterApply(t,"");clockMs+=550;ChapterApply(t,"");ChapterApply(t,"");assert(requested==1);
-    loadHud++;ChapterApply(t,"");clockMs+=550;ChapterApply(t,"");assert(requested==2);
+    auto chapter=[&](){
+        char body[80];sprintf_s(body,"\nload=%d\nchap=1\nchapseq=1\n",loadHud);
+        ChapterApply(t,body);
+    };
+    chapter();clockMs+=1800;chapter();assert(!requested);
+    scripted=nullptr;
+    for(const char* body:{
+        "\nload=1\nchap=1.5\nchapseq=5q\n", "\nload=1\nchap=1\nchapseq=+5\n",
+        "\nload=1\nchap=1\nchapseq=2147483648\n", "\nload=1\nchap=1\nchapseq=5",
+        "\nload=1\nchap=1\nchap=2\nchapseq=5\n", "\nload=1\nchap=1\nchapseq=5\nchapseq=6\n",
+        "\nload=1\nload=2\nchap=1\nchapseq=5\n", "\nload=1x\nchap=1\nchapseq=5\n",
+        "\nload=1\nchap=0\nchapseq=5\n", "\nload=1\nchap=14\nchapseq=5\n"
+    }){
+        ChapterApply(t,body);clockMs+=550;ChapterApply(t,body);
+        if(requested){puts("FAIL: malformed chapter consumed a valid title sequence");return 1;}
+    }
+    chapter();clockMs+=550;chapter();chapter();assert(requested==1);
+    loadHud++;chapter();clockMs+=550;chapter();assert(requested==2);
     ResolveGuestWorld(t);assert(!guestWorldMap[0]);
     *(BYTE**)(data[0]+0x1d4)=data[6];
     ResolveGuestWorld(t);assert(!strcmp(guestWorldMap,mission));
@@ -270,9 +313,14 @@ int main(){
     data[0][144]=8;TutorialActions(t,12,73);clockMs+=500;++g_syncGeneration;
     TutorialActions(t,12,73);
     check(data[0][144]==8,"reconnected tutorial reused the first observation");
-    ++loadHud;ChapterApply(t,"");clockMs+=600;++data[5][0x18];ChapterApply(t,"");
+    ++loadHud;chapter();clockMs+=600;++data[5][0x18];chapter();
     check(requested==2,"HUD replacement skipped visibility delay");
-    clockMs+=600;ChapterApply(t,"");check(requested==3,"stable replacement HUD did not receive title");
+    clockMs+=600;chapter();check(requested==3,"stable replacement HUD did not receive title");
+    ++loadHud;unreadableField=data[0]+0x3b4;
+    chapter();clockMs+=600;chapter();
+    check(requested==3,"chapter attempted despite an unreadable HUD reference");
+    unreadableField=nullptr;chapter();clockMs+=600;chapter();
+    check(requested==4,"chapter lost after recovery of HUD reference");
     char map[96]={};
     g_to=t;g_to.ngame=0;NoteTravel("open L01_A?listen");
     t.ngame=1;t.game[0]=data[2];
@@ -286,7 +334,81 @@ int main(){
     check(!KnownMapName(t,map,sizeof(map)),"recycled world inherited previous map");
     g_to=t;NoteTravel("open L03_C?listen");clockMs+=121000;t.game[0]=data[6];
     check(!KnownMapName(t,map,sizeof(map)),"expired command marked next world as pending map");
+    // One of four player slots may disappear from the object table for a
+    // single frame. A temporarily missing owner is not a new identity.
+    t.ngame=1;t.game[0]=data[2];t.npc=4;
+    t.pc[0]=data[0];t.pc[1]=data[1];t.pc[2]=data[6];t.pc[3]=data[7];
+    *(DWORD*)(data[0]+0x360)=0x20000;*(BYTE**)(data[0]+0x378)=data[9];
+    TickCamView(t);
+    check(targets[1]==data[9] && targets[6]==data[9] && targets[7]==data[9],
+          "four-player camera setup failed");
+    t.npc=3;missingObject=data[6];clockMs+=50;TickCamView(t);
+    missingObject=nullptr;*(DWORD*)(data[0]+0x360)=0;t.npc=4;clockMs+=50;TickCamView(t);
+    check(targets[1]==data[1] && targets[6]==data[6] && targets[7]==data[7],
+          "temporary controller gap lost camera restoration");
+    *(DWORD*)(data[0]+0x360)=0x20000;clockMs+=1000;TickCamView(t);
+    int calls=cameraCalls;missingObject=data[9];clockMs+=16;TickCamView(t);
+    missingObject=nullptr;clockMs+=16;TickCamView(t);
+    check(cameraCalls==calls,"transient camera gap unlocked and relocked the view");
+    *(BYTE**)(data[0]+0x378)=data[8];unreadableField=data[0]+0x378;
+    TickCamView(t);
+    check(cameraCalls==calls,"unreadable view target changed guest cameras");
+    calls=cameraCalls;unreadableField=data[0]+0x360;*(DWORD*)(data[0]+0x360)=0;
+    TickCamView(t);
+    check(cameraCalls==calls,"unreadable cinematic flag forced camera restoration");
+    g_camView=false;TickCamView(t);unreadableField=nullptr;
+    check(targets[1]==data[1] && targets[6]==data[6] && targets[7]==data[7],
+          "disabled scene camera did not restore owned views");
+    g_camView=true;*(DWORD*)(data[0]+0x360)=0;TickCamView(t);
+    scripted=data[0];data[1][128]=32;data[6][128]=64;data[7][128]=12;
+    TickProtect(t);assert(data[1][128]==36 && data[6][128]==68 && data[7][128]==12);
+    t.npc=1;scripted=nullptr;missingObject=data[1];unreadableField=data[6]+128;
+    TickProtect(t,false);clockMs+=100;missingObject=unreadableField=nullptr;
+    TickProtect(t,false);
+    check(data[1][128]==32 && data[6][128]==64 && data[7][128]==12,
+          "temporary unreadability leaked protection or removed a native bit");
+    t.npc=4;extraLocal=data[7];data[0][176]=data[7][176]=4;
+    data[1][176]=0;g_mirrorMatAnim=-1;TickMatAnim(t);
+    check(!data[1][176] && g_mirrorMatAnim==-1,"ambiguous local controllers wrote a Matinee lock");
+    extraLocal=nullptr;unreadableField=data[0]+176;TickMatAnim(t);
+    check(g_mirrorMatAnim==-1 && !data[1][176],"Matinee sync used an unreadable source flag");
+    data[1][176]=0;unreadableField=data[1]+176;TickMatAnim(t);
+    check(!data[1][176],"Matinee sync wrote an unreadable guest flag");
+    unreadableField=nullptr;TickMatAnim(t);
+    check(data[1][176]==4 && g_mirrorMatAnim==1,"unique local controller did not resume Matinee sync");
+    // At co-op exit the original presentation and input state should
+    // survive. A native lock, an external change or a new owner takes priority.
+    session(t,true);
+    data[0][144]=0;data[1][144]=5;data[6][144]=0;data[7][144]=5;
+    ++g_readyEpoch;TickAbilities(t);
+    check(data[1][144]==0 && data[7][144]==0,"host restrictions were not applied");
+    data[1][144]|=2;data[6][176]=0;++data[7][0x18];
+    session(t,false);
+    check(data[1][144]==7 && !data[6][144] && !data[7][144],
+          "exit leaked a host input lock or changed a native/replacement pawn");
+    check(!data[1][176] && !data[6][176] && data[7][176]==4,
+          "exit leaked Matinee state or overwrote a native flag");
+    t.ngame=0;t.npc=1;session(t,true);data[0][144]=7;
+    TutorialActions(t,30,0);clockMs+=500;TutorialActions(t,30,0);assert(!data[0][144]);
+    unreadableField=data[0]+144;session(t,false);unreadableField=nullptr;
+    clockMs+=100;session(t,false);
+    check(data[0][144]==7,"local guest kept a tutorial lock after leaving");
+    session(t,true);data[0][144]=7;
+    TutorialActions(t,31,0);clockMs+=500;TutorialActions(t,31,0);
+    data[0][144]=3;session(t,false);
+    check(data[0][144]==7,"exit discarded unrelated input state");
+    session(t,true);TutorialActions(t,32,0);clockMs+=500;TutorialActions(t,32,0);
+    check(data[0][144]==0,"new guest session did not acquire the temporary lock");
+    unreadableField=data[0]+144;session(t,false);clockMs+=50;session(t,true);
+    unreadableField=nullptr;clockMs+=50;session(t,true);
+    check(data[0][144]==7,"rapid rejoin abandoned pending control restoration");
+    session(t,false);session(t,true);
+    data[0][144]=7;TutorialActions(t,33,0);clockMs+=500;
+    unreadableField=data[0]+144;TutorialActions(t,33,0);unreadableField=nullptr;
+    check(data[0][144]==7,"guest control correction wrote an unreadable field");
+    session(t,false);
     if(failures)return 1;
+    puts("PASS: transient view and protection gaps, four-player roster, ambiguous local controllers");
     puts("PASS: ammo host/guest, no repeats, stale, downed, cinematic, distant");
     puts("PASS: weapon/transform permissions, revive and HUD replacement");
     puts("PASS: mixed FrontEnd and campaign worlds, controller swap, failed RPC, camera unlock retry, bounded guest protection");
@@ -410,6 +532,29 @@ int main(){
     check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"duplicate helper controller accepted");
     slots[1].pc=buf[1];slots[1].state=9;
     check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"malformed helper entry accepted");
+    g_to.npc=4;g_to.pc[2]=buf[7];g_to.pc[3]=buf[8];
+    *(BYTE**)(buf[7]+0x1d0)=buf[9];*(BYTE**)(buf[8]+0x1d0)=buf[10];
+    for(auto p:{buf[3],buf[4],buf[9],buf[10]}) {
+        p[8]=0;p[9]=1;*(float*)(p+0x84c)=300;*(float*)(p+0x850)=10;
+    }
+    TickDowned(g_to);clockMs+=4900;
+    g_to.npc=3;TickDowned(g_to);clockMs+=200;TickDowned(g_to);
+    check(!g_allDown,"shrinking roster inherited earlier bleed-out deadline");
+    clockMs+=4700;++buf[1][0x18];TickDowned(g_to);
+    clockMs+=200;TickDowned(g_to);
+    check(!g_allDown,"new controller inherited earlier bleed-out deadline");
+    clockMs+=3000;g_to.pc[1]=buf[7];g_to.pc[2]=buf[1];TickDowned(g_to);
+    clockMs+=2000;TickDowned(g_to);
+    check(g_allDown,"reordered roster cancelled a continuous bleed-out");
+    buf[3][9]=0;TickDowned(g_to);assert(!g_allDown);
+    unreadable=buf[3]+0x84c;TickDowned(g_to,false);
+    unreadable=nullptr;clockMs+=100;TickDowned(g_to,false);
+    check(*(float*)(buf[3]+0x84c)==300 && *(float*)(buf[3]+0x850)==10,
+          "unreadable bleed-out fields lost their original values");
+    g_to.npc=2;g_to.pc[1]=buf[1];*(BYTE**)(buf[1]+0x1d0)=buf[3];buf[3][9]=1;
+    TickDowned(g_to);clockMs+=5100;TickDowned(g_to);
+    check(!g_allDown && *(float*)(buf[3]+0x84c)==300,
+          "two controllers sharing one downed pawn triggered party defeat");
     if(failures)return 1;
     puts("PASS: game identity, death ownership, respawn timer, load/solo gates and downed cleanup");
 }

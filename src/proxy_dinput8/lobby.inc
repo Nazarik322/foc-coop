@@ -36,7 +36,7 @@ static void LobbyStopRelays() {   // the join relay of an earlier try kept port 
     for (int i = 0; i < 30; i++) { Sleep(100); ReadRelayStatus(); if (!strncmp(g_relayState, "stopped", 7) || !g_relayState[0]) break; }
     // the old status must not be read as the new lobby (a test took a lobby id from the previous session)
     wchar_t dir[MAX_PATH]; RelayDir(dir); wchar_t st[MAX_PATH]; _snwprintf_s(st, _TRUNCATE, L"%s\\relay.status", dir); DeleteFileW(st);
-    g_relayState[0] = 0; g_relayLobby = 0;
+    RelayView{}.publish();
 }
 static DWORD WINAPI LobbyCreateThread(LPVOID) {
     LobbyStopRelays();

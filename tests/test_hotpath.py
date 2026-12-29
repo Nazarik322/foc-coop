@@ -20,18 +20,20 @@ code=r"""
 #undef assert
 #define assert(x) do {if(!(x)){printf("failed %s line %d\n",#x,__LINE__);return 2;}} while(0)
 static int probes,candidates;
+static const void* guardedField;
 static DWORD clockMs=10000;
 #define GetTickCount() clockMs
 static bool ObjNameStr(BYTE*,char*,size_t,unsigned* = nullptr);
 static void Log(const char*,...){}
-"""+func(cpp,"static bool Rd(").replace("if (!p)", "++probes; if (!p)")+r"""
+"""+func(cpp,"static bool Rd(").replace("if (!p)", "++probes; if (!p || p==guardedField)")+r"""
 struct TArr { void** Data; int Num,Max; };
 static TArr names,objects;
 static TArr* GObj(){return &objects;}
 static BYTE* g_classObjById[8192];
 static int objectReads;
 static bool live;
-static bool IsObjFast(const void* p){++objectReads;return live && p;}
+static const void* missing;
+static bool IsObjFast(const void* p){++objectReads;return live && p && p!=missing;}
 static BYTE g_kindById[8192];
 static int g_classNameById[8192];
 static int NameIdxOf(const BYTE* obj){return *(const unsigned*)(obj+4)>>14;}
@@ -43,8 +45,8 @@ func(cpp,'static bool NameCandidate(').replace("__try {","++candidates; __try {"
 """+tick[tick.index("enum : BYTE"):tick.index("static TickObjs g_to")]+tick[tick.index("static BYTE ClassKind"):tick.index("static bool InList")]+r"""
 static void MapName(const TickObjs&,char* s,size_t n){strcpy_s(s,n,"L01");}
 """+func(mirror,'static void TickAllPlayers(')+r"""
-static BYTE store[108221][144], strings[12][112],actors[8][1200];
-static void* obj[108221], *entries[12];
+static BYTE store[108221][144], strings[13][112],actors[8][1200];
+static void* obj[108221], *entries[13];
 static bool g_cineHide=true,loadBlocked;
 static bool StoryLoadBlocked(){return loadBlocked;}
 static bool StoryMapNow(const TickObjs&){return true;}
@@ -58,9 +60,9 @@ int main(){
     assert(blocked && !ProbeObject(blocked) && !ProbeObject((BYTE*)0xfffffffc));
     assert(!objectReads && !ProbeObject(store[0]) && objectReads==1);
     VirtualFree(blocked,0,MEM_RELEASE);
-    const char* labels[]={"Other","HiddenGame","BoolProperty","HiddenGameExtra","Texture2D","Class","SeqVar_Player","Missing","bAllPlayers","TnPlayerPawn","SkeletalMeshComponent","StaticMeshComponent"};
-    for(int j=0;j<12;++j){entries[j]=strings[j];strcpy_s((char*)strings[j]+8,104,labels[j]);}
-    names={entries,12,12};objects={obj,108221,108221};
+    const char* labels[]={"Other","HiddenGame","BoolProperty","HiddenGameExtra","Texture2D","Class","SeqVar_Player","Missing","bAllPlayers","TnPlayerPawn","SkeletalMeshComponent","StaticMeshComponent","bNeedsReattach"};
+    for(int j=0;j<13;++j){entries[j]=strings[j];strcpy_s((char*)strings[j]+8,104,labels[j]);}
+    names={entries,13,13};objects={obj,108221,108221};
     for(int i=0;i<108221;i++){
         BYTE* o=store[i];obj[i]=o;
         *(unsigned*)(o+0x14)=(i%5==0)?5:6;
@@ -120,6 +122,7 @@ int main(){
     check(!transitioned.npawn,"stale class collected before replacement was seen");
     check(g_kindById[902]==K_NONE && !g_classObjById[902],"missing name retained stale class");
     set(108217,3,10,0);set(108218,3,11,0);
+    set(22,5,12,0x120);
     *(unsigned*)(store[108217]+0x84)=908;
     *(unsigned*)(store[108218]+0x84)=909;
     RegisterClassObj(store[108217]);RegisterClassObj(store[108218]);
@@ -148,6 +151,22 @@ int main(){
     check(!*visible,"hid a remote mesh before load release");
     loadBlocked=false;clockMs+=250;TickCineHide(tick);TickCineHide(tick,true);
     check(!*visible,"did not restore the original remote mesh");
+    clockMs+=250;TickCineHide(tick);assert(*visible==4);
+    missing=actors[4];TickCineHide(tick,true);missing=nullptr;
+    clockMs+=250;TickCineHide(tick,true);
+    check(!*visible,"temporary mesh lookup failure lost visibility cleanup");
+    *visible=0;clockMs+=250;TickCineHide(tick);assert(*visible==4);
+    missing=actors[3];TickCineHide(tick,true);missing=nullptr;
+    ++actors[3][0x18];clockMs+=250;TickCineHide(tick,true);
+    check(*visible==4,"deferred cleanup modified a replacement owner");
+    int fields[]={0x3c,0x11c,0x120};
+    for(int offset:fields) {
+        *visible=0;clockMs+=250;TickCineHide(tick);assert(*visible==4);
+        guardedField=actors[4]+offset;TickCineHide(tick,true);
+        check(*visible==4,"mesh cleanup proceeded with an unreadable field");
+        guardedField=nullptr;clockMs+=250;TickCineHide(tick,true);
+        check(!*visible,"mesh cleanup was not retried on readable fields");
+    }
     printf("MEASURE: class/property cache, missed checks %d\n",failures);
     if(failures) return 1;
     return peak<128?0:1;

@@ -164,8 +164,8 @@ static void ChapterApply(const TickObjs& t, const char* body) {
         if(pc) {visibleAt=0;return;}
         pc=t.pc[i];
     }
-    BYTE* hud=pc ? *(BYTE**)(pc+0x3b4) : nullptr;
-    if(StoryLoadBlocked() || !IsObjFast(hud) || !IsObjFast(PawnOf(pc)) || MoviePlaying() || SceneScripted(pc)) {
+    BYTE* hud=pc && Rd(pc+0x3b4,4) ? *(BYTE**)(pc+0x3b4) : nullptr;
+    if(StoryLoadBlocked() || !ProbeObject(hud) || !IsObjFast(PawnOf(pc)) || MoviePlaying() || SceneScripted(pc)) {
         visibleAt=0; return;
     }
     DWORD now=GetTickCount();
@@ -232,14 +232,19 @@ static void HudScanCommand() {
 // Recipe B: GFxMoviePlayer invoke 0x452ed0, thiscall, ecx = HudMovie (hud +0x458), pushes (ASValue* result, FString*
 // method, TArray<ASValue>* args), ret 0xc. ASValue is 0x18 bytes: type u8 +0 (2 = number), float +8, FString +0xc.
 static bool ShowChapterHud(const TickObjs& t, float number, int mode /*0 auto, 1 A, 2 B*/) {
-    BYTE* pc = nullptr; for (int a = 0; a < t.npc; a++) if (IsLocalPC(t.pc[a])) pc = t.pc[a];
-    if (!pc) { Log("chapter: no local controller"); return false; }
+    BYTE* pc = nullptr;
+    for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) {
+        if(pc) return false;
+        pc=t.pc[a];
+    }
+    if (!pc || !Rd(pc+0x3b4,4)) { Log("chapter: no local controller"); return false; }
     BYTE* hud = *(BYTE**)(pc + 0x3b4);
-    if (!IsObjFast(hud)) { Log("chapter: myHUD not ready"); return false; }
+    if (!ProbeObject(hud)) { Log("chapter: myHUD not ready"); return false; }
     char cn[80] = "?"; ClassNameOf(hud, cn, sizeof(cn));
+    if(strcmp(cn,"TnHUD") || !Rd(hud+0x458,4) || !Rd(hud+0x5e,1)) return false;
     BYTE* movie = *(BYTE**)(hud + 0x458);
     int role = *(hud + 0x5e);
-    if (strcmp(cn, "TnHUD") || !IsObjFast(movie)) { Log("chapter: HUD %s movie %p not ready (role %d)", cn, movie, role); return false; }
+    if (!ProbeObject(movie)) { Log("chapter: HUD movie not ready (role %d)", role); return false; }
     BYTE* base = (BYTE*)GetModuleHandleW(nullptr);
     bool useB = mode == 2;
     if (mode == 0 && role <= 1) useB = true;   // sim proxy: recipe A's gate would return early
@@ -250,7 +255,7 @@ static bool ShowChapterHud(const TickObjs& t, float number, int mode /*0 auto, 1
         __except (EXCEPTION_EXECUTE_HANDLER) { Log("chapter: NotifyChapterChanged raised %08lx", GetExceptionCode()); ok = false; }
         Log("chapter: path A NotifyChapterChanged(%.1f) on %p role %d %s", number, hud, role, ok ? "ok" : "failed");
     } else {
-        if (!*(DWORD*)(movie + 0x30) || !*(DWORD*)(base + (0x1a0f728 - 0x400000))) { Log("chapter: path B preconditions not met"); return false; }
+        if (!Rd(movie+0x30,4) || !*(DWORD*)(movie + 0x30) || !*(DWORD*)(base + (0x1a0f728 - 0x400000))) { Log("chapter: path B preconditions not met"); return false; }
         static wchar_t method[] = L"_global.NotifyChapterChanged";
         static BYTE asv[0x18]; static DWORD result[8], fstr[3], arr[3];
         memset(asv, 0, sizeof(asv)); memset(result, 0, sizeof(result));
