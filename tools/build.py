@@ -27,13 +27,26 @@ def check_build_paths(data, name):
 
 
 def compiler_environment(vc):
-    raw = subprocess.check_output(f'call "{vc}" >nul && set', shell=True, text=True)
+    # cmd can emit "Path" on a hosted runner and "PATH" on a developer PC.
+    # Keep one Windows key and preserve non-ASCII SDK and user directories.
+    raw = subprocess.check_output(f'cmd.exe /d /u /c call "{vc}" >nul && set', encoding="utf-16le")
     env = dict(os.environ)
     for line in raw.splitlines():
         key, sep, value = line.partition("=")
         if sep and key:
-            env[key] = value
+            env[key.upper()] = value
     return env
+
+
+def compiler_tool(name, env):
+    if name == "rc.exe" and env.get("WINDOWSSDKVERBINPATH"):
+        compiler = Path(env["WINDOWSSDKVERBINPATH"]) / "x86" / name
+        if compiler.is_file():
+            return compiler
+    program = shutil.which(name, path=env["PATH"])
+    if not program:
+        raise RuntimeError(f"Missing build tool {name}. Check Visual Studio x86 tools and Windows SDK.")
+    return Path(program)
 
 
 def native(mock=False):
@@ -44,9 +57,7 @@ def native(mock=False):
         directory.mkdir(parents=True, exist_ok=True)
 
     def run(folder, *cmd):
-        program = shutil.which(cmd[0], path=env["PATH"])
-        if not program:
-            raise RuntimeError(f"Missing build tool {cmd[0]}")
+        program = compiler_tool(cmd[0], env)
         subprocess.run([program, *cmd[1:]], cwd=folder, env=env, check=True, timeout=240)
 
     def metadata(folder, kind):
