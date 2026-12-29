@@ -483,7 +483,8 @@ static DWORD WINAPI CmdThread(LPVOID) {
         // command file for scripted tests: left in place until the game window exists (it came ~60 s after the main
         // menu logic once, and commands sent in between were dropped, 2026-10-21)
         if (c.empty() && g_gameWnd && IsWindow(g_gameWnd)) {
-            FILE* f = _wfopen(cmdFile, L"rb");
+            FILE* f = nullptr;
+            _wfopen_s(&f, cmdFile, L"rb");
             if (f) { char b[512] = {0}; size_t n = fread(b, 1, sizeof(b) - 1, f); fclose(f); DeleteFileW(cmdFile); while (n && (b[n - 1] == '\r' || b[n - 1] == '\n' || b[n - 1] == ' ')) b[--n] = 0; c = b; }
         }
         if (!c.empty() && HandleLocalCommand(c)) continue;
@@ -694,17 +695,17 @@ static void RunSessionCommand(const char* url, const char* openCmd) {
     else RelaunchWithUrl(url);
 }
 
-// ---------------------------------------------------------------- Steam relay (FoCRelay.exe in Binaries\foc_relay_109)
+// ---------------------------------------------------------------- Steam relay (FoCRelay.exe in Binaries\foc_coop)
 // Friends join through Steam (AppID 213120) without IPs: the host runs `FoCRelay host <gamePort>`, the guest runs
 // `FoCRelay join <lobby|auto> 7790` and its game connects to 127.0.0.1:7790. The relay's own steam_api.dll lives in
-// foc_relay_109 so it never replaces the game's Steam_api.dll.
+// foc_coop so it never replaces the game's Steam_api.dll.
 // the guest relay's local port: 7790; test copies on one PC (instance B, C, D) get 7791.. so four copies do not collide
 static int RelayLocalPort() { char c = g_suffix[0]; return 7790 + ((c >= 'A' && c <= 'J') ? c - 'A' : (c >= 'a' && c <= 'j') ? c - 'a' : 0); }
 static bool g_useSteam = true;            // Host page checkbox
 static char g_joinLobby[32] = ""; static char g_joinPw[32] = "";         // Join page: lobby id, empty = first friend who hosts
 static char g_relayState[160] = "";
 static unsigned long long g_relayLobby = 0; static int g_relayPeers = 0; static char g_relayRole[16] = "";
-static void RelayDir(wchar_t* out) { GetModuleFileNameW(nullptr, out, MAX_PATH); wchar_t* sl = wcsrchr(out, L'\\'); if (sl) wcscpy_s(sl, 32, L"\\foc_relay_109"); }
+static void RelayDir(wchar_t* out) { GetModuleFileNameW(nullptr, out, MAX_PATH); wchar_t* sl = wcsrchr(out, L'\\'); if (sl) wcscpy_s(sl, 32, L"\\foc_coop"); }
 static HANDLE g_storyRelayProc = nullptr;
 static bool StoryRelayLive() { return g_storyRelayProc && WaitForSingleObject(g_storyRelayProc, 0) == WAIT_TIMEOUT; }
 static int ExpectedStoryGuests() {
@@ -722,7 +723,7 @@ static bool StartRelay(const char* args) {
     wchar_t cmd[MAX_PATH + 160]; _snwprintf_s(cmd, _TRUNCATE, L"\"%s\\FoCRelay.exe\" %s", dir, wa);
     STARTUPINFOW si = {sizeof(si)}; PROCESS_INFORMATION pi = {};
     if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, dir, &si, &pi)) {
-        Log("relay: cannot start %ls (%lu)", cmd, GetLastError()); strcpy_s(g_relayState, "FoCRelay.exe not found in Binaries\\foc_relay_109"); return false;
+        Log("relay: cannot start %ls (%lu)", cmd, GetLastError()); strcpy_s(g_relayState, "FoCRelay.exe not found in Binaries\\foc_coop"); return false;
     }
     CloseHandle(pi.hThread);
     if (story) { HANDLE old = (HANDLE)InterlockedExchangePointer((void**)&g_storyRelayProc, pi.hProcess); if (old) CloseHandle(old); }

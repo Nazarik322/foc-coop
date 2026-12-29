@@ -658,14 +658,36 @@ static BYTE* GuestLoadController(const TickObjs& t,const char* map) {
     }
     return pc;
 }
+// Pointers and names can both be reused across a same-map restart. Callers
+// validate the live object before reading its header. A saved pointer alone
+// is never evidence that a world, controller or script still owns a slot.
+struct StoryObject {
+    BYTE* object;
+    unsigned name,cls,index;
+    static StoryObject capture(BYTE* p) {
+        return {p,*(unsigned*)(p+4),*(unsigned*)(p+0x14)&0x1fff,*(unsigned*)(p+0x18)&0x3ffff};
+    }
+    bool matches(BYTE* p) const {
+        return p && p==object && name==*(unsigned*)(p+4) &&
+            cls==(*(unsigned*)(p+0x14)&0x1fff) && index==(*(unsigned*)(p+0x18)&0x3ffff);
+    }
+};
+static BYTE* StoryGame(const TickObjs& t,const StoryObject& previous) {
+    BYTE* first=nullptr;
+    for(int i=0;i<t.ngame;++i) {
+        BYTE* p=t.game[i];
+        if(!IsObjFast(p)) continue;
+        if(previous.matches(p)) return p;
+        if(!first) first=p;
+    }
+    return first;
+}
 struct GuestLoadOwner {
-    BYTE* pc;
-    unsigned name;
+    StoryObject pc;
     int pid;
     char map[96];
     bool matches(BYTE* current,const char* level) const {
-        return current && current==pc && name==*(unsigned*)(current+4) &&
-            pid==PriPlayerId(current) && !_stricmp(level,map);
+        return pc.matches(current) && pid==PriPlayerId(current) && !_stricmp(level,map);
     }
 };
 static GuestLoadOwner guestLoadOwner;
@@ -684,7 +706,7 @@ static void SendReady(const TickObjs& t, const char* map, int epoch) {
     if(!guestLoadOwner.matches(pc,map)) g_guestLoadedAt=0;
     if(!pc || GetTickCount()-last<250) return;
     int pid=PriPlayerId(pc);
-    guestLoadOwner.pc=pc; guestLoadOwner.name=*(unsigned*)(pc+4);
+    guestLoadOwner.pc=StoryObject::capture(pc);
     guestLoadOwner.pid=pid; strcpy_s(guestLoadOwner.map,map);
     if(pid<0) {
         // A campaign controller may wait for its PlayerID until after the
@@ -771,25 +793,36 @@ static void QueueCommand(const char* cmd);
 // Own only the pauses installed here. Drop bookkeeping for unloaded worlds
 // without touching their memory. A respawn can replace the host's PRI.
 static void LoadPause(const TickObjs& t, BYTE* pri, bool hold) {
-    struct Owned { BYTE* world; BYTE* by; };
+    struct Owned { StoryObject world,by; };
     static Owned owned[16];
-    Owned keep[16]={};
-    int used=0;
-    for (int i=0;i<t.nworld && used<16;++i) {
-        BYTE* world=t.world[i];
-        if (!IsObjFast(world)) continue;
-        BYTE** field=(BYTE**)(world+0x394);
-        bool ours=false;
-        for (const auto& saved:owned)
-            if (saved.world==world && saved.by && saved.by==*field) { ours=true; break; }
-        if (!hold) {
-            if (ours) *field=nullptr;
-            continue;
+    // TickCollect has a bounded world list. A missing entry need not mean
+    // the object was destroyed. Revalidate the identity before any write.
+    for (auto& saved:owned) {
+        BYTE* world=saved.world.object;
+        if(!world) continue;
+        if(!IsObjFast(world) || !saved.world.matches(world) ||
+           (IsObjFast(saved.by.object) && !saved.by.matches(saved.by.object))) {
+            saved={}; continue;
         }
-        if (pri && (!*field || ours)) { *field=pri; ours=true; }
-        if (ours) keep[used++]={world,*field};
+        BYTE** field=(BYTE**)(world+0x394);
+        if(*field!=saved.by.object) {saved={};continue;}
+        if(!hold) { *field=nullptr; saved={}; continue; }
+        if(pri && pri!=saved.by.object) for(int i=0;i<t.nworld;++i) if(t.world[i]==world) {
+            *field=pri; saved.by=StoryObject::capture(pri); break;
+        }
     }
-    memcpy(owned,keep,sizeof(owned));
+    if(!hold || !pri) return;
+    for (int i=0;i<t.nworld;++i) {
+        BYTE* world=t.world[i];
+        if(!IsObjFast(world)) continue;
+        BYTE** field=(BYTE**)(world+0x394);
+        if(*field) continue;  // already held by us, the player or the game
+        for(auto& saved:owned) if(!saved.world.object) {
+            saved={StoryObject::capture(world),StoryObject::capture(pri)};
+            *field=pri;
+            break;
+        }
+    }
 }
 // Restart Checkpoint may keep both GameInfo and the map name. Require
 // the local pawn to have actually disappeared and the whole roster to have
@@ -827,7 +860,7 @@ struct PartyRespawn {
     }
 };
 static void TickWaitGuest(const TickObjs& t) {
-    static BYTE* gameSeen=nullptr;
+    static StoryObject gameSeen;
     static PartyRespawn respawn={};
     static DWORD since=0, readySince=0;
     static bool active=false, aborted=false;
@@ -840,7 +873,7 @@ static void TickWaitGuest(const TickObjs& t) {
     int launch=StoryLaunchGuestCount();
     if (!story || g_lobbyGuest || (!active && launch<=0)) {
         if (active) LoadPause(t,nullptr,false);
-        g_waitingGuest=0; gameSeen=nullptr; active=false; aborted=false; respawn={};
+        g_waitingGuest=0; gameSeen={}; active=false; aborted=false; respawn={};
         if (!g_loadFailed) {g_loadReady=0; g_loadExpected=0;}
         return;
     }
@@ -849,14 +882,15 @@ static void TickWaitGuest(const TickObjs& t) {
     // UWorld order changes during streaming, even after a successful release.
     // Keep an existing GameInfo while present. A real replacement requires new
     // reports, but must never extend the original deadline or shrink quorum.
-    BYTE* game=t.ngame && t.nuworld ? t.game[0] : nullptr;
-    if (gameSeen && game) for(int i=1;i<t.ngame;++i) if(t.game[i]==gameSeen) game=gameSeen;
-    bool checkpoint=!active && game && game==gameSeen && respawn.observe(t,launch,now);
-    if (game && (checkpoint || game!=gameSeen || _stricmp(map,previousMap))) {
+    BYTE* game=t.nuworld ? StoryGame(t,gameSeen) : nullptr;
+    bool sameGame=gameSeen.matches(game);
+    bool sameMap=!_stricmp(map,previousMap);
+    bool checkpoint=!active && sameMap && sameGame && respawn.observe(t,launch,now);
+    if (game && (checkpoint || !sameGame || !sameMap)) {
+        bool replaced=sameMap && gameSeen.object && !sameGame;
         respawn={};
-        if(checkpoint) Log("waitguest: full party respawn, renewing checkpoint barrier");
         if (!active) { since=now; required=launch; }
-        gameSeen=game; strcpy_s(previousMap,map); active=true;
+        gameSeen=StoryObject::capture(game); strcpy_s(previousMap,map); active=true;
         readySince=0; previousCount=0; previousReady=previousExpected=-1;
         g_loadFailed=0; g_releaseEpoch=0;
         ClearDeathTimers(); g_allDown=false; g_scriptDownAt=0;
@@ -864,6 +898,8 @@ static void TickWaitGuest(const TickObjs& t) {
         EnterCriticalSection(&g_syncCs);
         memset(g_ready,0,sizeof(g_ready));
         LeaveCriticalSection(&g_syncCs);
+        if(checkpoint) Log("waitguest: full party respawn, renewing checkpoint barrier load=%d map=%s",g_readyEpoch,map);
+        if(replaced) Log("waitguest: game replaced load=%d map=%s",g_readyEpoch,map);
         Log("waitguest: %s load=%d waiting for %d guests (max %d s)",map,g_readyEpoch,required,g_waitGuestSec);
     }
     if (!active || aborted) return;
@@ -879,7 +915,7 @@ static void TickWaitGuest(const TickObjs& t) {
     EnterCriticalSection(&g_syncCs); memcpy(reports,g_ready,sizeof(reports)); LeaveCriticalSection(&g_syncCs);
     int ids[8]={}, count=0, confirmed=0, missing=0;
     int live=ExpectedStoryGuests();
-    bool complete=localCount==1 && canPause && game && game==gameSeen && !_stricmp(map,previousMap) && live==required;
+    bool complete=localCount==1 && canPause && gameSeen.matches(game) && !_stricmp(map,previousMap) && live==required;
     const int hostId=host ? PriPlayerId(host) : -1;
     bool guestPawns=true;
     for (int& id:g_loadMissingIds) id=-1;
@@ -1182,6 +1218,14 @@ struct ProgressStamp {
     bool guest;
 };
 static ProgressStamp progressStamp;
+
+// Zero means the event has no fresh snapshot for this role and load.
+// In particular, TickTraceAll can run before TickSync on a restart frame.
+static int ProgressSequence(bool guest) {
+    const ProgressStamp& p=progressStamp;
+    return p.guest==guest && p.epoch>0 && p.epoch==(guest?g_guestLoadedEpoch:g_readyEpoch) &&
+           p.connection==g_syncGeneration && p.sequence>0 && GetTickCount()-p.at<2000 ? p.sequence : 0;
+}
 
 struct ReceivedSnapshot {
     LONG generation;

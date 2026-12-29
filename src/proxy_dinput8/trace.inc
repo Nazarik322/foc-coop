@@ -181,7 +181,7 @@ static void AuditEquipment(const TickObjs& t) {
         if(weapon) ClassNameOf(weapon,cls,sizeof(cls));
         if(strspn(cls,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")!=strlen(cls)) cls[0]=0;
         Log("activity: equipment role=%s index=%d epoch=%d seq=%d local=%d pawn=%d weapon=%s actions=%d scene=%d",
-            t.ngame?"host":"guest",i,t.ngame?g_readyEpoch:g_guestLoadedEpoch,progressStamp.sequence,
+            t.ngame?"host":"guest",i,t.ngame?g_readyEpoch:g_guestLoadedEpoch,ProgressSequence(!t.ngame),
             (int)IsLocalPC(pc),(int)!!pawn,!hasField?"unknown":!weapon?"none":cls[0]?cls:"unknown",permissions,(int)SceneScripted(pc));
         old={pc,pawn,weapon,permissions};
     }
@@ -197,7 +197,7 @@ struct FuseFields {
         BYTE* item=*(BYTE**)(inv+first);
         for(int count=0;item && count<64;++count) {
             char cls[96]={};
-            if(!ProbeObject(item) || !ClassNameOf(item,cls,sizeof(cls))) return -1;
+            if(!ProbeObject(item) || !ClassNameOf(item,cls,sizeof(cls)) || !cls[0]) return -1;
             if(!strcmp(cls,"TnWeaponFuse")) return 1;
             if(!Rd(item+next,4)) return -1;
             item=*(BYTE**)(item+next);
@@ -210,9 +210,12 @@ static void AuditFuse(const TickObjs& t,bool preview,DWORD now) {
     static FuseFields fields;
     static DWORD retry,last,sample;
     static BYTE* previousPawn[16];
-    static int previous[16],epoch=-1;
+    static int previous[16],epoch=-1,previousRole=-1;
+    static LONG connection=-1;
     int load=preview?0:t.ngame?g_readyEpoch:g_guestLoadedEpoch;
-    if(epoch==load && now-sample<200) return;
+    const int role=preview?0:t.ngame?1:2;
+    const bool changed=epoch!=load || previousRole!=role || connection!=g_syncGeneration;
+    if(!changed && now-sample<200) return;
     sample=now;
     // Spread property discovery across ticks and retry only missing metadata.
     static unsigned cursor;
@@ -224,8 +227,8 @@ static void AuditFuse(const TickObjs& t,bool preview,DWORD now) {
         case 2: if(!fields.next) fields.next=InventoryObjectField("Inventory","Inventory"); break;
         }
     }
-    bool full=epoch!=load || now-last>=5000;
-    if(full) {epoch=load;last=now;}
+    bool full=changed || now-last>=5000;
+    if(full) {epoch=load;last=now;previousRole=role;connection=g_syncGeneration;}
     for(int i=0;i<t.npc && i<16;++i) {
         BYTE* pc=t.pc[i];
         if(!IsObjFast(pc)) continue;
@@ -235,14 +238,14 @@ static void AuditFuse(const TickObjs& t,bool preview,DWORD now) {
         previousPawn[i]=pawn;
         previous[i]=carried;
         Log("activity: fuse mode=%s epoch=%d seq=%d index=%d local=%d pawn=%d carried=%d fields=%d",
-            preview?"solo":t.ngame?"host":"guest",load,preview?0:progressStamp.sequence,
+            preview?"solo":t.ngame?"host":"guest",load,preview?0:ProgressSequence(!t.ngame),
             i,(int)IsLocalPC(pc),(int)!!pawn,carried,(int)(fields.manager && fields.first && fields.next));
     }
 }
 
 // The two L01 packages reuse the same GiveInventory and DestroyInventoryWeapons
 // labels. Record the upstream nodes as well, including on the first scan.
-static void AuditFuseOp(BYTE* op,bool preview,bool baseline,int count) {
+static void AuditFuseOp(BYTE* op,bool preview,bool baseline,int count,unsigned watch) {
     static const struct { unsigned number; const char* name; } watched[]={
         {3285,"SeqAct_GiveInventory"},{6928,"SeqAct_DestroyInventoryWeapons"},
         {11300,"SeqEvent_PlayerSpawned"},{7412,"SeqAct_Gate"},
@@ -254,36 +257,55 @@ static void AuditFuseOp(BYTE* op,bool preview,bool baseline,int count) {
         if(number!=node.number+1) continue;
         char name[96]={};
         if(!ObjNameStr(op,name,sizeof(name)) || strcmp(name,node.name)) continue;
-        Log("activity: fuse_op mode=%s epoch=%d seq=%d baseline=%d op=%s_%u count=%d",
-            preview?"solo":"host",preview?0:g_readyEpoch,preview?0:progressStamp.sequence,
-            (int)baseline,name,node.number,count);
+        Log("activity: fuse_op mode=%s epoch=%d seq=%d baseline=%d op=%s_%u count=%d watch=%u",
+            preview?"solo":"host",preview?0:g_readyEpoch,preview?0:ProgressSequence(false),
+            (int)baseline,name,node.number,count,watch);
         break;
     }
 }
 
+// Address reuse is common during streaming. Compare the packed name, class
+// and GObjects index before interpreting a change in ActivateCount. The watch
+// number is a process-local label, never an identity shared between PCs.
+struct WatchedOp {
+    StoryObject op;
+    unsigned watch;
+    int count;
+    bool current() const {
+        return IsObjFast(op.object) && op.matches(op.object) && TraceIsSeqOp(op.object);
+    }
+};
 static void TickKismetLog(const TickObjs& t,bool preview=false) {
-    static BYTE* ops[12000]; static int cnt[12000]; static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
+    static WatchedOp ops[12000];
+    static unsigned watch;
+    static int nops = 0; static int scanPos = 0; static char lastMap[96] = "";
     static DWORD lastCheck = 0;
-    // 2026-10-25 real test: the host hitched 74-85 ms (slow: TickTraceAll, 33 times) - every op found was compared with
-    // all collected ops (up to 12000) one by one; a hash set now
-    static std::unordered_set<BYTE*> have;
+    // Keep lookup constant-time even on maps with thousands of sequence ops.
+    static std::unordered_map<BYTE*,int> have;
     char map[96]; MapName(t, map, sizeof(map));
     bool fuseAudit=g_ptrace && !_stricmp(map,"L01_TheExodus_BASE_m");
     if(fuseAudit) AuditFuse(t,preview,GetTickCount());
     if (t.ngame < 1) return;
-    static BYTE* game=nullptr;
+    static StoryObject seen;
+    BYTE* game=StoryGame(t,seen);
+    if(!game) return;
     static bool solo;
     static int storyLoad=-1;
     static int boxes,hiddenBoxes,fuses;
-    static int lastBoxes=-1,lastHidden=-1,lastFuses=-1;
-    if (game!=t.game[0] || solo!=preview || (!preview && storyLoad!=g_readyEpoch)) {
-        lastBoxes=lastHidden=lastFuses=-1;
+    static int lastBoxes=-1,lastHidden=-1,lastFuses=-1,lastLimit=-1;
+    if (!seen.matches(game) || solo!=preview || (!preview && storyLoad!=g_readyEpoch)) {
         storyLoad=g_readyEpoch;
         if(!preview) {g_chapSeq=g_chapNum=0;g_scriptDownAt=0;}
-        solo=preview; game=t.game[0]; lastMap[0]=0; nops=scanPos=ncrates=0; have.clear();
+        solo=preview; seen=StoryObject::capture(game); lastMap[0]=0; nops=scanPos=ncrates=0; have.clear();
     }
     TArr* go = GObj();
-    if (strcmp(map, lastMap)) { if(preview) previewEvents={}; else storyActivity={}; strncpy_s(lastMap, map, _TRUNCATE); nops = 0; scanPos = 0; have.clear(); Log("kismet: new map %s, collecting ops", map); }
+    if (strcmp(map, lastMap)) {
+        if(preview) previewEvents={}; else storyActivity={};
+        strncpy_s(lastMap, map, _TRUNCATE);
+        nops=scanPos=0; have.clear();
+        lastBoxes=lastHidden=lastFuses=lastLimit=-1;
+        Log("kismet: new map %s, collecting ops", map);
+    }
     static int load=-1;
     static BYTE* crateWorld;
     if(load!=g_readyEpoch || crateWorld!=game) {
@@ -298,7 +320,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     // collect: 20000 objects per tick; drop entries whose slot was freed
     int to = scanPos + (preview?8192:20000); if (to > go->Num) to = go->Num;
     if(!scanPos) boxes=hiddenBoxes=fuses=0;
-    for (int i = scanPos; i < to && nops < 12000; i++) {
+    for (int i = scanPos; i < to; i++) {
         BYTE* o = (BYTE*)go->Data[i];
         if(o && crateClass && (*(unsigned*)(o+0x14)&0x1fff)==crateClass) WatchCrate(o);
         if (!o) continue;
@@ -315,19 +337,28 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
             }
             continue;
         }
-        if (have.count(o)) continue;
+        auto found=have.find(o);
+        bool known=found!=have.end();
+        if (known ? ops[found->second].op.matches(o) : nops>=12000) continue;
         char nm[80]; if (!ObjNameStr(o, nm, sizeof(nm)) || !strncmp(nm, "Default__", 9)) continue;
         // A restart rebuilds the watch list after the engine may have already
         // fired the checkpoint chain. Record the baseline without replaying it.
-        ops[nops] = o; cnt[nops] = TraceCount(o); nops++; have.insert(o);
-        if(fuseAudit) AuditFuseOp(o,preview,true,cnt[nops-1]);
+        // A streamed replacement at the same address needs a fresh baseline
+        // now. Waiting for the next table scan can lose its first activation.
+        int slot=known ? found->second : nops++;
+        if(!known) have.emplace(o,slot);
+        WatchedOp& entry=ops[slot];
+        entry={StoryObject::capture(o),++watch,TraceCount(o)};
+        if(fuseAudit) AuditFuseOp(o,preview,true,entry.count,entry.watch);
     }
     if(preview && scanPos==0 && !lastCheck) Log("activity: solo baseline slots=%d",go->Num);
     scanPos = to >= go->Num ? 0 : to;
-    if(fuseAudit && !scanPos && nops<12000 &&
-       (boxes!=lastBoxes || hiddenBoxes!=lastHidden || fuses!=lastFuses)) {
-        Log("activity: fuse_scan mode=%s epoch=%d boxes=%d hidden=%d instances=%d",
-            preview?"solo":"host",preview?0:g_readyEpoch,boxes,hiddenBoxes,fuses);
+    int atLimit=nops>=12000;
+    if(fuseAudit && !scanPos &&
+       (boxes!=lastBoxes || hiddenBoxes!=lastHidden || fuses!=lastFuses || atLimit!=lastLimit)) {
+        Log("activity: fuse_scan mode=%s epoch=%d boxes=%d hidden=%d instances=%d at_limit=%d",
+            preview?"solo":"host",preview?0:g_readyEpoch,boxes,hiddenBoxes,fuses,atLimit);
+        lastLimit=atLimit;
         lastBoxes=boxes;
         lastHidden=hiddenBoxes;
         lastFuses=fuses;
@@ -335,12 +366,21 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
     DWORD now = GetTickCount(); if (now - lastCheck < 200) return; lastCheck = now;
     TickCrates(t,now,preview);
     for (int k = 0; k < nops; k++) {
-        BYTE* o = ops[k];
-        if (!IsObjFast(o) || !TraceIsSeqOp(o)) { have.erase(o); ops[k] = ops[--nops]; cnt[k] = cnt[nops]; k--; continue; }
+        WatchedOp& entry=ops[k];
+        BYTE* o=entry.op.object;
+        if (!entry.current()) {
+            have.erase(o);
+            if(k!=--nops) {
+                entry=ops[nops];
+                have[entry.op.object]=k;
+            }
+            --k;
+            continue;
+        }
         int c = TraceCount(o);
-        if (c == cnt[k]) continue;
-        int was = cnt[k]; cnt[k] = c;
-        if(fuseAudit) AuditFuseOp(o,preview,false,c);
+        if (c == entry.count) continue;
+        int was=entry.count; entry.count=c;
+        if(fuseAudit) AuditFuseOp(o,preview,false,c,entry.watch);
         if (c < was) continue;
         char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
         // A checkpoint can trigger hundreds of cosmetic ops together. Bound
@@ -376,7 +416,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
            !strcmp(cn,"SeqAct_SetActiveCheckpoint") || !strcmp(cn,"SeqEvent_GameplayStarted") ||
            !strcmp(cn,"SeqEvent_PickupStatusChange"))) {
             Log("activity: inventory event=%s epoch=%d seq=%d roster=%d crates=%d classReady=%d",
-                cn,g_readyEpoch,progressStamp.sequence,t.npc,ncrates,(int)!!crateClass);
+                cn,g_readyEpoch,ProgressSequence(false),t.npc,ncrates,(int)!!crateClass);
         }
         storyActivity.note(cn);
         KMirrorHostOp(o, cn);
@@ -474,8 +514,7 @@ static void TickTraceAll(const TickObjs& t) {
 // Objective and marker count are read from this machine, not echoed from host.
 static bool CampaignMetrics(const TickObjs& t,int mission,bool guest) {
     const ProgressStamp& p=progressStamp;
-    if(p.guest!=guest || p.epoch<=0 || p.sequence<=0 || p.connection!=g_syncGeneration ||
-       GetTickCount()-p.at>=2000 || !StoryMapNow(t)) return false;
+    if(!ProgressSequence(guest) || !StoryMapNow(t)) return false;
     int objective=-2,markers=-1,actions=-1,flags=0;
     BYTE* m=ObjectiveManager(t);
     if(m) {
@@ -512,7 +551,7 @@ static void ExitStoryScene(const TickObjs& t) {
 // effects fail on the guest). Both sides, every 30 s on a story map and on the command `gfxdiag`: Binaries\foc_gfx.txt
 // gets the map, role, where the local player stands and looks, the D3D9 counts of the last frame (draw calls,
 // primitives, texture and pixel shader sets, null ones) and a census of every object class with its instance count.
-// tools/gfxdiff.ps1 compares the host's and the guest's files (classes the guest has fewer of or none).
+// Compare the local class totals to identify assets absent on the guest.
 static void GfxDiagWrite(const TickObjs& t, const char* why) {
     static int cnt[8192]; static BYTE* sample[8192];
     memset(cnt, 0, sizeof(cnt)); memset(sample, 0, sizeof(sample));

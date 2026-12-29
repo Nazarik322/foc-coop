@@ -53,7 +53,7 @@ static bool g_ptrace = true;    // ini ptrace: per-second player trace + Kismet 
 static bool g_scriptDown = false; // ini scriptdown: the script downs/revives the host -> the guests too (trace.inc)
 static char g_pendingPlayerName[64] = "";   // ini playername, copied into sync.inc g_iniPlayerName
 static bool g_execHook = false; // ini exechook: hook the engine console Exec; off: Esc (showmenu) with a guest connected
-                                 // called address 0 through it (2026-10-21, tools/pausetest.ps1 -Guest); the menu's
+                                 // called address 0 through it on a guest; the menu's
                                  // CHAPTER / CONTINUE never used Exec, the lobby reopens solo games instead
 static bool g_camView = true;   // ini camview: the guest looks through the host's scene camera (mirror.inc)
 static bool g_mirror = true;    // ini mirror: the guest repeats what the story script does to the host (mirror.inc)
@@ -226,7 +226,7 @@ static bool g_chapterSync = true; // B16: guest shows the chapter title the host
 static bool g_cineSync = true;    // B14: the guest follows the host's cinematic mode (sync.inc TickCinematic), ini cinesync
 // Localize the menu using the configured game language.
 
-#define FOC_VERSION "1.0.9 Dev Team"
+#include "../version.h"
 static bool g_langRu = false;
 static bool g_borderless = true;   // ini borderless: windowed game fills its monitor without a frame (overlay.inc TickBorderless)
 static const char* Tr(const char* en, const char* ru) { return g_langRu ? ru : en; }

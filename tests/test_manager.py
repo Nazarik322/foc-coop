@@ -1,0 +1,187 @@
+"""Run the manager only inside throwaway copies of explicit, private fixtures."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from support import VERSION, vcvars
+
+DRIVER=r"""
+using System;
+using System.IO;
+using System.Windows.Forms;
+using System.Reflection;
+using System.Diagnostics;
+class Driver {
+    [STAThread] static int Main(string[] args) {
+        string root=Path.GetFullPath(args[1]);
+        if(Path.GetFileName(root)!="Mock FoC" || !File.Exists(Path.Combine(root,"test.fixture"))) return 3;
+        var assembly=Assembly.LoadFrom(Path.GetFullPath(args[0]));
+        var t=assembly.GetType("PlaytestSetup",true);
+        using(var form=(Form)Activator.CreateInstance(t,BindingFlags.NonPublic|BindingFlags.Instance,null,new object[]{root},null)) {
+            var flags=BindingFlags.Instance|BindingFlags.NonPublic;
+            var folder=(TextBox)t.GetField("folder",flags).GetValue(form);
+            var status=(Label)t.GetField("status",flags).GetValue(form);
+            var button=(Button)t.GetField(args[2],flags).GetValue(form);
+            form.ShowInTaskbar=false;
+            form.Opacity=0;
+            if(folder.Text!=root || !form.Text.EndsWith(args[3])) return 6;
+            foreach(Control first in form.Controls) {
+                if(!form.ClientRectangle.Contains(first.Bounds))return 7;
+                foreach(Control other in form.Controls)
+                    if(first!=other && first.Bounds.IntersectsWith(other.Bounds)) return 8;
+            }
+            form.Show();
+            if(folder.Text!=root || !button.Enabled) return 4;
+            button.PerformClick();
+            var timer=Stopwatch.StartNew();
+            while(!form.Enabled && timer.ElapsedMilliseconds<90000) {
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(15);
+            }
+            if(!form.Enabled || !true.Equals(status.Tag)) {
+                Console.WriteLine(status.Text);return 5;
+            }
+        }
+        return 0;
+    }
+}
+"""
+
+
+MENUS = ("UI_FrontEnd_m.xxx", "UI_Lobby_m.xxx", "UI_Lobby_ESC_m.xxx")
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def tree(path):
+    return {p.relative_to(path): digest(p) for p in path.rglob("*") if p.is_file()}
+
+
+def test(manager, game_exe, originals, previous=None):
+    manager = manager.resolve()
+    with tempfile.TemporaryDirectory() as work:
+        tmp = Path(work)
+        (tmp / "Click.cs").write_text(DRIVER, encoding="utf-8")
+        driver = tmp / "Click.exe"
+        compiler = vcvars().parents[3] / "MSBuild/Current/Bin/Roslyn/csc.exe"
+        subprocess.run([compiler, "/nologo", "/platform:x86", "/r:System.Windows.Forms.dll",
+                        "/r:System.Drawing.dll", "/out:Click.exe", "Click.cs"], cwd=tmp, check=True)
+
+        def exercise(case, source):
+            root = tmp / case / "Mock FoC"
+            bin_dir = root / "Binaries"
+            menu = root / "TransGame/CookedPC"
+            bin_dir.mkdir(parents=True)
+            menu.mkdir(parents=True)
+            (root / "test.fixture").touch()
+            shutil.copyfile(game_exe, bin_dir / "TFOC.exe")
+            clean = [digest(originals / name) for name in MENUS]
+            for name in MENUS:
+                path = source / "TransGame/CookedPC" if source else originals
+                shutil.copyfile(path / name, menu / name)
+                if source:
+                    backup = name+".foc-dev109.previous"
+                    shutil.copyfile(path / backup, menu / backup)
+            if source:
+                for name in ("dinput8.dll", "foc_relay_109/dev-1.0.9.txt",
+                             "foc_relay_109/FoCRelay.exe", "foc_relay_109/steam_api.dll"):
+                    (bin_dir / name).parent.mkdir(exist_ok=True)
+                    shutil.copyfile(source / "Binaries" / name, bin_dir / name)
+            relay = bin_dir / "foc_coop"
+            proxy = bin_dir / "dinput8.dll"
+            legacy = tree(bin_dir / "foc_relay_109")
+            (bin_dir / "steam_api.dll").write_bytes(b"untouched fixture")
+
+            def command(action, success=True):
+                result = subprocess.run([manager, "--"+action, root], cwd=tmp, timeout=100,
+                                        creationflags=subprocess.CREATE_NO_WINDOW)
+                assert result.returncode == (0 if success else 1), (case, action, result.returncode)
+
+            def click(button):
+                subprocess.run([driver, manager, root, button, VERSION], cwd=tmp, check=True,
+                               timeout=110, creationflags=subprocess.CREATE_NO_WINDOW)
+
+            def reject(action):
+                before = tree(root)
+                command(action, False)
+                assert tree(root) == before, f"{case}: failed {action} changed files"
+
+            if source:
+                original_proxy = proxy.read_bytes()
+                proxy.write_bytes(b"foreign proxy")
+                reject("install")
+                proxy.write_bytes(original_proxy)
+            else:
+                proxy.write_bytes(b"foreign proxy")
+                reject("install")
+                proxy.unlink()
+                with (menu / MENUS[0]).open("rb"):
+                    reject("install")
+
+            click("install")
+            hashes = [digest(menu / name) for name in MENUS]
+            assert hashes[0] != clean[0] and hashes[1:] == clean[1:]
+            assert [digest(menu / (name+".foc-coop.previous")) for name in MENUS] == clean
+            assert VERSION.encode()+b"\0" in proxy.read_bytes()
+            assert proxy.read_bytes() in manager.read_bytes()
+            assert (relay / "FoCRelay.exe").read_bytes() in manager.read_bytes()
+            assert (relay / "manifest.txt").read_text().splitlines()[0] == "FoC Co-op "+VERSION
+            if source:
+                assert any(f.read_bytes()==original_proxy for f in bin_dir.glob("FoC-backup-*/*dinput8.dll.bak"))
+            before = tree(root)
+            click("install")
+            assert tree(root) == before
+            (relay / "FoCRelay.exe").unlink()
+            command("install")
+            assert tree(root) == before
+
+            if not source:
+                # The last locked payload forces rollback after menu and proxy changes.
+                with (relay / "steam_api.dll").open("rb"):
+                    reject("remove")
+                for path in (proxy, relay/"manifest.txt", menu/MENUS[0], menu/(MENUS[0]+".foc-coop.previous")):
+                    saved = path.read_bytes()
+                    path.write_bytes(b"unknown content")
+                    reject("install")
+                    reject("remove")
+                    path.write_bytes(saved)
+                assert tree(root) == before
+                print("PASS: foreign files rejected, late failure rolled back, missing relay repaired")
+
+            (relay / "retained.log").write_bytes(b"private")
+            click("remove")
+            command("remove")
+            assert not proxy.exists()
+            assert [digest(menu / name) for name in MENUS] == clean
+            assert not list(menu.glob("*.foc-coop.previous"))
+            assert list(relay.iterdir()) == [relay/"retained.log"]
+            assert (relay / "retained.log").read_bytes() == b"private"
+            assert tree(bin_dir / "foc_relay_109") == legacy
+            assert (bin_dir / "steam_api.dll").read_bytes() == b"untouched fixture"
+            assert digest(bin_dir / "TFOC.exe") == digest(game_exe)
+            command("install")
+            assert [digest(menu / name) for name in MENUS] == hashes
+            command("remove")
+            assert [digest(menu / name) for name in MENUS] == clean
+            print(f"PASS: {case}, hidden WinForms buttons, repeat install/remove and stock menu hashes")
+            return hashes
+
+        installed = exercise("clean", None)
+        if previous is not None:
+            assert installed == exercise("upgrade from 1.0.9", previous)
+            print("PASS: clean install and migration produce identical menus")
+
+
+if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("manager", type=Path)
+    cli.add_argument("game_exe", type=Path)
+    cli.add_argument("originals", type=Path)
+    cli.add_argument("--previous", type=Path, help="Local 1.0.9 fixture with Binaries and TransGame")
+    test(**vars(cli.parse_args()))

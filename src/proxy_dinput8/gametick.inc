@@ -508,7 +508,7 @@ static void MapName(const TickObjs& t, char* out, size_t n) {
     }
 }
 
-// ---------------------------------------------------------------- foc_state.json (read by tools/matrix.ps1)
+// ---------------------------------------------------------------- Local foc_state.json snapshot
 static void ObjLabel(BYTE* o, char* out, size_t n) {   // "Name_N" or ""
     out[0] = 0;
     char nm[80]; unsigned num = 0;

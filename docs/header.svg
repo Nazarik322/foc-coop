@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1184" height="216" viewBox="0 0 1184 216" role="img" aria-labelledby="name">
+  <title id="name">FoC Co-op</title>
+  <defs>
+    <linearGradient id="space" x2="1" y2=".3">
+      <stop stop-color="#08111f"/>
+      <stop offset=".65" stop-color="#102c3c"/>
+      <stop offset="1" stop-color="#07111d"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="0" y2="1">
+      <stop stop-color="#f0fcff"/>
+      <stop offset="1" stop-color="#b4eaf6"/>
+    </linearGradient>
+    <pattern id="grid" width="36" height="36" patternUnits="userSpaceOnUse" patternTransform="skewX(-18)">
+      <path d="M36 0H0V36" fill="none" stroke="#92e9fe" stroke-opacity=".09"/>
+    </pattern>
+    <path id="o" d="M14 0H58L72 14V68L58 82H14L0 68V14ZM21 18L18 21V61L21 64H51L54 61V21L51 18Z" fill-rule="evenodd"/>
+    <path id="c" d="M14 0H70V18H21L18 21V61L21 64H70V82H14L0 68V14Z"/>
+    <path id="unit" d="M0 -9L10 0L0 9L-10 0Z" fill="#091e30" stroke-width="3"/>
+  </defs>
+  <rect width="1184" height="216" fill="url(#space)"/>
+  <path d="M515 216L722 0H1184V216Z" fill="url(#grid)"/>
+  <g fill="none" stroke="#327488" stroke-width="1">
+    <path d="M0 16H341L352 27H606M44 195H567L578 184H721M895 20H1152L1167 35V107"/>
+    <path d="M627 216L849 0M651 216L873 0M693 216L915 0" opacity=".45"/>
+  </g>
+  <g transform="translate(80 67) skewX(-10)" fill="url(#ice)">
+    <path d="M0 0H70L66 18H18V34H58V51H18V82H0Z"/>
+    <use href="#o" x="80"/>
+    <use href="#c" x="164"/>
+    <g fill="#55e1f3">
+      <use href="#c" x="282"/>
+      <use href="#o" x="364"/>
+      <path d="M447 35H491V50H447Z"/>
+      <use href="#o" x="502"/>
+      <path d="M586 0H644L658 14V42L644 56H604V82H586ZM604 18V38H637L640 35V21L637 18Z" fill-rule="evenodd"/>
+    </g>
+  </g>
+  <g fill="none" stroke="#66e2f1" stroke-width="3">
+    <path d="M841 45H926L989 108H1078M809 87H930L951 108H989M809 129H930L951 108M841 171H926L989 108"/>
+    <use href="#unit" x="841" y="45"/>
+    <use href="#unit" x="809" y="87"/>
+    <use href="#unit" x="809" y="129"/>
+    <use href="#unit" x="841" y="171"/>
+  </g>
+  <g transform="translate(1078 108)">
+    <circle r="58" fill="#0b2232" stroke="#43788a"/>
+    <path d="M-39 -25L-20 -44H20L39 -25M-39 25L-20 44H20L39 25" stroke="#62d5e9" stroke-width="3" fill="none"/>
+    <path d="M0 -28L28 0L0 28L-28 0ZM0 -15L-15 0L0 15L15 0Z" fill="#ffbe57" fill-rule="evenodd"/>
+    <circle r="5" fill="#ffd691"/>
+  </g>
+  <path d="M0 211H254L249 216H0ZM943 0H1014L1009 5H938Z" fill="#ffbe57"/>
+  <path d="M261 211H283L278 216H256ZM290 211H312L307 216H285Z" fill="#54dce9"/>
+</svg>

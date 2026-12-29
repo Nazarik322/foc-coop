@@ -1,6 +1,9 @@
 /* Fixed-size, in-lobby Steam control frames. Never read or transmit log text.
  * ML = required load ack. MC = consent handshake. MD = opt-in counters.
+ * MR = one anonymous run label for two consenting peers.
  * All identifiers stay in RAM. Filenames contain only local session and slot. */
+#include <bcrypt.h>
+#pragma comment(lib,"bcrypt.lib")
 static int metricConsent, metricHostAccept, metricLoadedSeq;
 static int metricAckEpoch,metricPeerEpoch[4];
 static DWORD metricLast[5], metricLoadedAt[4], metricGrantAt;
@@ -8,6 +11,27 @@ static uint64_t metricWriter[4], metricLoader[4], metricOwner, metricGrant[4];
 static int metricGuestSeq[4], metricPart[4], metricWasOn[4];
 static unsigned long metricBytes;
 static char metricSession[64];
+/* The old session field identifies a local writer (start time and PID).
+   It cannot correlate two PCs. Never send that field or a lobby identifier. */
+static unsigned char metricRun[16];
+static char metricRunTag[38];
+static uint64_t metricRunLobby,metricRunOwner,metricRunSent[4];
+static void MetricsResetRun(void) {
+    metricRunTag[0]=0;
+    memset(metricRunSent,0,sizeof(metricRunSent));
+}
+static void MetricsSetRun(const unsigned char* value) {
+    memcpy(metricRun,value,sizeof(metricRun));
+    strcpy(metricRunTag," run=");
+    for(int i=0;i<16;++i)sprintf(metricRunTag+5+i*2,"%02x",(unsigned)value[i]);
+}
+static void MetricsRunScope(void) {
+    const uint64_t owner=g_isHost?g_me:g_hostId;
+    if(metricRunLobby!=g_lobby || metricRunOwner!=owner) {
+        MetricsResetRun();
+        metricRunLobby=g_lobby;metricRunOwner=owner;
+    }
+}
 /* Optional progress sample. Only bounded unsigned values travel over the
    existing Steam channel. No file contents, free-form text or identifiers. */
 enum { METRIC_FIELDS=14, METRIC_SIZE=2+METRIC_FIELDS*4 };
@@ -30,6 +54,8 @@ static void MetricsCommand(const char *cmd){
     } else if (!strcmp(cmd,"metrics off")) {
         metricConsent=0; metricHostAccept=0; memset(metricGrant,0,sizeof(metricGrant));
         metricFrameAt=0;metricGrantAt=0;memset(metricWasOn,0,sizeof(metricWasOn));
+        if(!g_isHost)MetricsResetRun();
+        else memset(metricRunSent,0,sizeof(metricRunSent));
     } else if (!strncmp(cmd,"metrics frame ",14) && MetricsEnabled()){
         int n=0; uint32_t p[7]; char extra;
         if(sscanf(cmd+14,"%9d %10u %10u %1u %3u %2u %3u %1u %c",&n,&p[0],&p[1],&p[2],
@@ -72,8 +98,9 @@ static void MetricsWrite(int i,uint64_t who,const uint32_t* v){
         part=metricPart[i];
     }
     sprintf(name,"FoC-%s-%s%d-%d.log",metricSession,i==4?"local":"slot",i==4?0:i+1,part);
-    int len=sprintf(row,"%04u-%02u-%02uT%02u:%02u:%02uZ session=%s player=%d part=%d tx=%u rx=%u steamDrops=%u localDrops=%u chapter=%u mission=%u loaded=%u\n",
-        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,metricSession,i==4?0:i+1,part,v[0],v[1],v[2],v[3],v[4],v[5],v[6]);
+    const char* run=g_isHost || (metricHostAccept && now-metricGrantAt<3000) ? metricRunTag : "";
+    int len=sprintf(row,"%04u-%02u-%02uT%02u:%02u:%02uZ session=%s%s player=%d part=%d tx=%u rx=%u steamDrops=%u localDrops=%u chapter=%u mission=%u loaded=%u\n",
+        t.wYear,t.wMonth,t.wDay,t.wHour,t.wMinute,t.wSecond,metricSession,run,i==4?0:i+1,part,v[0],v[1],v[2],v[3],v[4],v[5],v[6]);
     if(v[5] && v[5]==(uint32_t)MetricsSequence() && ValidProgress(v+7)) {
         len+=sprintf(row+len-1," epoch=%u seq=%u release=%u obj=%d markers=%d actions=%d flags=%u\n",
             v[7],v[8],v[9],(int)v[10]-2,(int)v[11]-1,(int)v[12]-1,v[13])-1;
@@ -91,9 +118,14 @@ static void MetricsWrite(int i,uint64_t who,const uint32_t* v){
 }
 static void MetricsRecv(uint64_t sid,int slot,const char* data,int size){
     if(!g_inLobby || !g_lobby || size<2 || data[0]!='M') return;
+    MetricsRunScope();
     if(!g_isHost){
         if(slot==0 && sid==g_hostId && size==3 && data[1]=='C'){
             metricGrantAt=GetTickCount();metricHostAccept=data[2]==1;
+            if(!metricHostAccept)MetricsResetRun();
+        } else if(slot==0 && sid==g_hostId && size==18 && data[1]=='R' &&
+                  MetricsEnabled() && metricHostAccept && GetTickCount()-metricGrantAt<3000) {
+            MetricsSetRun((const unsigned char*)data+2);
         }
         return;
     }
@@ -109,6 +141,7 @@ static void MetricsRecv(uint64_t sid,int slot,const char* data,int size){
     } else if(size==3 && data[1]=='C'){
         metricWasOn[slot]=data[2]==1 && MetricsEnabled();
         metricGrant[slot]=metricWasOn[slot]?sid:0;
+        if(!metricWasOn[slot])metricRunSent[slot]=0;
     } else if(size==METRIC_SIZE && data[1]=='D' && MetricsEnabled() && metricWasOn[slot] && metricGrant[slot]==sid){
         uint32_t v[METRIC_FIELDS]; memcpy(v,data+2,sizeof(v));
         if(v[5]!=(uint32_t)MetricsSequence() || (v[7] && !ValidProgress(v+7))) return;
@@ -120,14 +153,27 @@ static void MetricsTick(void){
     uint32_t v[METRIC_FIELDS]={0}; MetricsValues(v);
     int on=MetricsEnabled();
     char grant[3]={'M','C',(char)on};
+    MetricsRunScope();
+    if(on && g_isHost && !metricRunTag[0]) {
+        unsigned char run[16];
+        if(BCryptGenRandom(NULL,run,sizeof(run),BCRYPT_USE_SYSTEM_PREFERRED_RNG)==0)MetricsSetRun(run);
+    }
     if(on) MetricsWrite(g_isHost?0:4,g_me,v);
     if(g_isHost){
         uint64_t ids[4]={0}; int n=StoryMembers(ids);
         for(int i=1;i<4;i++){
             if(!on || i>=n || (metricWriter[i] && metricWriter[i]!=ids[i])) {
                 metricWasOn[i]=0; metricGrant[i]=0; if(i>=n || metricWriter[i]!=ids[i])metricWriter[i]=0;
+                metricRunSent[i]=0;
             }
-            if(i<n && ids[i])SendTo(ids[i],grant,3,SEND_RELIABLE_NONAGLE,CH_CTRL);
+            if(i>=n || !ids[i])continue;
+            if(SendTo(ids[i],grant,3,SEND_RELIABLE_NONAGLE,CH_CTRL) && on &&
+               metricRunTag[0] && metricGrant[i]==ids[i] && metricRunSent[i]!=ids[i]){
+                char label[18]={'M','R'};
+                memcpy(label+2,metricRun,sizeof(metricRun));
+                if(SendTo(ids[i],label,sizeof(label),SEND_RELIABLE_NONAGLE,CH_CTRL))
+                    metricRunSent[i]=ids[i];
+            }
         }
     } else if(g_hostId){
         if(v[6] && metricLoadedSeq && metricLoadedSeq==MetricsSequence()){

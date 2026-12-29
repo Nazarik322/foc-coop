@@ -1,7 +1,32 @@
-build/
+# Local toolchains and generated outputs
+/build/
+/relay/build/
+/dist/
+/local/
+/dev/local/
+/context-mode/
+.vs/
+__pycache__/
+*.py[cod]
 *.obj
+*.res
+*.map
+*.pdb
 *.exp
 *.lib
+*.exe
+*.dll
+
+# Private game data and diagnostic output
+*.xxx
+*.previous
+*.bak
+*.dmp
 *.log
-relay/build/
-dist/
+*.jsonl
+*.zip
+*.7z
+*.transprofile
+steam_appid.txt
+.env
+.env.*
