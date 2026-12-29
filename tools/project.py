@@ -16,7 +16,7 @@ def version_source(directory):
     source.write_text(
         'using System.Reflection;\n'
         f'[assembly: AssemblyVersion("{VERSION}.0")]\n'
-        f'[assembly: AssemblyFileVersion("{VERSION}.0")]\n'
+        f'[assembly: AssemblyFileVersion("{VERSION}")]\n'
         f'[assembly: AssemblyInformationalVersion("{VERSION}")]\n'
         f'[assembly: AssemblyProduct("{PRODUCT}")]\n'
         'internal static class BuildInfo {\n'

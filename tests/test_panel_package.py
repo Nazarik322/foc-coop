@@ -15,8 +15,16 @@ using System.Reflection;
 using System.Diagnostics;
 class Driver {
     static int Main(string[] args) {
-        var asm=Assembly.LoadFrom(args[0]);
-        if(FileVersionInfo.GetVersionInfo(args[0]).ProductVersion!=args[1])return 2;
+        var asm=Assembly.LoadFrom(args[1]);
+        for (int i=1;i<args.Length;i++) {
+            string path=args[i];
+            var file=FileVersionInfo.GetVersionInfo(path);
+            if(file.ProductVersion!=args[0] || file.FileVersion!=args[0]) {
+                Console.Error.WriteLine("Version mismatch: "+Path.GetFileName(path)+
+                    " product="+file.ProductVersion+" file="+file.FileVersion);
+                return 2;
+            }
+        }
         var compose=asm.GetType("Panel",true).GetMethod("Compose",BindingFlags.Static|BindingFlags.NonPublic);
         byte[] source=File.ReadAllBytes("mock.bin");
         byte[] output=(byte[])compose.Invoke(null,new object[]{source});
@@ -30,7 +38,7 @@ class Driver {
 """
 
 
-def test(manager):
+def test(manager, *native):
     # Only the tag sizes and constant indices are part of our panel contract.
     # All carried regions have synthetic, easy-to-identify filler.
     before = bytearray(b"_" * 414009)
@@ -49,7 +57,9 @@ def test(manager):
         (root/"check.cs").write_text(DRIVER, encoding="utf-8")
         csc = vcvars().parents[3] / "MSBuild/Current/Bin/Roslyn/csc.exe"
         subprocess.run([csc, "/nologo", "/platform:x86", "check.cs"], cwd=root, check=True, timeout=60)
-        subprocess.run([root/"check.exe", Path(manager).resolve(), VERSION], cwd=root, check=True, timeout=30)
+        paths = [Path(file).resolve() for file in native]
+        subprocess.run([root/"check.exe", VERSION, Path(manager).resolve(), *paths],
+                       cwd=root, check=True, timeout=30)
         after = (root/"output.bin").read_bytes()
     blob = compile_panel()
     signature, count, geometry, extra, size, badge_size = unpack_from("<4s5I", blob)
@@ -83,4 +93,4 @@ def test(manager):
 
 
 if __name__ == "__main__":
-    test(sys.argv[1])
+    test(*sys.argv[1:])

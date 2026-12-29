@@ -29,7 +29,7 @@ def main(api=None):
         mock = (ROOT / "relay/build/mock/steam_api.dll").read_bytes()
         if mock in manager.read_bytes():
             raise RuntimeError("Mock API included in a manager")
-        run("panel_package", manager)
+        run("panel_package", manager, dll, relay)
         run("manager_ui", manager)
         run("logs_build", manager)
         run("pair_logs")

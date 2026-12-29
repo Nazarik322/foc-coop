@@ -18,6 +18,14 @@ def sha(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def check_build_paths(data, name):
+    """Reject absolute checkout paths in the files that could reach players."""
+    folded = data.lower()
+    for path in (str(ROOT), ROOT.as_posix()):
+        if any(path.encode(codec).lower() in folded for codec in ("utf-8", "utf-16le")):
+            raise ValueError(f"{name} contains a local build path")
+
+
 def compiler_environment(vc):
     raw = subprocess.check_output(f'call "{vc}" >nul && set', shell=True, text=True)
     env = dict(os.environ)
@@ -58,7 +66,9 @@ def native(mock=False):
     common = ["cl.exe", "/nologo", "/utf-8", "/O2", "/MT", "/W3"]
     imgui = "../third_party/imgui"
     src = "../src/proxy_dinput8"
-    run(proxy, *common, "/EHsc", "/LD", "/I"+imgui, "/I"+src, src+"/dinput8.cpp",
+    # MSVC's debug assertions embed absolute paths to ImGui headers. Release
+    # settings apply to the proxy only. The standalone harnesses keep asserts.
+    run(proxy, *common, "/DNDEBUG", "/EHsc", "/LD", "/I"+imgui, "/I"+src, src+"/dinput8.cpp",
         *(imgui+"/"+file+".cpp" for file in ("imgui", "imgui_draw", "imgui_tables", "imgui_widgets",
                                              "backends/imgui_impl_dx9")),
         "version.res", "/Fe:dinput8.dll", "/link", "/Brepro", "/MAP", "/DEF:"+src+"/dinput8.def",
@@ -70,6 +80,8 @@ def native(mock=False):
         run(relay / "mock", *common, "/LD", "/D_CRT_SECURE_NO_WARNINGS",
             "../../mock/mock_steam_api.c", "/Fe:steam_api.dll", "/link", "/Brepro", "ws2_32.lib")
     dll = (proxy / "dinput8.dll").read_bytes()
+    check_build_paths(dll, "dinput8.dll")
+    check_build_paths((relay / "FoCRelay.exe").read_bytes(), "FoCRelay.exe")
     if (VERSION.encode()+b"\0" not in dll or "foc_coop".encode("utf-16le") not in dll
             or b"solo_preview" not in dll or any(key in dll for key in
             (b"fakelogin", b"Spacewar", b"##storyEntry", "SteamAppId".encode("utf-16le")))):
@@ -102,6 +114,7 @@ def compile_manager(folder, payload=None):
         cwd=folder, check=True, timeout=90,
     )
     data = target.read_bytes()
+    check_build_paths(data, NAME)
     if any(content not in data for content in items.values()):
         raise RuntimeError("Incomplete manager payload")
     subprocess.run([target, "--self-test"], cwd=folder, check=True, timeout=60)
