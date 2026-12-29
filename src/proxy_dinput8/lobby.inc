@@ -106,6 +106,11 @@ static const char* HostMissionMap() {
 static bool StoryCoopRunning() {
     return (g_lobbyRole==1 && storyPlayLobby) || (g_lobbyRole==2 && g_relayGo[0]);
 }
+// Travel can leave the solo GameInfo on a guest for a frame, or temporarily
+// remove the host's GameInfo. Neither case transfers control of the mission.
+static bool StoryRoleCurrent(const TickObjs& t) {
+    return (g_lobbyRole==1 && t.ngame>0) || (g_lobbyRole==2 && !t.ngame);
+}
 static void TickWindowSlot();
 static void TickPartyUI(const TickObjs& t);
 static void TickLobby(const TickObjs& t) {
@@ -139,17 +144,20 @@ static void TickLobby(const TickObjs& t) {
         static unsigned long long lobby = 0;
         static int seq = 0, port = 0, attempts = 0;
         static char sentMap[96] = "";
-        static BYTE* game = nullptr; static int stage = 0; static DWORD stageAt = 0;
-        BYTE* g = t.ngame ? t.game[0] : nullptr;
-        if (g != game || lobby != g_relayLobby) {
-            game = g; stage = 0; lobby = g_relayLobby;
+        static StoryObject game;
+        static int stage = 0; static DWORD stageAt = 0;
+        if(lobby!=g_relayLobby || (!story && map[0])) {
+            game={};stage=0;lobby=g_relayLobby;
         }
-        if (!g || !story) return;
+        if(!story) return;
+        BYTE* g=StoryGame(t,game);
+        if(!g) return;
         char gcls[80] = ""; ClassNameOf(g, gcls, sizeof(gcls));
         bool solo = strstr(gcls, "Solo") != nullptr;
-        if (solo || !g_hostBoundPort) return;
+        if (!gcls[0] || solo || !g_hostBoundPort) return;
         if (!lobby || strcmp(g_relayRole, "host")) return;
-        if (!stage || port != g_hostBoundPort || strcmp(sentMap, map)) {
+        if (!stage || !game.matches(g) || port != g_hostBoundPort || strcmp(sentMap, map)) {
+            game=StoryObject::capture(g);
             port = g_hostBoundPort; strcpy_s(sentMap, map);
             ++seq; stage = 1; attempts = 0;
         }

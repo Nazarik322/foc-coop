@@ -17,6 +17,14 @@ using System.Windows.Forms;
 
 class DialogCheck {
     static readonly BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+    static void WaitForExport(Button button) {
+        var timer=System.Diagnostics.Stopwatch.StartNew();
+        while(!button.Enabled && timer.ElapsedMilliseconds<8000) {
+            Application.DoEvents();
+            Thread.Sleep(10);
+        }
+        if(!button.Enabled)throw new Exception("Export worker did not finish");
+    }
     [STAThread] static void Main(string[] args) {
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
@@ -65,9 +73,13 @@ class DialogCheck {
                         var timer=(System.Windows.Forms.Timer)type.GetField("timer",Private).GetValue(window);
                         var save=(Button)type.GetField("save",Private).GetValue(window);
                         finish.Invoke(window,new object[]{"test"});
+                        WaitForExport(save);
                         if(!timer.Enabled || !save.Enabled)throw new Exception("Retry disabled after missing game log");
                         File.WriteAllText(Path.Combine(folder,"foc_coop.log"),"[ 1 ms t1] partyui: build "+args[1]+"\n");
                         finish.Invoke(window,new object[]{"test"});
+                        if(save.Enabled || timer.Enabled)throw new Exception("Capture active during background export");
+                        finish.Invoke(window,new object[]{"duplicate"});
+                        WaitForExport(save);
                         if(timer.Enabled || !save.Enabled || save.Text!=(ru?"Показать архив":"Show archive") ||
                            Directory.GetFiles(folder,"*.zip").Length!=1)throw new Exception("Show archive failed");
                     }

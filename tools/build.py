@@ -60,19 +60,24 @@ def native(mock=False):
         program = compiler_tool(cmd[0], env)
         subprocess.run([program, *cmd[1:]], cwd=folder, env=env, check=True, timeout=240)
 
-    def metadata(folder, kind):
+    def metadata(folder, kind, notice=False):
         numeric = VERSION.replace(".", ",") + ",0"
+        extra = '101 RCDATA "imgui-license.txt"\n' if notice else ""
         (folder / "version.rc").write_text(
             f'1 VERSIONINFO\nFILEVERSION {numeric}\nPRODUCTVERSION {numeric}\nFILETYPE {kind}\n'
             'BEGIN\n BLOCK "StringFileInfo"\n BEGIN\n  BLOCK "040904b0"\n  BEGIN\n'
             f'   VALUE "ProductName", "{PRODUCT}"\n   VALUE "FileVersion", "{VERSION}"\n'
             f'   VALUE "ProductVersion", "{VERSION}"\n  END\n END\n'
-            ' BLOCK "VarFileInfo"\n BEGIN\n  VALUE "Translation", 0x409, 1200\n END\nEND\n',
+            ' BLOCK "VarFileInfo"\n BEGIN\n  VALUE "Translation", 0x409, 1200\n END\nEND\n' + extra,
             encoding="ascii",
         )
         run(folder, "rc.exe", "/nologo", "version.rc")
 
-    metadata(proxy, 2)
+    # Keep the upstream notice inside the component that links Dear ImGui.
+    # Normalize line endings for byte-identical builds across Git checkouts.
+    notice = (ROOT / "third_party/imgui/LICENSE.txt").read_text(encoding="utf-8").encode("utf-8")
+    (proxy / "imgui-license.txt").write_bytes(notice)
+    metadata(proxy, 2, notice=True)
     metadata(relay, 1)
     common = ["cl.exe", "/nologo", "/utf-8", "/O2", "/MT", "/W3"]
     imgui = "../third_party/imgui"
@@ -91,6 +96,8 @@ def native(mock=False):
         run(relay / "mock", *common, "/LD", "/D_CRT_SECURE_NO_WARNINGS",
             "../../mock/mock_steam_api.c", "/Fe:steam_api.dll", "/link", "/Brepro", "ws2_32.lib")
     dll = (proxy / "dinput8.dll").read_bytes()
+    if not notice or notice not in dll:
+        raise ValueError("Dear ImGui license missing from the proxy")
     check_build_paths(dll, "dinput8.dll")
     check_build_paths((relay / "FoCRelay.exe").read_bytes(), "FoCRelay.exe")
     if (VERSION.encode()+b"\0" not in dll or "foc_coop".encode("utf-16le") not in dll

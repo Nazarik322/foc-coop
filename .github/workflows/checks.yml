@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, "dev/coop-*"]
   pull_request:
-    branches: [main]
+    branches: [main, "dev/coop-*"]
   workflow_dispatch:
 
 permissions:

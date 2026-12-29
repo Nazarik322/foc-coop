@@ -4,7 +4,13 @@
 
 ## Русский
 
-На оба ПК поставьте один и тот же `FoCCoop-1.1.0.exe`. Сверьте SHA-256 и номер в меню. Используйте отдельное тестовое сохранение. До запуска откройте **Диагностику** в менеджере на каждом ПК. Обмен статистикой с хостом включайте только по согласию.
+На оба ПК поставьте один и тот же `FoCCoop-1.1.1.exe`. Сверьте SHA-256 и номер в меню. Используйте отдельное тестовое сохранение. До запуска откройте **Диагностику** в менеджере на каждом ПК. Обмен статистикой с хостом включайте только по согласию.
+
+На обоих ПК выполните команду в каталоге загрузки и сравните результат с файлом SHA-256 из [выпуска 1.1.1](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.1).
+
+```powershell
+Get-FileHash .\FoCCoop-1.1.1.exe -Algorithm SHA256
+```
 
 ### Первый прогон на двух ПК
 
@@ -12,7 +18,7 @@
 2. **Restart Level.** Дойдите до обучения инверсии, перезапустите уровень через паузу и снова пройдите обучение. Проверьте, что хост остался в игре, у гостя есть HUD и управление, а цель продвигается.
 3. **Restart Checkpoint.** На отдельных попытках перезапустите контрольную точку до подбора предохранителя и после подбора, но до установки. Запишите, кто его взял, видят ли предмет оба игрока, можно ли вставить его в бокс и обновилась ли цель. Повторите с другим носителем. Если проход блокируется, сохраните журналы сразу.
 4. **Шлюз.** Пройдите в обоих порядках. Повторите с задержкой гостя и активацией двери гостем. Проверьте положение, анимацию, камеру, возможность продолжить путь после падения.
-5. **Переподключение.** Выйдите гостем и повторите приглашение. Проверьте готовность, сброс при смене главы, отсутствие ложных маркеров и возврат из неудачной загрузки.
+5. **Переподключение.** Выйдите гостем и повторите приглашение. Проверьте готовность, сброс при смене главы, отсутствие ложных маркеров и возврат из неудачной загрузки. Убедитесь, что после повторного входа оба игрока видят движение друг друга, а после ролика каждый управляет своей камерой.
 
 После парного прогона повторите подходящие сценарии в каждой доступной главе, затем втроём и вчетвером. Отдельно проверьте HP, смерть и возрождение, оружие, обычные и тяжёлые патроны, трансформацию, ролики и System Failure. Записывайте результаты отдельно по главам.
 
@@ -30,6 +36,8 @@ python tools/pair_logs.py host.zip guest.zip --limit 20
 
 Утилита читает указанные ZIP или журналы локально и выводит JSON. Когда оба игрока включили статистику, хост передаёт гостю случайную метку прогона. Она остаётся в `team.log`. В отчёт не попадают сама метка и локальные номера процессов. Без метки совпадения считаются предварительными. Часы двух ПК не сравниваются.
 
+Для длинных журналов менеджер сохраняет заголовок и последние 12 МиБ, пропуская незавершённую строку. Сначала смотрите `warnings`. Метка `collector_limit_reached` означает, что части истории может не быть. Предел входных данных на один ПК составляет 16 МиБ для выбранных файлов после распаковки. Параметр `--limit` от 0 до 200 меняет число примеров. Итоговые счётчики учитывают все прочитанные события.
+
 | Поле отчёта | Что оно означает |
 | --- | --- |
 | `confirmed_key` | Совпали версия, прогон, миссия, загрузка и хотя бы один номер снимка. Различия полей указаны отдельно |
@@ -42,7 +50,13 @@ python tools/pair_logs.py host.zip guest.zip --limit 20
 
 ## English
 
-Use the same `FoCCoop-1.1.0.exe` on both PCs. Compare SHA-256 and the menu version. Use a separate test save. Open **Diagnostics** on each PC before launching. Only enable sharing with the host if everyone agrees.
+Use the same `FoCCoop-1.1.1.exe` on both PCs. Compare SHA-256 and the menu version. Use a separate test save. Open **Diagnostics** on each PC before launching. Only enable sharing with the host if everyone agrees.
+
+Run this command in the download folder on both PCs and compare the results with the SHA-256 file from the [1.1.1 release](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.1).
+
+```powershell
+Get-FileHash .\FoCCoop-1.1.1.exe -Algorithm SHA256
+```
 
 ### First two-PC run
 
@@ -50,7 +64,7 @@ Use the same `FoCCoop-1.1.0.exe` on both PCs. Compare SHA-256 and the menu versi
 2. **Restart Level.** Reach the look inversion tutorial, restart the level from pause and play through the tutorial again. Verify host survival, guest HUD and input, and objective progression.
 3. **Restart Checkpoint.** Restart in separate attempts before picking up the fuse and after pickup but before insertion. Record the carrier, item visibility on both PCs, whether insertion works and whether the objective advances. Swap carriers. Save logs immediately if blocked.
 4. **Airlock.** Try both crossing orders, a delayed guest and guest activation. Check position, animation, camera and recovery after a fall.
-5. **Reconnect.** Leave as the guest and invite again. Check readiness, reset after a chapter change, marker ownership and recovery from a failed load.
+5. **Reconnect.** Leave as the guest and invite again. Check readiness, reset after a chapter change, marker ownership and recovery from a failed load. Verify that both players still see each other move after rejoining and that each camera returns to its owner after a cutscene.
 
 Repeat applicable checks in each available chapter and then with three and four players. Record HP, death and revival, weapons, standard and heavy ammo, transformation, cutscenes and System Failure per chapter.
 
@@ -65,6 +79,8 @@ python tools/pair_logs.py host.zip guest.zip --limit 20
 ```
 
 The tool reads the supplied ZIPs or logs locally and prints JSON. When both players enable stats, the host sends the guest a random run label. It stays in `team.log`. The report omits the label and local process IDs. Without a shared label the tool shows candidate matches only. It never aligns the two PC clocks.
+
+For long logs, the manager keeps the header and the last 12 MiB and skips unfinished lines. Check `warnings` first. The `collector_limit_reached` warning means some history may be missing. The analyzer accepts up to 16 MiB of selected uncompressed files per PC. Set `--limit` from 0 to 200 to control examples. Counts cover all events read.
 
 | Report field | Meaning |
 | --- | --- |

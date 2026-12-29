@@ -38,10 +38,10 @@ def exchange(client, port, server, marker):
     for _ in range(12):
         client.sendto(marker,(LOCAL,port))
         try:
-            data, addr = server.recvfrom(2048)
+            data, addr = server.recvfrom(65507)
             assert data==marker and addr[0]==LOCAL
             server.sendto(b'reply'+data,addr)
-            assert client.recvfrom(2048)==(b'reply'+marker,(LOCAL,port))
+            assert client.recvfrom(65507)==(b'reply'+marker,(LOCAL,port))
             return
         except socket.timeout:
             pass
@@ -85,6 +85,16 @@ def two_guest_rtt(server, guests):
             data,addr = sock.recvfrom(2048)
             assert addr==(LOCAL,port) and data in expected
             expected.remove(data)
+    # The mock refuses the first two attempts to queue a reliable operation.
+    # Regular game packets remain independent of retries for either guest.
+    events = [f'FOCK1\nSeqAct_ToggleHidden_{j} 1 L02_Test 1:{j}\n'.encode() for j in (1,2,3)]
+    for event in events:
+        server.sendto(event,endpoints[0])
+    server.sendto(b'other guest',endpoints[1])
+    assert guests[1][0].recvfrom(2048)==(b'other guest',(LOCAL,guests[1][1]))
+    for event in events:
+        assert guests[0][0].recvfrom(2048)==(event,(LOCAL,guests[0][1])), 'lost or reordered script event'
+    print('PASS: reliable events delivered once in order after two queue refusals')
 
 def test(root, tmp):
     build = root/'relay/build'
@@ -99,7 +109,9 @@ def test(root, tmp):
         shutil.copyfile(build/exe.name,exe)
         shutil.copyfile(mock,d/'steam_api.dll')
         env = dict(os.environ,TEMP=str(tmp),TMP=str(tmp),FOC_MOCK_STEAMID=str(ident))
-        if name=='host':env['FOC_MOCK_REJECT_FIRST_GO']='1'
+        if name=='host':
+            env['FOC_MOCK_REJECT_NEW_GO']='1'
+            env['FOC_MOCK_BUSY_EVENTS']='1'
         processes.append(subprocess.Popen([exe,*args],cwd=d,env=env,creationflags=subprocess.CREATE_NO_WINDOW))
         return d
     try:
@@ -124,21 +136,37 @@ def test(root, tmp):
             assert not status(host)['go'] and not status(guest)['go']
             vote(guest)
             wait(host,lambda s:s.get('readyMask')=='3')
+            lobby_data = tmp/'foc_mock_steam'/'lobbies'/f'{lobby}.txt'
+            previous = {'port':'0', 'map':'-', 'go':''}
             for seq,sock in enumerate((server,second),1):
                 mapname = 'L0%d_Test'%seq
                 gameport = sock.getsockname()[1]
                 message = f'{lobby} {seq} {gameport} {mapname}'
                 write(host,'mission.cmd',message)
                 token = f'{seq}|{mapname}'
-                if seq==1:
-                    wait(host,lambda s:'metadata rejected' in (host/'relay.log').read_text(errors='replace'))
-                    assert not status(host)['go'] and not status(guest)['go']
-                    write(host,'mission.cmd',message)
+                wait(host,lambda s:(host/'relay.log').read_text(errors='replace').count('metadata rejected')>=seq)
+                actual = dict(item.split('=',1) for item in lobby_data.read_text().splitlines() if '=' in item)
+                assert {k:actual[k] for k in previous} == previous, 'partial mission metadata'
+                assert status(host)['go']==status(guest)['go']==previous['go']
+                if seq==2:
+                    exchange(client,port,server,b'old mission survives failed switch')
+                write(host,'mission.cmd',message)
                 wait(host,lambda s:s.get('go')==token and s.get('gamePort')==str(gameport))
                 wait(guest,lambda s:s.get('go')==token)
+                previous = {'port':str(gameport), 'map':mapname, 'go':token}
                 write(host,'mission.cmd',f'{lobby} {seq} 7000 L09_Stale')
                 wait(host,lambda s:not (host/'mission.cmd').exists() and s.get('go')==token)
                 exchange(client,port,sock,token.encode()+bytes(range(256))*4)
+            # A local datagram larger than 2048 bytes used to disappear at
+            # recvfrom without a send, a reply or a drop counter.
+            exchange(client,port,second,bytes(range(256))*12)
+            # The matchmaker may hand the guest a previous state during travel.
+            original = lobby_data.read_text()
+            write(lobby_data.parent,lobby_data.name,original.replace('go='+token,'go=1|L01_Stale'))
+            stamp = int(status(guest)['writtenAt'])
+            wait(guest,lambda s:((int(s.get('writtenAt',stamp))-stamp)&0xffffffff)>1200)
+            assert status(guest)['go']==token, 'guest accepted an old mission'
+            write(lobby_data.parent,lobby_data.name,original)
             with udp() as newcomer, udp() as free:
                 lateport = free.getsockname()[1]
                 free.close()
@@ -167,7 +195,7 @@ def test(root, tmp):
             wait(solo,lambda s:s.get('go')=='1|L01_Solo')
             write(solo,'relay.cmd','quit')
             assert processes[-1].wait(timeout=8)==0
-            print('PASS: solo launch, unready rejection, retry, stale commands, two maps, UDP, late join, departures')
+            print('PASS: solo, unready rejection, rollback, stale missions, large UDP, late join and departures')
     finally:
         for p in processes:
             if p.poll() is None:

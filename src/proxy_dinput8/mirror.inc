@@ -8,7 +8,7 @@
 //    host sends its own pawn's value in the sync snapshot (`matanim=`) and sets it on the guests' pawns; the guest sets
 //    it on every player pawn it has.
 // g_mirror is declared in dinput8.cpp
-struct MirrorProp { int off; unsigned mask; bool done; };
+struct MirrorProp { int off; unsigned mask; bool done; DWORD retry; };
 static MirrorProp g_mpAll = {}, g_mpMatAnim = {};
 // UProperty by name: offset = word +0x30 >> 20, BoolProperty bit mask = word +0x40 (NOTES "Script variable offsets").
 // Several classes (and function locals) can have a variable of the same name: the property's Outer must be the class
@@ -46,8 +46,11 @@ static void HdrProbeCommand(const char* name) {
     Log("hdrprobe: %d object(s) named %s", n, name);
 }
 static bool MirrorPropFind(const char* owner, const char* name, MirrorProp& p) {
-    if (p.done) return p.off > 0;
-    p.done = true;
+    // A cold streaming pass can precede class registration. Bound the
+    // cost of misses while allowing metadata that arrives later to work.
+    if(p.done && p.off>0) return true;
+    if(p.done && (LONG)(GetTickCount()-p.retry)<0) return false;
+    p.done=true;
     TArr* go = GObj();
     int bestOff = 0; unsigned bestMask = 0; bool bestOuter = false;
     const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
@@ -65,7 +68,7 @@ static bool MirrorPropFind(const char* owner, const char* name, MirrorProp& p) {
         if (outer && !bestOuter) { bestOuter = true; bestOff = off; bestMask = mask; }
         else if (outer == bestOuter && off > bestOff) { bestOff = off; bestMask = mask; }
     }
-    p.off = bestOff; p.mask = bestMask;
+    p.off=bestOff;p.mask=bestMask;p.retry=bestOff?0:GetTickCount()+5000;
     Log("mirror: %s.%s -> +0x%x mask 0x%x (%s)", owner, name, p.off, p.mask, bestOuter ? "outer match" : p.off ? "largest offset" : "not found");
     return p.off > 0;
 }
@@ -91,7 +94,19 @@ static void PropAtCommand(const char* args) {
 static void TickAllPlayers(const TickObjs& t) {
     static unsigned cid = 0; static DWORD cidRetry = 0; static int scanPos = 0, total = 0; static char lastMap[96] = "";
     DWORD now = GetTickCount();
-    if (!cid) { if ((LONG)(now - cidRetry) < 0) return; cidRetry = now + 5000; cid = ClassIdByName("SeqVar_Player"); if (!cid) return; }
+    static BYTE* playerClass;
+    static int playerName;
+    if(cid && (playerClass!=g_classObjById[cid] || playerName!=g_classNameById[cid] ||
+               !RegisteredClassCurrent(cid))) {
+        cid=0;cidRetry=0;scanPos=0;lastMap[0]=0;g_mpAll={};
+    }
+    if(!cid) {
+        if(cidRetry && (LONG)(now-cidRetry)<0) return;
+        cidRetry=now+5000;
+        unsigned found=ClassIdByName("SeqVar_Player");
+        if(!RegisteredClassCurrent(found)) return;
+        cid=found;playerClass=g_classObjById[cid];playerName=g_classNameById[cid];
+    }
     if (!MirrorPropFind("SeqVar_Player", "bAllPlayers", g_mpAll) || !g_mpAll.mask) return;
     TArr* go = GObj();
     char map[96]; MapName(t, map, sizeof(map));
@@ -137,7 +152,8 @@ static void TickMatAnim(const TickObjs& t) {
 }
 static void TickCamView(const TickObjs& t);
 static void TickMirror(const TickObjs& t) {
-    TickCamView(t);
+    g_mirrorMatAnim=-1;
+    if(!StoryLoadBlocked()) TickCamView(t);
     if (!g_mirror) return;
     TickAllPlayers(t);
     TickMatAnim(t);
@@ -149,7 +165,7 @@ static int MirrorSnap(const TickObjs& t, char* out, size_t n) {
 static void MirrorApply(const TickObjs& t, const char* body) {
     if (!g_mirror) return;
     int v = SyncGetInt(body, "matanim", -1);
-    if (v < 0 || !MirrorPropFind("TnPawn", "_MatineeAnimationEnabled", g_mpMatAnim)) return;
+    if ((v!=0 && v!=1) || !MirrorPropFind("TnPawn", "_MatineeAnimationEnabled", g_mpMatAnim)) return;
     for (int a = 0; a < t.npawn; a++) MirrorSetMatAnim(t.pawn[a], v != 0);
 }
 
@@ -164,34 +180,62 @@ static bool MirrorSetView(BYTE* pc, BYTE* target, const char* why) {
     parms[0] = (DWORD)(UINT_PTR)target;   // A
     float blend = 0.0f, exp = 2.0f;        // TransitionParams: BlendTime, BlendFunction (byte), BlendExp, bLockOutgoing
     memcpy(&parms[1], &blend, 4); parms[2] = 0; memcpy(&parms[3], &exp, 4); parms[4] = 0;
-    bool ok = CallScript(pc, "ClientSetViewTarget", parms, sizeof(parms));
     char pn[96], tn[96]; ObjLabel(pc, pn, sizeof(pn)); ObjLabel(target, tn, sizeof(tn));
+    bool ok = CallScript(pc, "ClientSetViewTarget", parms, sizeof(parms));
     Log("camview: %s %s.ClientSetViewTarget(%s) %s", why, pn, tn, ok ? "ok" : "failed");
     return ok;
 }
 static void TickCamView(const TickObjs& t) {
-    struct Camera {BYTE* pc; BYTE* view; DWORD retry;};
+    struct Camera {StoryObject pc,view;DWORD retry;bool restore;};
     static Camera camera[16];
+    static int epoch;
+    static LONG connection;
+    static StoryObject source;
     BYTE* host=nullptr;
-    if (g_camView && t.ngame && t.npc>1)
-        for (int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) host=t.pc[i];
-    if (!host) {memset(camera,0,sizeof(camera));return;}
-    for(auto& c:camera) if(c.pc && !InList(c.pc,t.pc,t.npc)) c={};
-    BYTE* hp = PawnOf(host); BYTE* view = *(BYTE**)(host + 0x378);
-    char st[48] = ""; StateName(host, st, sizeof(st));
-    bool scene = ((*(unsigned*)(host + 0x360) & 0x20000) || !strcmp(st, "AnimControl")) && IsObjFast(view) && view != hp && view != host;
-    BYTE* want = scene ? view : nullptr;   // nullptr = each guest's own pawn
+    if(g_camView && t.ngame && t.npc>1) {
+        for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+            if(host) return;  // overlapping local controllers during travel
+            host=t.pc[i];
+        }
+    }
+    if(!source.matches(host) || epoch!=g_readyEpoch || connection!=g_syncGeneration) {
+        if(epoch!=g_readyEpoch || connection!=g_syncGeneration) memset(camera,0,sizeof(camera));
+        else if(source.object) {
+            // Changing the local controller invalidates its camera target.
+            // Unchanged guests still need their own view when the scene ends.
+            for(auto& c:camera) {c.view={};c.retry=0;}
+        }
+        epoch=g_readyEpoch;connection=g_syncGeneration;
+        source=host?StoryObject::capture(host):StoryObject{};
+    }
+    for(auto& c:camera) {
+        BYTE* pc=c.pc.object;
+        if(pc && (!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || !c.pc.matches(pc))) c={};
+    }
+    if(!host) return;
+    BYTE* hp=PawnOf(host);BYTE* view=*(BYTE**)(host+0x378);
+    bool scene=false;
+    if(view!=hp && view!=host && IsObjFast(view)) {
+        scene=(*(unsigned*)(host+0x360)&0x20000)!=0;
+        if(!scene) {char st[48];StateName(host,st,sizeof(st));scene=!strcmp(st,"AnimControl");}
+    }
+    StoryObject want=scene?StoryObject::capture(view):StoryObject{};
     DWORD now=GetTickCount();
-    for (int a=0;a<t.npc;a++) {
-        BYTE* pc=t.pc[a]; if(!IsObjFast(pc)||IsLocalPC(pc)) continue;
+    for(int a=0;a<t.npc;a++) {
+        BYTE* pc=t.pc[a];if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
         Camera* slot=nullptr;
-        for(auto& c:camera) if(c.pc==pc){slot=&c;break;}
-        if(!slot) for(auto& c:camera) if(!c.pc){slot=&c;c.pc=pc;break;}
-        if(!slot || slot->view==want || (slot->retry && now-slot->retry<500)) continue;
-        BYTE* target=want?want:PawnOf(pc);
-        if(!IsObjFast(target)) continue;
-        if(MirrorSetView(pc,target,want?"scene camera":"restore own view")) {
-            slot->view=want;slot->retry=0;
+        for(auto& c:camera) {
+            if(c.pc.object==pc) {slot=&c;break;}
+            if(!slot && !c.pc.object) slot=&c;
+        }
+        if(scene && (!IsObjFast(view) || !want.matches(view))) return;
+        if(!slot || (scene?slot->view.matches(view):!slot->restore) ||
+           (slot->retry && now-slot->retry<500)) continue;
+        BYTE* target=scene?view:PawnOf(pc);
+        if(!IsObjFast(target) || (scene && !want.matches(target))) continue;
+        slot->pc=StoryObject::capture(pc);
+        if(MirrorSetView(pc,target,scene?"scene camera":"restore own view")) {
+            slot->view=want;slot->retry=0;slot->restore=scene;
         } else slot->retry=now;
     }
 }

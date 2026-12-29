@@ -9,6 +9,189 @@ import tempfile
 import time
 
 from test_transport import udp, wait, write, status, vote
+from support import vcvars
+
+
+# Run the real party/telemetry code against a deterministic roster, clock and
+# failed sends. No game, credentials or Steam client is involved.
+PARTY_CASES = r"""
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <windows.h>
+static DWORD clockMs=10000, slept;
+#define GetTickCount() clockMs
+#define Sleep(n) (slept+=(n))
+#define main relay_entry
+#include "focrelay.c"
+#undef main
+
+static int failures, apiCalls, count=4, attempts, failing, lastGrant=-1;
+static uint64_t ids[4]={1,2,3,4};
+static void check(int ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}}
+static uint64_t owner(void* s,uint64_t l){++apiCalls;return ids[0];}
+static int members(void* s,uint64_t l){++apiCalls;return count;}
+static uint64_t member(void* s,uint64_t l,int i){++apiCalls;return ids[i];}
+static int friends(void* s,int flags){return 128;}
+static uint64_t friendAt(void* s,int i,int flags){return i?100+i:ids[1];}
+static const char* nickname(void* s,uint64_t id){return "name";}
+static const char* self(void* s){return "host";}
+static void ident(NetIdentity* id,uint64_t sid){memcpy(id,&sid,8);}
+static bool8 closePeer(void* s,const NetIdentity* id){return 1;}
+static int transmit(void* s,const NetIdentity* id,const void* bytes,uint32_t n,int flags,int channel){
+    if(channel==CH_GAME && (flags&8) && failing)return 25;
+    if(channel==CH_CTRL && n==3 && !memcmp(bytes,"MC",2) && !failing)lastGrant=((const char*)bytes)[2];
+    if(channel==CH_CTRL && n>=2 && *(const char*)bytes=='M'){++attempts;return failing?2:1;}
+    return 1;
+}
+static int reported(const char* item){
+    char text[2048]={0};
+    Status();
+    FILE* file=fopen("relay.status","r");
+    if(!file)return 0;
+    fread(text,1,sizeof(text)-1,file);fclose(file);
+    return strstr(text,item)!=NULL;
+}
+static void loaded(uint64_t id,int epoch){
+    int mission=1;
+    char packet[10]={'M','L'};
+    memcpy(packet+2,&mission,4);memcpy(packet+6,&epoch,4);
+    PartyReceive(id,FindPeer(id),packet,sizeof(packet));
+}
+static void sampleFrame(uint64_t id,uint32_t mission,uint32_t epoch,uint32_t seq){
+    uint32_t values[METRIC_FIELDS]={0};
+    values[5]=mission;values[6]=epoch!=0;values[7]=epoch;values[8]=seq;
+    char packet[METRIC_SIZE]={'M','D'};
+    memcpy(packet+2,values,sizeof(values));
+    PartyReceive(id,FindPeer(id),packet,sizeof(packet));
+}
+static void sample(uint64_t id){sampleFrame(id,1,0,0);}
+static void checkDelayedSamples(void){
+    unsigned long bytes=metricBytes;
+    clockMs+=1000;sampleFrame(3,1,12,23);
+    check(metricBytes>bytes,"current remote progress missing");
+    bytes=metricBytes;
+    sampleFrame(3,1,12,25);  // Accepted but too soon for another disk write.
+    clockMs+=1000;sampleFrame(3,1,12,22);
+    check(metricBytes==bytes,"delayed MD replaced a newer sequence");
+    sampleFrame(3,1,12,24);
+    check(metricBytes==bytes,"write throttling lost the newest accepted sequence");
+    PartyReceive(3,FindPeer(3),"MC\1",3);loaded(3,12);
+    clockMs+=1000;sampleFrame(3,1,13,1);
+    check(metricBytes>bytes,"first sample of a new epoch missing");
+    bytes=metricBytes;
+    // MD is unordered and can precede its own ML on the control channel.
+    clockMs+=1000;sampleFrame(3,1,12,24);
+    check(metricBytes==bytes,"delayed MD replaced a newer epoch before ML");
+    check(FindPeer(3)->metrics.epoch==12,"optional samples changed the load ACK");
+    PartyReceive(3,FindPeer(3),"MC\1",3);
+    strcpy(g_go,"2|L02_Test");clockMs+=1000;sampleFrame(3,2,1,1);
+    check(metricBytes>bytes,"previous mission blocked new remote progress");
+    strcpy(g_go,"1|L01_Test");loaded(3,12);
+}
+int main(void){
+    SteamAPI_ISteamMatchmaking_GetLobbyOwner=owner;
+    SteamAPI_ISteamMatchmaking_GetNumLobbyMembers=members;
+    SteamAPI_ISteamMatchmaking_GetLobbyMemberByIndex=member;
+    SteamAPI_ISteamFriends_GetFriendCount=friends;
+    SteamAPI_ISteamFriends_GetFriendByIndex=friendAt;
+    SteamAPI_ISteamFriends_GetFriendPersonaName=nickname;
+    SteamAPI_ISteamFriends_GetPersonaName=self;
+    SteamAPI_SteamNetworkingIdentity_SetSteamID64=ident;
+    SteamAPI_ISteamNetworkingMessages_CloseSessionWithUser=closePeer;
+    SteamAPI_ISteamNetworkingMessages_SendMessageToUser=transmit;
+    g_isHost=g_inLobby=1;g_lobbyType=0;g_hostId=g_me=1;g_lobby=23;g_mm=g_fr=(void*)1;
+    strcpy(g_mode,"Story");strcpy(g_go,"1|L01_Test");strcpy(g_dir,".");
+    g_npeers=3;
+    for(int i=0;i<3;i++){g_peers[i].id=ids[i+1];g_peers[i].s=INVALID_SOCKET;}
+    RefreshFriends();
+    printf("128 friends: %d membership calls\n",apiCalls);
+    check(g_listedCount==127 && apiCalls<=6,"friend list repeats roster lookup per user");
+    failing=1;apiCalls=0;PartyTick();failing=0;
+    printf("3 backpressured peers: %d attempts, %lu ms scheduled sleep, %d membership calls\n",attempts,slept,apiCalls);
+    check(attempts==3 && !slept,"periodic controls stalled the shared pump");
+    check(apiCalls<=6,"party and metrics read different rosters in one tick");
+    Peer* p=FindPeer(3);
+    failing=1;
+    for(int i=0;i<EVENT_CAPACITY+3;i++)ForwardGame(p,"FOCK1\nop",8);
+    ForwardGame(p,"live",4);
+    check(g_tx==4 && !slept && g_sendDrops==3 && p->events.count==EVENT_CAPACITY,
+          "script queue exceeded budget or blocked ordinary packets");
+    failing=0;clockMs+=EVENT_TTL_MS;
+    for(int i=0;i<EVENT_CAPACITY;i++)FlushEvents(p);
+    check(g_tx==4 && g_sendDrops==EVENT_CAPACITY+3 && !p->events.count,"expired operations were replayed");
+    MetricsCommand("metrics on");
+    PartyReceive(3,FindPeer(3),"MC\1",3);
+    loaded(3,12);loaded(3,11);
+    check(reported("ackEpoch2=12\n"),"old load acknowledgement replaced a new epoch");
+    loaded(3,12);
+    sample(3);check(metricBytes!=0,"consented sample missing");
+    checkDelayedSamples();
+    lastGrant=1;MetricsCommand("metrics off");
+    check(lastGrant==0 && !FindPeer(3)->metrics.consent,"host opt-out did not revoke a consenting peer");
+    MetricsCommand("metrics on");PartyReceive(3,FindPeer(3),"MC\1",3);
+    // A lower-numbered guest departs. Guest 3 should retain its own ACK.
+    DropPeer(0,"test");ids[1]=3;ids[2]=4;count=3;
+    check(reported("ackEpoch1=12\n"),"slot change discarded a live player's acknowledgement");
+    // Reconnect as the same participant in the same slot before the TTL.
+    ids[1]=2;ids[2]=3;ids[3]=4;count=4;
+    g_peers[2]=(Peer){0};g_peers[2].id=2;g_peers[2].s=INVALID_SOCKET;g_npeers=3;
+    failing=1;ForwardGame(FindPeer(3),"FOCK1\nop",8);failing=0;
+    DropPeer((int)(FindPeer(3)-g_peers),"test reconnect");
+    g_peers[2]=(Peer){0};g_peers[2].id=3;g_peers[2].s=INVALID_SOCKET;g_npeers=3;
+    clockMs+=1000;
+    check(!FindPeer(3)->events.count && g_sendDrops==EVENT_CAPACITY+4,"pending script crossed a disconnect");
+    check(!FindPeer(3)->metrics.sampleMission,"reconnect retained another connection's progress");
+    check(reported("loadedMask=1\n"),"reconnect retained expired peer state");
+    unsigned long before=metricBytes;sample(3);
+    check(metricBytes==before,"consent transferred to another connection");
+    loaded(3,22);check(reported("ackEpoch2=22\n"),"fresh acknowledgement failed");
+    ++g_lobby;
+    check(reported("metrics=0\n") && reported("loadedMask=1\n"),"ack or consent crossed lobby boundary");
+    g_isHost=0;g_me=3;g_waitInvite=1;
+    MetricsCommand("metrics on");
+    // A rapid off/on between two refreshes must reach the host as a revocation
+    // first. Otherwise it keeps runSent and never sends the cleared run tag again.
+    MetricsRecv(1,NULL,0,"MC\1",3);
+    MetricsRecv(1,NULL,0,"MR0123456789abcdef",18);
+    check(metricRunTag[0]!=0,"missing run label before toggle");
+    failing=1;MetricsCommand("metrics off");failing=0;
+    MetricsCommand("metrics on");
+    PartyTick();check(lastGrant==0 && !metricRunTag[0],"rapid opt-in lost pending revocation");
+    PartyTick();check(lastGrant==1,"consent did not resume after revocation");
+    MetricsCommand("metrics off");check(lastGrant==0,"opt-out waited for periodic refresh");
+    MetricsCommand("metrics on");
+    MetricsCommand("metrics frame 1 11 19 1 2 3 4 0");
+    MetricsCommand("metrics loaded 1 12");
+    uint32_t values[METRIC_FIELDS]={0};MetricsValues(values);
+    check(values[6]==1 && !values[7],"new load reported previous frame");
+    MetricsCommand("metrics frame 1 11 20 1 2 3 4 0");
+    check(metricAckEpoch==12,"delayed frame regressed local acknowledgement");
+    MetricsCommand("metrics frame 1 12 23 1 2 3 4 0");
+    MetricsCommand("metrics frame 1 12 22 1 2 3 4 0");
+    memset(values,0,sizeof(values));MetricsValues(values);
+    check(values[7]==12 && values[8]==23,"older sample replaced a newer snapshot");
+    strcpy(g_go,"2|L02_Test");MetricsCommand("metrics frame 2 1 1 1 2 3 4 0");
+    memset(values,0,sizeof(values));MetricsValues(values);
+    check(values[5]==2 && values[7]==1 && values[8]==1,"new mission blocked by previous epoch");
+    g_storySession=1;g_goSeq=2;
+    GuestMission(" +99999999|L03_Bad");
+    GuestMission("003|L03_Bad");
+    GuestMission("3|L03_Bad/more");
+    GuestMission("");
+    check(g_goSeq==2 && !strcmp(g_go,"2|L02_Test"),"malformed metadata advanced the mission");
+    GuestMission("3|L03_Test");
+    check(g_goSeq==3 && !strcmp(g_go,"3|L03_Test"),"valid mission blocked by malformed metadata");
+    return failures!=0;
+}
+"""
+
+def check_party_state(root):
+    with tempfile.TemporaryDirectory() as work:
+        (Path(work)/'party.c').write_text(PARTY_CASES,encoding='utf-8')
+        subprocess.run(f'call "{vcvars()}" >nul && cl /nologo /utf-8 /O2 /MT /W3 '
+                       f'/D_CRT_SECURE_NO_WARNINGS /I"{root / "relay"}" party.c '
+                       '/link ws2_32.lib advapi32.lib',cwd=work,shell=True,check=True,timeout=60)
+        subprocess.run([Path(work)/'party.exe'],cwd=work,check=True,timeout=10)
 
 
 def test(root, tmp):
@@ -208,5 +391,7 @@ def test(root, tmp):
 
 if __name__=='__main__':
     if not __debug__:raise RuntimeError('Enable assertions')
+    root=Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve()
+    check_party_state(root)
     with tempfile.TemporaryDirectory() as d:
-        test(Path(sys.argv[1] if len(sys.argv)>1 else '.').resolve(),Path(d))
+        test(root,Path(d))

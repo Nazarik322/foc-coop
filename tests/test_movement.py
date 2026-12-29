@@ -8,8 +8,9 @@ HARNESS = r'''
 #include <cassert>
 #include <cstdio>
 #include <limits>
+static unsigned pointReads;
 #include "movement.h"
-struct TickObjs { int npc,ngame; BYTE *pc[4],*game[1]; };
+struct TickObjs { int npc,ngame; BYTE *pc[4],*game[2]; };
 static BYTE objects[8][1024];
 static TickObjs g_to={2,1,{objects[0],objects[1]},{objects[0]}};
 static DWORD clockMs=10000;
@@ -17,11 +18,19 @@ static DWORD clockMs=10000;
 static bool g_gpCsInit=false, g_rescue=true, g_tpSync=true, g_reconcile=true, blocked=true;
 struct Focus {bool busy;bool focused(DWORD){return busy;}} storyActivity;
 static bool g_waitingGuest=false,g_loadFailed=false,g_streamGuard=true;
+static bool StoryLoadBlocked(){return g_waitingGuest || g_loadFailed;}
 static bool g_tpFollow=true,g_leash=true;
 static int g_readyEpoch=1;
+static LONG g_syncGeneration=1;
 static bool PawnDowned(BYTE* p){return p[8]!=0;}
 static int corrections=0, moves=0;
 static CRITICAL_SECTION g_gpCs;
+static bool tickAtLock;
+static void takeLock(CRITICAL_SECTION* cs) {
+    EnterCriticalSection(cs);
+    if(tickAtLock){++clockMs;tickAtLock=false;}
+}
+#define EnterCriticalSection takeLock
 struct GuestPos { int pid; float p[3]; char st[48]; int cine; DWORD at; };
 static GuestPos g_gp[8];
 static bool Rd(BYTE* p,int){return p!=nullptr;}
@@ -29,21 +38,26 @@ static bool IsObjFast(BYTE* p){return p!=nullptr;}
 static bool IsLocalPC(BYTE* p){return p==objects[0];}
 static BYTE* PawnOf(BYTE* p){return p==objects[4]?objects[5]:p==objects[6]?objects[7]:objects[IsLocalPC(p)?2:3];}
 static bool PawnAlive(BYTE* p){return !p[1] && !PawnDowned(PawnOf(p));}
-static int PriPlayerId(BYTE* p){return p==objects[4]?3:p==objects[6]?4:IsLocalPC(p)?1:2;}
+static int pidReads;
+static int PriPlayerId(BYTE* p){++pidReads;return p==objects[4]?3:p==objects[6]?4:IsLocalPC(p)?1:2;}
 static float* LocOf(BYTE* p){return (float*)(p+0xe4);}
 static bool InList(BYTE* p,BYTE* const* list,int n){while(n--)if(list[n]==p)return true;return false;}
 static void Log(const char*,...){}
 static bool SceneScripted(BYTE* p){return p[0x360]!=0;}
+static bool replaceOnMove,partialMove,loadOnMove,reconnectOnMove;
 static bool TpNativeSetLocation(BYTE* p,float* dest){
     ++moves;
+    if(loadOnMove){g_waitingGuest=true;return false;}
+    if(reconnectOnMove)++g_syncGeneration;
+    if(partialMove){LocOf(p)[0]+=25;return false;}
     if(blocked)return false;
+    if(replaceOnMove)++p[0x18];
     memcpy(LocOf(p),dest,12);return true;
 }
 // PRODUCTION
 static void SceneClientMove(BYTE*,BYTE* p){
     ++corrections;
-    TpFind(p)->trail.resetAfterMove(clockMs);
-    TpFind(p)->drift={};
+    TpFind(p)->afterMove(clockMs);
 }
 int main(){
     InitializeCriticalSection(&g_gpCs);g_gpCsInit=true;
@@ -73,6 +87,8 @@ int main(){
     assert(!TpGuestReport(guest,&report));
     g_gp[0].pid=2;
     assert(TpGuestReport(guest,&report));
+    g_gp[0].at=clockMs+1;tickAtLock=true;
+    if(!TpGuestReport(guest,&report)){puts("FAIL: fresh position arrived while acquiring the lock");return 1;}
     int before=moves;
     for(int i=0;i<15;++i){clockMs+=200;TpSample(g_to);TickReconcile(g_to);}
     assert(corrections==1);
@@ -219,7 +235,83 @@ int main(){
         for(int i=0;i<10;++i){step();TickRally(g_to);}
         assert(moves==before+1);
     }
+    int failures=0;
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    // Streaming a second GameInfo may change table order without travel.
+    h[2]=g[2]=0;door(1,true,true);
+    g_to.ngame=2;g_to.game[0]=objects[4];g_to.game[1]=objects[0];step(false);
+    check(TpStable(host) && TpLeaderActive(g_to,clockMs) && doorAnchor==guest,
+          "reordering GameInfo lost the crossing and the activator");
+    g_to.ngame=1;g_to.game[0]=objects[0];
+    door(1,true,true);
+    ++guest[0x18];step(false);
+    check(!TpStable(guest) && !TpLeaderActive(g_to,clockMs) && !doorAnchor,
+          "replacement pawn inherited route or activator");
+    check(!TpGuestReport(guest,&report),"replacement pawn inherited previous position report");
+    door(0,true,true);++objects[0][4];step(false);
+    check(!TpStable(guest) && !rallyPending && !TpGuestReport(guest,&report),
+          "replacement game retained previous rally and guest state");
+    door(0,true,true);
+    clockMs+=20;h[0]+=3000;TpSample(g_to);
+    check(!TpStable(host) && !doorAnchor,"sub-100ms teleport retained an unsafe route");
+    door(0,true,true);repaired=corrections;replaceOnMove=true;
+    bool relocated=TpGuestNear(host,guest,nullptr,"rally");
+    replaceOnMove=false;
+    check(!relocated && corrections==repaired,"client correction sent to a replacement pawn");
+    door(0,true,true);++g_syncGeneration;step(false);
+    check(!TpStable(host) && !rallyPending && !TpGuestReport(guest,&report),
+          "same-load reconnect kept a prior route");
+    door(0,false,false);rallyPending=false;
+    TickTpFollow(g_to);++host[0x18];h[0]+=3000;step();TickTpFollow(g_to);
+    check(!rallyPending,"new host identity interpreted as teleport");
+    door(0,false,false);before=moves;partialMove=true;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before+1 &&
+          TpFind(guest)->trail.cooling(clockMs),"retried after partial engine movement");
+    partialMove=false;
+    door(0,false,false);before=moves;loadOnMove=true;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before+1,
+          "retried a landing after a load started inside the move");
+    loadOnMove=g_waitingGuest=false;
+    door(0,false,false);before=moves;repaired=corrections;reconnectOnMove=true;
+    *(float*)(guest+g_tpVelOff)=17.f;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before+1 &&
+          corrections==repaired && *(float*)(guest+g_tpVelOff)==17.f,
+          "velocity or correction crossed a reconnect inside a move");
+    reconnectOnMove=false;
+    h[2]=g[2]=0;door(0,false,false);before=moves;TickRescue(g_to);
+    for(int k=0;k<10;++k){g[2]-=150;step();TickRescue(g_to);}
+    TpStreamGuard("SeqAct_Teleport");
+    for(int k=0;k<5;++k){g[2]-=150;h[0]+=90;step();TickRescue(g_to);}
+    check(moves==before,"fall timer carried across scripted teleport");
+    h[2]=g[2]=0;door(0,false,false);rallyPending=false;g[0]=-5000;before=moves;
+    for(int k=0;k<56;++k){
+        g_to.pc[0]=objects[k%2];g_to.pc[1]=objects[1-k%2];
+        h[0]+=50;step();TickLeash(g_to);
+    }
+    check(moves==before+1,"controller reorder kept resetting leash");
+    g_to.pc[0]=objects[0];g_to.pc[1]=objects[1];
+    door(0,false,false);rallyPending=false;g[0]=-5000;before=moves;
+    for(int k=0;k<50;++k){h[0]+=50;step();TickLeash(g_to);}
+    ++guest[0x18];h[0]+=50;step();TickLeash(g_to);
+    check(moves==before,"replacement guest inherited a stationary leash timer");
+    door(0,false,false);pidReads=0;
+    for(int k=0;k<40;++k)assert(TpStable(host));
+    printf("MEASURE: repeated route stability %d PlayerID lookups\n",pidReads);
+    check(pidReads==0,"read PlayerID repeatedly during stable-route check");
+    // A held leader and repeated, blocked landing point used to trigger a
+    // complete scan per candidate. Count production trail reads, not wall time.
+    door(0,false,false);blocked=true;h[0]=0;g[0]=4000;
+    for(int k=0;k<128;k++) {
+        clockMs+=100;h[0]=k<90?0.f:600.f;
+        TpSample(g_to);g_gp[0].at=clockMs;memcpy(g_gp[0].p,g,12);
+    }
+    before=moves;pointReads=0;
+    check(!TpGuestNear(host,guest,nullptr,"rally") && moves==before+1,
+          "duplicate landing point retried or all candidate points missed");
+    printf("MEASURE: held-route lookup %u point reads\n",pointReads);
+    check(pointReads>0 && pointReads<=640,"held-route search exceeded a linear read budget");
     DeleteCriticalSection(&g_gpCs);
+    if(failures)return 1;
     puts("PASS movement: refused landing, deep fall, cooldown, PID, stale reports, correction, trail, travel, host/guest doors, loading, held routes, four players");
 }
 '''
@@ -228,15 +320,17 @@ def main(root):
     source=root/'src/proxy_dinput8'
     tp=(source/'tp.inc').read_text(encoding='utf8')
     tick=(source/'gametick.inc').read_text(encoding='utf8')
-    parts=[tp[tp.index('static int g_tpVelOff'):tp.index('static bool TpNativeSetLocation')],
+    parts=[tick[tick.index('struct StoryObject'):tick.index('// Offsets discovered')],
+           tick[tick.index('static const int kRescueFallSec'):tick.index('static bool TpGuestNear')],
+           tp[tp.index('static int g_tpVelOff'):tp.index('static bool TpNativeSetLocation')],
            tp[tp.index('static float TpDist'):tp.index('static void TpGuestCommand')],
            tp[tp.index('static const float kFollowJump'):tp.index('static void TickReconcile')],
            tp[tp.index('static void TpStreamGuard'):],
-           tp[tp.index('static void TickReconcile'):tp.index('// streamguard (ini')],
-           tick[tick.index('static const int kRescueFallSec'):tick.index('static bool TpGuestNear')],
-           tick[tick.index('static void TickRescue'):tick.index('// ---------------------------------------------------------------- spawn helper')]]
+           tp[tp.index('static void TickReconcile'):tp.index('// streamguard (ini')]]
     vc=vcvars()
     with tempfile.TemporaryDirectory() as d:
+        movement=(source/'movement.h').read_text(encoding='utf8')
+        (Path(d)/'movement.h').write_text(movement.replace('return samples[','++pointReads; return samples['),encoding='utf8')
         (Path(d)/'movement.cpp').write_text(HARNESS.replace('// PRODUCTION','\n'.join(parts)),encoding='utf8')
         subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc /I"{source}" movement.cpp',cwd=d,shell=True,check=True)
         subprocess.run([Path(d)/'movement.exe'],cwd=d,check=True,timeout=10)

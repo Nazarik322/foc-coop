@@ -15,7 +15,10 @@ STUB = r'''
 #include <windows.h>
 struct TickObjs { int ngame, npc; BYTE* pc[1]; };
 struct TArr { int Num; void** Data; };
-struct Obj { const char* name; const char* cls; };
+struct Obj {
+    const char* name; unsigned packed; const char* cls;
+    Obj(const char* label,const char* type,unsigned number=0):name(label),packed(number),cls(type){}
+};
 static void* slots[16390];
 static TArr data = {16385, slots};
 static DWORD clockMs;
@@ -23,7 +26,9 @@ static DWORD clockMs;
 static const char* chapter = "L01";
 static bool g_syncOn = true, g_kMirror = true, spawned = false, accept = true;
 static CRITICAL_SECTION g_syncCs;
-static int accepted, lastInput, scanned;
+static int accepted, lastInput, scanned, labels;
+static bool loading;
+static bool StoryLoadBlocked(){return loading;}
 static int g_guestLoadedEpoch=1;
 static LONG g_syncGeneration=0;
 static bool IsObjFast(BYTE* p) { return p != nullptr; }
@@ -31,7 +36,7 @@ static bool IsLocalPC(BYTE*) { return true; }
 static bool PawnOf(BYTE*) { return spawned; }
 static bool TraceIsSeqOp(BYTE*) { ++scanned; return true; }
 static TArr* GObj() { return &data; }
-static void ObjLabel(BYTE* o, char* s, size_t n) { strcpy_s(s, n, ((Obj*)o)->name); }
+static void ObjLabel(BYTE* o, char* s, size_t n) { ++labels;strcpy_s(s, n, ((Obj*)o)->name); }
 static bool ClassNameOf(BYTE* o, char* s, size_t n) { strcpy_s(s, n, ((Obj*)o)->cls); return true; }
 static void MapName(const TickObjs&, char* s, size_t n) { strcpy_s(s, n, chapter); }
 static bool KpImpulse(BYTE*, int i, const char*) {
@@ -50,12 +55,19 @@ static void tick(DWORD elapsed=300) {
     TickObjs t = {0, 1, {(BYTE*)&data}};
     TickKMirrorGuest(t);
 }
+static int syncCalls;
+static void TickSync(const TickObjs&){++syncCalls;loading=true;++g_guestLoadedEpoch;}
+static void TickKMirror(const TickObjs& t){if(!t.ngame) TickKMirrorGuest(t);}
+static void TimedPart(const char*,void(*run)(const TickObjs&),const TickObjs& t){run(t);}
+static void frame(const TickObjs& t) {
+    // Insert the actual snapshot/mirror dispatch in production order.
+}
 int main() {
     InitializeCriticalSection(&g_syncCs);
     Obj toggle = {"Toggle_1", "SeqAct_ToggleHidden"};
     Obj tex = {"Texture_2", "SeqAct_ForceActorMipsResident"};
     Obj shake = {"Shake_3", "SeqAct_CameraShake"};
-    Obj other = {"Unrelated_1", "SeqAct_SetMaterial"};
+    Obj other = {"Unrelated_8999", "SeqAct_SetMaterial",9000};
     for (auto& slot : slots) slot = &other;
     slots[16384] = &toggle;
     send("Toggle_1 0 L01"); tick();
@@ -65,7 +77,9 @@ int main() {
     assert(scanned == 8192 && !accepted);
     tick(); tick();
     assert(accepted == 1 && lastInput == 1);
+    int baselineCalls=labels;
     send("Texture_2 0 L01"); tick();
+    tick(10); tick(10); // finish its first lookup with the asset still absent
     slots[3] = &tex;
     int before = scanned;
     for (int i=0; i<10; ++i) tick(10);
@@ -120,16 +134,63 @@ int main() {
     data.Num=16385;tick();tick();tick();
     assert(accepted==6 && lastInput==0);
     puts("PASS: scan growth, a duplicate in the new tail and recovery after shrink");
+    int failed=0;
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failed;}};
+    printf("Label reads for one requested op among 16385 objects: %d\n",baselineCalls);
+    check(baselineCalls<=3,"looked up every unrelated operation label");
+    auto drain=[](){tick(1700);tick(10);tick(10);tick(300);};
+    int old=accepted;
+    send("Toggle_1 1 L04 2:12");send("Toggle_1 0 L04 2:11");drain();
+    check(accepted==old+1 && lastInput==1,"reordered toggle replaced the newer state");
+    old=accepted;
+    send("Toggle_1 1 L04 2:12");drain();
+    check(accepted==old,"applied duplicate visual impulse twice");
+    old=accepted;send("Toggle_1 0 L04 1:55");drain();
+    check(accepted==old,"old load applied after a checkpoint on the same map");
+    old=accepted;send("Toggle_1 0 L04 3:1");drain();
+    check(accepted==old,"future load applied before its own ready state");
+    loading=true;++g_guestLoadedEpoch;drain();
+    check(accepted==old,"guest visual changed while still loading");
+    loading=false;drain();
+    check(accepted==old+1 && lastInput==0,"early packet lost when the new snapshot arrived");
+    old=accepted;
+    send("Toggle_1 1 L04 3:2");++g_syncGeneration;send("Toggle_1 0 L04 3:1");
+    drain();
+    check(accepted==old+1 && lastInput==0,"socket rotation discarded the new connection's first message");
+    slots[1]=&shake; old=accepted;
+    send("Shake_3 0 L04 3:2");tick(10);tick(10);tick(10);
+    check(accepted==old+1,"short-lived shake blocked by an unrelated missing-label cooldown");
+    send("Shake_3 0 L04 3:2");drain();
+    check(accepted==old+1,"duplicate or missing shake after a fresh scan");
+    old=accepted;
+    send("Toggle_1 1 L04 3:2 extra");send("Toggle_1 1 L04 bogus");
+    send("Toggle_1 1 L04 3:4294967298");send("Toggle_1 +1 L04 3:2");drain();
+    check(accepted==old,"malformed suffix treated as a valid impulse");
+    // The final scan slice coincides with the new unreleased checkpoint.
+    // Old visual work must not run while the new world is being populated.
+    send("Toggle_1 0 L04 3:3");tick(10);tick(10);
+    frame({0,1,{(BYTE*)&data}});
+    check(syncCalls==1 && accepted==old && loading,"guest applied the old impulse before its new load");
+    frame({1,1,{(BYTE*)&data}});
+    check(syncCalls==2,"host must also dispatch sync exactly once");
+    if(failed)return 1;
+    puts("PASS: bounded label reads, order, duplicate, early arrival, release, epoch and connection validation");
     DeleteCriticalSection(&g_syncCs);
 }
 '''
 
 def main(root):
     source = (root/'src/proxy_dinput8/kmirror.inc').read_text(encoding='utf8')
-    queue = source[source.index('struct KmPacket '):]
+    sync = (root/'src/proxy_dinput8/sync.inc').read_text(encoding='utf8')
+    names = sync[sync.index("struct StoryLabelFilter"):sync.index("struct StoryActivity")]
+    fields = sync[sync.index("template<size_t N,size_t M>"):sync.index("static bool RecordReady")]
+    queue = names + fields + source[source.index('struct KmPacket '):]
+    tick=(root/'src/proxy_dinput8/gametick.inc').read_text(encoding="utf-8")
+    dispatch="\n".join(line for line in tick.splitlines() if 'TimedPart("TickSync"' in line or 'TimedPart("TickKMirror"' in line)
+    test=TEST.replace('// Insert the actual snapshot/mirror dispatch in production order.',dispatch)
     vc = vcvars()
     with tempfile.TemporaryDirectory() as work:
-        (Path(work)/'stream.cpp').write_text(STUB+queue+TEST, encoding='utf8')
+        (Path(work)/'stream.cpp').write_text(STUB+queue+test, encoding='utf8')
         (Path(work)/'test.cmd').write_text(
             f'@echo off\ncall "{vc}" >nul || exit /b 1\n'
             'cl /nologo /EHsc /utf-8 /W3 stream.cpp || exit /b 1\nstream.exe\n')

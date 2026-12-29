@@ -35,6 +35,30 @@ static bool IsObjFast(const void* p) {
         return idx >= 1 && idx <= (unsigned)go->Num && (BYTE*)go->Data[idx - 1] == o;
     } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+// Pointers and names can both be reused across a same-map restart. Callers
+// validate the live object before reading its header. A saved pointer alone
+// is never evidence that a world, controller or script still owns a slot.
+struct StoryObject {
+    BYTE* object;
+    unsigned name,cls,index;
+    static StoryObject capture(BYTE* p) {
+        return {p,*(unsigned*)(p+4),*(unsigned*)(p+0x14)&0x1fff,*(unsigned*)(p+0x18)&0x3ffff};
+    }
+    bool matches(BYTE* p) const {
+        return p && p==object && name==*(unsigned*)(p+4) &&
+            cls==(*(unsigned*)(p+0x14)&0x1fff) && index==(*(unsigned*)(p+0x18)&0x3ffff);
+    }
+};
+static BYTE* StoryGame(const TickObjs& t,const StoryObject& previous) {
+    BYTE* first=nullptr;
+    for(int i=0;i<t.ngame;++i) {
+        BYTE* p=t.game[i];
+        if(!IsObjFast(p)) continue;
+        if(previous.matches(p)) return p;
+        if(!first) first=p;
+    }
+    return first;
+}
 // Offsets discovered by probing may contain indices or flags, not object
 // addresses. Check the header BEFORE reading the embedded object index.
 // Known UObject fields stay on the normal fast path.
@@ -67,11 +91,28 @@ static void RegisterClassObj(BYTE* cls) {
     // TnSurvivalGame was never seen, the host never told its relay the match port)
     if (own == 0 || own >= 8191 || (g_classObjById[own + 1] == cls && g_classNameById[own + 1] == NameIdxOf(cls))) return;
     char nm[80];
-    if (!ObjNameStr(cls, nm, sizeof(nm))) return;
+    if(!ObjNameStr(cls,nm,sizeof(nm))) {
+        // The new class may precede its name in a streaming update. Do
+        // not expose the previous class while waiting for the next tick.
+        g_classObjById[own+1]=nullptr;
+        g_classNameById[own+1]=0;
+        g_kindById[own+1]=K_NONE;
+        return;
+    }
     g_classObjById[own + 1] = cls; g_classNameById[own + 1] = NameIdxOf(cls);
     g_kindById[own + 1] = ClassKind(nm);
     if (strstr(nm,"MoviePlayer") || strstr(nm,"GFxMovie"))
         Log("partyui: class=%s accepted=%d",nm,g_kindById[own+1]==K_MENU_MOVIE);
+}
+
+// A live instance can precede its class in GObjects. Validate the cached
+// class before using the old kind, even before this tick has registered it.
+static bool RegisteredClassCurrent(unsigned cid) {
+    if(!cid || cid>=8192) return false;
+    BYTE* cls=g_classObjById[cid];
+    return IsObjFast(cls) && (*(unsigned*)(cls+0x14)&0x1fff)==3 &&
+        !(*(unsigned*)(cls+4)&0x3fff) && NameIdxOf(cls)==g_classNameById[cid] &&
+        *(unsigned*)(cls+0x84)==cid-1;
 }
 
 static void TickCollect(TArr* go, TickObjs& t) {
@@ -82,7 +123,7 @@ static void TickCollect(TArr* go, TickObjs& t) {
         unsigned cid = *(unsigned*)(obj + 0x14) & 0x1fff;
         if (cid == 3) { RegisterClassObj(obj); continue; }
         BYTE k = g_kindById[cid];
-        if (!k) continue;
+        if (!k || !RegisteredClassCurrent(cid)) continue;
         // A named movie can have instance number zero. Filter templates by name instead.
         if (k == K_MENU_MOVIE) {
             if (t.nmovies>=16 || !IsObjFast(obj) || !*(DWORD*)(obj+0x30)) continue;
@@ -225,7 +266,11 @@ static void TickHostFirst(const TickObjs& t) {
 // exists, B15/B27). Walking down a level is not a fall (2b goes down 6000 uu in steps). No absolute height limit:
 // chapter 8b lies around z = -64000. Never write a position if the engine rejects the move.
 #include "movement.h"
+static bool StoryCoopRunning();
+static bool StoryRoleCurrent(const TickObjs& t);
+static bool StoryLoadBlocked();
 static void TpSample(const TickObjs& t);
+static void TpLeave();
 static bool TpStable(BYTE* p);
 static const int kRescueFallSec = 3;
 static const float kRescueDropPerSec = 400.0f;
@@ -240,43 +285,8 @@ static void TickSoloAudit(const TickObjs& t);
 static void TickTraceAll(const TickObjs& t);  // trace.inc
 static void TickGfxSync(const TickObjs& t);   // gfxsync.inc
 static void TickKMirror(const TickObjs& t);   // kmirror.inc
-static void TickLobby(const TickObjs& t);     // lobby.inc (overlay.inc)                                          // tp.inc
-static void TickRescue(const TickObjs& t) {
-    if (!g_rescue || !g_tpSync || t.npc < 2 || TpAnyCinematic()) return;
-    BYTE* pawns[16]; int np = 0;
-    for (int a = 0; a < t.npc && np < 16; a++) { BYTE* pw = PawnOf(t.pc[a]); if (IsObjFast(pw) && Movement::Valid(LocOf(pw))) pawns[np++] = pw; }
-    if (np < 2) return;
-    static BYTE* fp[16]; static float fz[16]; static int fticks[16]; static DWORD lastSample = 0;
-    if (GetTickCount() - lastSample < 1000) return;
-    if (GetTickCount()-lastSample>2000) memset(fp,0,sizeof(fp));
-    lastSample = GetTickCount();
-    int kOf[16];
-    for (int a = 0; a < np; a++) {
-        int k = -1; for (int j = 0; j < 16; j++) if (fp[j] == pawns[a]) k = j;
-        if (k < 0) { for (int j = 0; j < 16 && k < 0; j++) if (!fp[j] || !InList(fp[j], pawns, np)) { k = j; fp[j] = pawns[a]; fz[j] = LocOf(pawns[a])[2]; fticks[j] = 0; } }
-        kOf[a] = k;
-        if (k < 0) continue;
-        float z = LocOf(pawns[a])[2]; fticks[k] = (fz[k] - z > kRescueDropPerSec) ? fticks[k] + 1 : 0; fz[k] = z;
-    }
-    // anchor: the highest pawn that is not falling
-    int anc = -1; // require an eligible anchor
-    for (int a = 0; a < np; a++) if (kOf[a] >= 0 && fticks[kOf[a]] == 0 && TpCanAnchor(pawns[a]) && (anc < 0 || LocOf(pawns[a])[2] > LocOf(pawns[anc])[2])) anc = a;
-    if (anc < 0) return;   // everybody falls: death and the checkpoint restart handle it
-    float* ref = LocOf(pawns[anc]);
-    for (int a = 0; a < np; a++) {
-        int k = kOf[a];
-        if (a==anc || k<0) continue;
-        // Two successive steep drops relative to a stable teammate are
-        // enough for a void fall. A single scripted jump never qualifies.
-        if (fticks[k]<kRescueFallSec && !(fticks[k]>=2 && ref[2]-LocOf(pawns[a])[2]>4000.f)) continue;
-        float* loc = LocOf(pawns[a]);
-        if (ref[2] - loc[2] < 1500.0f) continue;
-        static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 20) Log("rescue: pawn %p fell %d s to z=%.0f, moving next to %p (%.0f,%.0f,%.0f)", pawns[a], fticks[k], loc[2], pawns[anc], ref[0], ref[1], ref[2]);
-        if (TpGuestNear(pawns[anc], pawns[a], nullptr, "rescue")) {
-            fticks[k] = 0; fz[k] = LocOf(pawns[a])[2];
-        }
-    }
-}
+static void TickLobby(const TickObjs& t);     // lobby.inc (overlay.inc)
+static void TickRescue(const TickObjs& t);   // tp.inc
 
 // ---------------------------------------------------------------- spawn helper state (B1 diagnosis)
 // TnGame.SpawnHelper -> TnPlayerSpawnHelper.Players: TArray<{TnPlayerController PC; byte GameState}>, 8 bytes per entry.
@@ -284,25 +294,43 @@ static void TickRescue(const TickObjs& t) {
 // Offsets are found at run time: the Game field that points at a live helper, and the helper field holding an array
 // whose entries are known controllers.
 static int g_shGameOff = -1, g_shPlayersOff = -1;
-static TArr* PlayersArrayAt(BYTE* helper, int off, const TickObjs& t) {
-    TArr* a = (TArr*)(helper + off);
+static StoryObject spawnWorld;
+static TArr* PlayersArrayAt(BYTE* helper,int off,const TickObjs& t,bool headerChecked=false) {
+    if(!helper || off<0 || (!headerChecked && !Rd(helper+off,sizeof(TArr)))) return nullptr;
+    TArr* a=(TArr*)(helper+off);
     if (a->Num < 1 || a->Num > 16 || a->Max < a->Num || a->Max > 64 || (UINT_PTR)a->Data < 0x10000 || ((UINT_PTR)a->Data & 3)) return nullptr;
-    for (int i = 0; i < a->Num; i++) if (!InList(*(BYTE**)((BYTE*)a->Data + i * 8), t.pc, t.npc)) return nullptr;
+    if(!Rd(a->Data,a->Num*8)) return nullptr;
+    for (int i=0;i<a->Num;++i) {
+        BYTE* entry=(BYTE*)a->Data+i*8;
+        BYTE* pc=*(BYTE**)entry;
+        if(!InList(pc,t.pc,t.npc) || entry[4]>3) return nullptr;
+        for(int j=0;j<i;++j) if(*(BYTE**)((BYTE*)a->Data+j*8)==pc) return nullptr;
+    }
     return a;
+}
+static BYTE* SpawnHelperFor(BYTE* game,const TickObjs& t) {
+    if(g_shGameOff<0 || !IsObjFast(game) || !Rd(game+g_shGameOff,sizeof(BYTE*))) return nullptr;
+    BYTE* helper=*(BYTE**)(game+g_shGameOff);
+    return InList(helper,t.helper,t.nhelper) && IsObjFast(helper) ? helper : nullptr;
 }
 static void TickSpawnHelper(const TickObjs& t) {
     for (int i = 0; i < 16; i++) g_spawnState[i] = -1;
-    if (t.ngame < 1 || t.nhelper < 1 || t.npc < 1) return;
-    BYTE* game = t.game[0];
-    BYTE* helper = nullptr;
-    if (g_shGameOff >= 0 && InList(*(BYTE**)(game + g_shGameOff), t.helper, t.nhelper)) helper = *(BYTE**)(game + g_shGameOff);
-    static DWORD lastSearch = 0;
-    if (!helper && GetTickCount() - lastSearch > 2000) {
-        lastSearch = GetTickCount();
-        for (int off = 0x100; off < 0x1000 && !helper; off += 4) {
-            if (!Rd(game + off, 4)) break;
-            BYTE* h = *(BYTE**)(game + off);
-            if (!InList(h, t.helper, t.nhelper)) continue;
+    BYTE* game=StoryGame(t,spawnWorld);
+    static DWORD lastSearch;
+    if(!game) {spawnWorld={};return;}
+    if(!spawnWorld.matches(game)) {
+        spawnWorld=StoryObject::capture(game);
+        lastSearch=0;
+    }
+    if(t.nhelper<1 || t.npc<1) return;
+    BYTE* helper=SpawnHelperFor(game,t);
+    if(!helper && (!lastSearch || GetTickCount()-lastSearch>2000)) {
+        lastSearch=GetTickCount();
+        bool readable=Rd(game+0x100,0x1000-0x100);
+        for(int off=0x100;off<0x1000 && !helper;off+=4) {
+            if(!readable && !Rd(game+off,4)) break;
+            BYTE* h=*(BYTE**)(game+off);
+            if(!InList(h,t.helper,t.nhelper) || !IsObjFast(h)) continue;
             helper = h; g_shGameOff = off;
             char cn[80]; ClassNameOf(h, cn, sizeof(cn));
             Log("spawnhelper: Game %p +0x%x -> %p (%s)", game, off, h, cn);
@@ -310,8 +338,9 @@ static void TickSpawnHelper(const TickObjs& t) {
     }
     if (!helper) return;
     TArr* arr = g_shPlayersOff >= 0 ? PlayersArrayAt(helper, g_shPlayersOff, t) : nullptr;
+    bool readable=!arr && Rd(helper+0x1c,0xfc-0x1c+sizeof(TArr));
     for (int off = 0x1c; off < 0x100 && !arr; off += 4) {
-        arr = PlayersArrayAt(helper, off, t);
+        arr=PlayersArrayAt(helper,off,t,readable);
         if (arr && off != g_shPlayersOff) { g_shPlayersOff = off; Log("spawnhelper: Players array at helper+0x%x (%d entries)", off, arr->Num); }
     }
     if (!arr) return;
@@ -372,14 +401,20 @@ static void FindGWorld(const TickObjs& t) {
 // Travels we start ourselves (host, lobby reopen, or the game menu) name the map: it
 // becomes the current map as soon as a new GameInfo exists, and stays it while that GameInfo lives. After a travel
 // inside the running game the world objects did not tell the map reliably (B29, 2026-10-20).
-static char g_pendingMap[96] = "", g_knownMap[96] = ""; static BYTE* g_pendingOldGame = nullptr; static BYTE* g_knownGame = nullptr; static DWORD g_pendingAt = 0;
+static char g_pendingMap[96],g_knownMap[96];
+static StoryObject pendingGames[4],knownGame;
+static DWORD g_pendingAt;
 static void NoteTravel(const char* cmd) {   // "open <map>?..." / "start <map>..."
     const char* p = cmd; while (*p == ' ') p++;
     if (_strnicmp(p, "open ", 5) && _strnicmp(p, "start ", 6)) return;
     p = strchr(p, ' '); while (p && *p == ' ') p++; if (!p) return;
     char m[96]; size_t k = 0; while (p[k] && p[k] != '?' && p[k] != ' ' && k < sizeof(m) - 1) { m[k] = p[k]; k++; } m[k] = 0;
     if (!m[0] || strchr(m, ':') || strchr(m, '.')) return;   // an address (join), not a map
-    strncpy_s(g_pendingMap, m, _TRUNCATE); g_pendingOldGame = g_to.ngame ? g_to.game[0] : nullptr; g_pendingAt = GetTickCount();
+    strncpy_s(g_pendingMap,m,_TRUNCATE);
+    memset(pendingGames,0,sizeof(pendingGames));
+    for(int i=0;i<g_to.ngame && i<4;i++)
+        if(IsObjFast(g_to.game[i])) pendingGames[i]=StoryObject::capture(g_to.game[i]);
+    g_pendingAt=GetTickCount();
     Log("tick: travel to %s noted", m);
 }
 // A streamed FrontEnd package is not evidence that the campaign ended.
@@ -420,14 +455,23 @@ static void ResolveGuestWorld(const TickObjs& t) {
 }
 static bool KnownMapName(const TickObjs& t, char* out, size_t n) {
     if (!t.ngame && guestWorldMap[0]) {strncpy_s(out,n,guestWorldMap,_TRUNCATE);return true;}
-    BYTE* game = t.ngame ? t.game[0] : nullptr;
-    if (g_pendingMap[0] && game && game != g_pendingOldGame) {
-        strncpy_s(g_knownMap, g_pendingMap, _TRUNCATE); g_knownGame = game; g_pendingMap[0] = 0;
-        char cn[64] = ""; ClassNameOf(game, cn, sizeof(cn)); Log("tick: current map %s (game %s)", g_knownMap, cn);
+    if(g_pendingMap[0] && GetTickCount()-g_pendingAt>120000) g_pendingMap[0]=0;
+    BYTE* game=StoryGame(t,knownGame);
+    // A reordered table or an overlapping GameInfo during streaming is not
+    // proof that a travel succeeded. Wait for one genuinely new game.
+    if(g_pendingMap[0] && game && t.ngame==1) {
+        bool previous=false;
+        for(const auto& old:pendingGames) if(old.matches(game)) {previous=true;break;}
+        if(!previous) {
+            knownGame=StoryObject::capture(game);
+            strncpy_s(g_knownMap,g_pendingMap,_TRUNCATE);g_pendingMap[0]=0;
+            char cn[64]="";ClassNameOf(game,cn,sizeof(cn));
+            Log("tick: current map %s (game %s)",g_knownMap,cn);
+        }
     }
-    if (g_pendingMap[0] && GetTickCount() - g_pendingAt > 120000) g_pendingMap[0] = 0;   // the travel failed
-    if (g_knownGame && game == g_knownGame && IsObjFast(game)) { strncpy_s(out, n, g_knownMap, _TRUNCATE); return true; }
-    return false;
+    if(!knownGame.matches(game)) return false;
+    strncpy_s(out,n,g_knownMap,_TRUNCATE);
+    return true;
 }
 static int g_outerOff = -1;
 static bool PcMapName(const TickObjs& t, char* out, size_t n) {
@@ -456,7 +500,7 @@ static void MapName(const TickObjs& t, char* out, size_t n) {
         static BYTE* last[16]; static int nlast = -1;
         bool diff = nlast != t.nuworld; for (int w = 0; w < t.nuworld && !diff; w++) diff = last[w] != t.uworld[w];
         if (diff) {
-            nlast = t.nuworld; char line[900]; size_t k = _snprintf_s(line, _TRUNCATE, "tick: %d world(s):", t.nuworld);
+            nlast = t.nuworld; char line[1400]; size_t k = _snprintf_s(line, _TRUNCATE, "tick: %d world(s):", t.nuworld);
             for (int w = 0; w < t.nuworld; w++) {
                 last[w] = t.uworld[w]; char m[64] = "-";
                 if (g_urlOff >= 0 && Rd(t.uworld[w], 0x800) && WideIs(t.uworld[w] + g_urlOff, L"unreal")) FStrAscii(t.uworld[w] + g_urlOff + 0x1c, m, sizeof(m));
@@ -776,13 +820,18 @@ static void TickPossessFix(const TickObjs& t) {
             best = t.pawn[i];   // the newest spawn is last in GObjects order
         }
         if (!best) continue;
+        BYTE* helper=SpawnHelperFor(StoryGame(t,spawnWorld),t);
+        TArr* arr=PlayersArrayAt(helper,g_shPlayersOff,t);
+        BYTE* entry=nullptr;
+        if(arr) for(int i=0;i<arr->Num;i++) {
+            BYTE* e=(BYTE*)arr->Data+i*8;
+            if(*(BYTE**)e==pc && e[4]==2) {entry=e;break;}
+        }
+        if(!entry) continue;
         for (int k = 0; k < g_nPawnCtlOffs; k++) *(BYTE**)(best + g_pawnCtlOffs[k]) = pc;
         *(BYTE**)(pc + 0x1d0) = best; *(BYTE**)(pc + 0x374) = best;
         // stop the spawn helper from spawning more pawns: GameState 3
-        if (g_shGameOff >= 0 && g_shPlayersOff >= 0) {
-            BYTE* helper = *(BYTE**)(t.game[0] + g_shGameOff); TArr* arr = (TArr*)(helper + g_shPlayersOff);
-            for (int i = 0; i < arr->Num && i < 16; i++) { BYTE* e = (BYTE*)arr->Data + i * 8; if (*(BYTE**)e == pc) e[4] = 3; }
-        }
+        entry[4]=3;
         Log("possessfix: guest PC %p <- pawn %p (%d fields)", pc, best, g_nPawnCtlOffs);
     }
 }
@@ -1032,14 +1081,44 @@ static bool ScriptedMomentNow(const TickObjs& t) {
     }
     return false;
 }
-static BYTE *deathWorld, *deathRequester;
+struct RespawnWatch {
+    StoryObject pc,pawn;
+    DWORD since;
+    bool seen;
+};
+static RespawnWatch respawnWatch[16];
+static StoryObject activeDeathWorld,deathWorld,deathOwner;
+struct DeathVictim {StoryObject pc,pawn;};
+static DeathVictim deathVictims[16];
+static bool deathOwnerIsPlayer;
+static BYTE* deathRequester;
+static int deathCount;
+static bool g_allDown;
 static DWORD confirmAt,allDownSince;
 static void ClearDeathTimers() {
-    deathWorld=deathRequester=g_cdSkippedObj=nullptr;
-    confirmAt=allDownSince=g_gameOverAt=0;
+    deathWorld=deathOwner={};
+    deathRequester=g_cdSkippedObj=nullptr;
+    deathCount=0; g_allDown=false;
+    confirmAt=allDownSince=g_gameOverAt=g_cdSkippedAt=0;
+    memset(respawnWatch,0,sizeof(respawnWatch));
+}
+static void DeathScope(const TickObjs& t,bool coop) {
+    BYTE* active=coop && t.npc>=2 ? StoryGame(t,activeDeathWorld) : nullptr;
+    if(active && activeDeathWorld.matches(active)) return;
+    if(active || activeDeathWorld.object || deathRequester) ClearDeathTimers();
+    activeDeathWorld=active?StoryObject::capture(active):StoryObject{};
+}
+static bool DeathRequestCurrent(const TickObjs& t) {
+    return g_coopDeath && t.npc>=2 && IsObjFast(deathRequester) &&
+        deathOwner.matches(deathRequester) && (!deathOwnerIsPlayer || InList(deathRequester,t.pc,t.npc)) &&
+        deathWorld.matches(StoryGame(t,deathWorld));
 }
 static bool CoopDeathSkip(BYTE* obj) {
-    if (!StoryMapNow(g_to)) return false;
+    // The existing game-over callback can outlive a session or a controller.
+    if (!g_coopDeath || !StoryMapNow(g_to) || !StoryCoopRunning() || StoryLoadBlocked() ||
+        !IsObjFast(obj) || (g_to.ngame && g_to.npc<2)) return false;
+    BYTE* game=StoryGame(g_to,activeDeathWorld);
+    if(g_to.ngame && !game) return false;
     int alive = 0, down = 0, n = g_to.npc;
     char line[600]; size_t k = 0;
     char on[96] = ""; ObjLabel(obj, on, sizeof(on));
@@ -1047,7 +1126,16 @@ static bool CoopDeathSkip(BYTE* obj) {
     for (int a = 0; a < n && a < 16; a++) {
         BYTE* pc = g_to.pc[a];
         if (!IsObjFast(pc)) continue;
-        bool al = PawnAlive(pc); if (al) alive++; else down++;
+        bool al = PawnAlive(pc);
+        if (al) alive++;
+        else {
+            if(game) {
+                BYTE* pawn=PawnOf(pc);
+                deathVictims[down]={StoryObject::capture(pc),pawn?StoryObject::capture(pawn):StoryObject{}};
+            }
+            ++down;
+        }
+        if (a>=4) continue;  // bound detail even when travel leaves stale extra PCs
         char st[64]; StateName(pc, st, sizeof(st));
         k += _snprintf_s(line + k, sizeof(line) - k, _TRUNCATE, " pc%d %s %s%s", a, IsLocalPC(pc) ? "local" : "remote", st, al ? " alive" : " down");
     }
@@ -1068,24 +1156,48 @@ static bool CoopDeathSkip(BYTE* obj) {
         k += _snprintf_s(line + k, sizeof(line) - k, _TRUNCATE, " client: other live player pawns %d", others);
         skip = g_coopDeath && others >= 1 && down >= 1;
     }
-    if(g_to.ngame>0) {deathWorld=g_to.game[0];deathRequester=obj;confirmAt=g_gameOverAt=0;}
-    if (skip) { InterlockedIncrement(&g_cdSkipped); if (g_to.ngame > 0) { g_cdSkippedObj = obj; g_cdSkippedAt = GetTickCount(); } }
-    else if (g_to.ngame > 0 && down >= 1) g_gameOverAt = GetTickCount();   // host: everybody down -> sync.inc restarts the checkpoint
+    if(game) {
+        deathWorld=StoryObject::capture(game);
+        deathOwner=StoryObject::capture(obj);
+        deathOwnerIsPlayer=InList(obj,g_to.pc,g_to.npc);
+        deathRequester=obj; deathCount=down;
+        g_cdSkippedObj=nullptr;confirmAt=g_gameOverAt=0;
+        if(skip && down) {g_cdSkippedObj=obj;g_cdSkippedAt=GetTickCount();}
+        else if(!skip && down) g_gameOverAt=GetTickCount();
+    }
+    if (skip) InterlockedIncrement(&g_cdSkipped);
     Log("%s -> %s", line, skip ? "SKIPPED (a player is alive)" : "allowed");
     return skip;
 }
 static bool GotoStateNamed(BYTE* obj, const char* state);   // sync.inc
 static void TickCoopDeath(const TickObjs& t) {
-    if (!StoryMapNow(t)) return;
+    if (!StoryMapNow(t) || StoryLoadBlocked()) {ClearDeathTimers();return;}
     // a really dead player (fall, KillZ) cannot be spawned again in the story (the campaign RestartPlayer is empty):
     // when still dead 15 s after the skipped game over, let the game over through (same object, same state) -> the
     // MISSION FAILED menu -> autorestart presses Enter -> both restart at the last checkpoint (like single player)
-    if (g_cdSkippedObj && t.ngame > 0 && GetTickCount() - g_cdSkippedAt > 15000) {
-        bool anyDead = false; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && PawnDead(t.pc[a])) anyDead = true;
-        BYTE* o = g_cdSkippedObj; g_cdSkippedObj = nullptr;
-        if (anyDead && IsObjFast(o)) {
+    if (g_cdSkippedObj) {
+        // Reviving or losing the original victim ends that observation.
+        // A later death must get its own full rescue window.
+        bool anyDead=false;
+        if(g_cdSkippedObj!=deathRequester || !DeathRequestCurrent(t)) deathCount=0;
+        for(int i=0;i<deathCount;) {
+            const auto& victim=deathVictims[i];
+            BYTE* pc=victim.pc.object;
+            bool current=InList(pc,t.pc,t.npc) && IsObjFast(pc) && victim.pc.matches(pc);
+            BYTE* pawn=current?PawnOf(pc):nullptr;
+            if(!current || (pawn && !victim.pawn.matches(pawn)) || PawnAlive(pc)) {
+                deathVictims[i]=deathVictims[--deathCount]; continue;
+            }
+            if(PawnDead(pc)) anyDead=true;
+            ++i;
+        }
+        if(!deathCount) g_cdSkippedObj=nullptr;
+        else if(GetTickCount()-g_cdSkippedAt>15000) {
+            BYTE* o=g_cdSkippedObj;g_cdSkippedObj=nullptr;
+            if(!anyDead || ScriptedMomentNow(t)) return;
             bool ok = GotoStateNamed(o, "CampaignGameOver");
-            if(ok) g_gameOverAt = GetTickCount();
+            if(ok && DeathRequestCurrent(t)) g_gameOverAt=GetTickCount();
+            if(!IsObjFast(o)) return;
             char on[96]; ObjLabel(o, on, sizeof(on)); Log("coopdeath: a player is still dead after 15 s -> game over on %s (%s), checkpoint restart follows", on, ok ? "ok" : "failed");
         }
     }
@@ -1101,20 +1213,29 @@ static void TickCoopDeath(const TickObjs& t) {
     }
     if (t.ngame < 1) return;   // respawning is the host's job
     // respawn: a controller without a pawn whose spawn helper entry still says "in game" (3) for 4 s goes back to 0
-    static BYTE* deadPc[16]; static DWORD deadSince[16];
     DWORD now = GetTickCount();
-    if (g_shGameOff < 0 || g_shPlayersOff < 0) return;
-    BYTE* helper = *(BYTE**)(t.game[0] + g_shGameOff);
-    if (!InList(helper, t.helper, t.nhelper)) return;
-    TArr* arr = PlayersArrayAt(helper, g_shPlayersOff, t);
-    if (!arr) return;
-    bool anyAlive = false; for (int a = 0; a < t.npc; a++) if (PawnAlive(t.pc[a])) anyAlive = true;   // up, not downed
+    BYTE* game=StoryGame(t,activeDeathWorld);
+    TArr* arr=PlayersArrayAt(SpawnHelperFor(game,t),g_shPlayersOff,t);
+    if(!arr) {memset(respawnWatch,0,sizeof(respawnWatch));return;}
+    bool anyAlive=false;
+    for(int a=0;a<t.npc;++a) if(IsObjFast(t.pc[a]) && PawnAlive(t.pc[a])) {anyAlive=true;break;}
+    for(auto& watch:respawnWatch) watch.seen=false;
     for (int i = 0; i < arr->Num; i++) {
         BYTE* e = (BYTE*)arr->Data + i * 8; BYTE* pc = *(BYTE**)e;
-        int slot = -1; for (int j = 0; j < 16; j++) if (deadPc[j] == pc) slot = j;
-        if (!IsObjFast(pc) || !PawnDead(pc) || e[4] != 3 || !anyAlive) { if (slot >= 0) deadPc[slot] = nullptr; continue; }
-        if (slot < 0) { for (int j = 0; j < 16 && slot < 0; j++) if (!deadPc[j]) { slot = j; deadPc[j] = pc; deadSince[j] = now; } continue; }
-        if (now - deadSince[slot] < 4000) continue;
+        if(!anyAlive || e[4]!=3 || !IsObjFast(pc) || !PawnDead(pc)) continue;
+        RespawnWatch* slot=nullptr;
+        for(auto& watch:respawnWatch) {
+            if(watch.pc.object==pc) {slot=&watch;break;}
+            if(!slot && !watch.pc.object) slot=&watch;
+        }
+        if(!slot) continue;
+        BYTE* pawn=PawnOf(pc);
+        if(!slot->pc.matches(pc) || (pawn?!slot->pawn.matches(pawn):slot->pawn.object!=nullptr)) {
+            *slot={StoryObject::capture(pc),pawn?StoryObject::capture(pawn):StoryObject{},now,true};
+            continue;
+        }
+        slot->seen=true;
+        if(now-slot->since<4000) continue;
         char pn[96]; ObjLabel(pc, pn, sizeof(pn));
         char st[64]; StateName(pc, st, sizeof(st));
         BYTE* raw = *(BYTE**)(pc + 0x1d0);
@@ -1123,7 +1244,7 @@ static void TickCoopDeath(const TickObjs& t) {
             pn, IsLocalPC(pc) ? "local" : "remote", st, raw, rn);
         // native RestartPlayer only spawns when Controller.Pawn (+0x1d0) is null; a dead pawn can stay referenced there
         *(BYTE**)(pc + 0x1d0) = nullptr;
-        e[4] = 0; deadPc[slot] = nullptr;
+        e[4] = 0; *slot={};
         if (!g_rpAddr) {   // diagnosis: is native RestartPlayer reached for the respawn? (DR0, logged by the VEH)
             g_rpAddr = (BYTE*)GetModuleHandleW(nullptr) + (0x8a35b0 - 0x400000);   // TrySpawnPlayer (calls RestartPlayer)
             static HwbpArgs ra; ra.tid = GetCurrentThreadId(); ra.addr = g_rpAddr; ra.slot = 0;
@@ -1132,43 +1253,78 @@ static void TickCoopDeath(const TickObjs& t) {
         }
         InterlockedIncrement(&g_cdRespawns);
     }
+    for(auto& watch:respawnWatch) if(watch.pc.object && !watch.seen) watch={};
 }
 
 // ---------------------------------------------------------------- downed (B11, ini downedsec, default 0 = forever)
 // A downed player stays down until a teammate revives it: DownedHealth (how far below zero the health may go before
 // death) is raised to 1e9, so neither the bleed-out drain nor enemy fire kills it; self-destruct (2.1e9 damage) still
 // does. downedsec > 0 sets the drain so that bleeding out takes that many seconds. Revive heals by -Health +
-// RevivalHealth, so a deep negative health does not matter. Applied to every player pawn on host and guest (HUD bar).
-static bool g_allDown = false;   // TickDowned: every player is down (scene.inc: no protection then, so they can bleed out)
-static void TickDowned(const TickObjs& t) {
-    // Only the authoritative world changes bleed-out. Never leave a guest
-    // running a permanent local downed timer after losing the host.
-    if (!StoryMapNow(t) || !t.ngame || !g_coopDeath || t.npc<2) return;
-    const float big = 1.0e9f, rate = g_downedSec > 0 ? big / (float)g_downedSec : 0.0f;
-    // host: everybody down (downed or dead) for 5 s -> nobody can revive; let them bleed out within a second so the game
-    // shows its normal MISSION FAILED / restart-from-checkpoint menu
-    bool& allDown = g_allDown;
-    if (t.ngame >= 1) {
-        int up = 0, downed = 0;
-        for (int a = 0; a < t.npc; a++) { if (PawnAlive(t.pc[a])) up++; else if (PawnDowned(PawnOf(t.pc[a]))) downed++; }
-        if (up > 0 || downed == 0 || ScriptedMomentNow(t)) { allDownSince = 0; allDown = false; }
-        else if (!allDownSince) allDownSince = GetTickCount();
-        else if (!allDown && GetTickCount() - allDownSince > 5000) { allDown = true; Log("downed: every player is down -> bleeding out (mission failed, restart from checkpoint)"); }
+// RevivalHealth, so a deep negative health does not matter. Restore only
+// values we still own when a pawn leaves the authoritative co-op roster.
+struct BleedOverride {
+    StoryObject pawn;
+    float original[2],applied[2];
+    bool seen;
+};
+static void TickDowned(const TickObjs& t,bool enabled=true) {
+    static BleedOverride saved[16];
+    bool active=enabled && t.ngame && t.npc>=2 && g_coopDeath && StoryMapNow(t);
+    int up=0,downed=0,locals=0;
+    for(int i=0;active && i<t.npc;++i) {
+        BYTE* pc=t.pc[i];
+        if(!IsObjFast(pc) || InList(pc,t.pc,i)) {active=false;break;}
+        if(IsLocalPC(pc)) ++locals;
+        if(PawnAlive(pc)) ++up;
+        else if(PawnDowned(PawnOf(pc))) ++downed;
     }
-    if (allDown) {
-        for (int a = 0; a < t.npc; a++) { BYTE* p = PawnOf(t.pc[a]); if (PawnDowned(p) && Rd(p + 0x84c, 8)) { *(float*)(p + 0x84c) = 400.0f; *(float*)(p + 0x850) = 400.0f; } }
-        return;
+    active=active && locals==1;
+    if(!active || up || !downed || ScriptedMomentNow(t)) {
+        allDownSince=0;g_allDown=false;
+    } else if(!allDownSince) allDownSince=GetTickCount();
+    else if(!g_allDown && GetTickCount()-allDownSince>5000) {
+        g_allDown=true;
+        Log("downed: every player is down -> bleeding out (mission failed, restart from checkpoint)");
     }
-    for(int i=0;i<t.npc;++i) {
-        if(!IsObjFast(t.pc[i])) continue;
+    const float big=1.0e9f,rate=g_downedSec>0 ? big/(float)g_downedSec : 0.0f;
+    for(auto& record:saved) record.seen=false;
+    for(int i=0;active && i<t.npc;++i) {
         BYTE* p=PawnOf(t.pc[i]);
-        if(!IsObjFast(p) || !Rd(p+0x84c,8)) continue;
-        float* dh = (float*)(p + 0x84c); float* dr = (float*)(p + 0x850);
-        if (*dh == big && *dr == rate) continue;
-        if (*dh != big && (*dh < 1.0f || *dh > 100000.0f)) continue;   // not the expected layout: leave it alone
-        static volatile LONG n = 0;
-        if (InterlockedIncrement(&n) <= 8) { char pn[96]; ObjLabel(p, pn, sizeof(pn)); Log("downed: %s DownedHealth %.0f -> %.0f, drain %.1f -> %.1f/s", pn, *dh, big, *dr, rate); }
-        *dh = big; *dr = rate;
+        if(!p || !Rd(p+0x84c,8)) continue;
+        BleedOverride* owner=nullptr;
+        for(auto& record:saved) {
+            if(record.pawn.matches(p)) {owner=&record;break;}
+            if(!owner && !record.pawn.object) owner=&record;
+        }
+        if(!owner) continue;
+        float* fields=(float*)(p+0x84c);
+        if(!owner->pawn.object) {
+            if(!(fields[0]>=1.0f && fields[0]<=100000.0f &&
+                 fields[1]>=0.0f && fields[1]<=100000.0f)) continue;
+            owner->pawn=StoryObject::capture(p);
+            for(int j=0;j<2;++j) owner->original[j]=owner->applied[j]=fields[j];
+            static volatile LONG n=0;
+            if(InterlockedIncrement(&n)<=8) {
+                char pn[96];ObjLabel(p,pn,sizeof(pn));
+                Log("downed: %s DownedHealth %.0f -> %.0f, drain %.1f -> %.1f/s",pn,fields[0],big,fields[1],rate);
+            }
+        }
+        owner->seen=true;
+        // A script may take control of these fields during a cutscene.
+        // Leave script changes intact, including on subsequent cleanup.
+        if(fields[0]!=owner->applied[0] || fields[1]!=owner->applied[1]) continue;
+        bool bleed=g_allDown && PawnDowned(p);
+        float health=bleed?400.0f:big,drain=bleed?400.0f:rate;
+        if(fields[0]!=health) fields[0]=owner->applied[0]=health;
+        if(fields[1]!=drain) fields[1]=owner->applied[1]=drain;
+    }
+    for(auto& record:saved) if(record.pawn.object && !record.seen) {
+        BYTE* p=record.pawn.object;
+        if(IsObjFast(p) && record.pawn.matches(p) && Rd(p+0x84c,8)) {
+            float* fields=(float*)(p+0x84c);
+            for(int j=0;j<2;++j) if(fields[j]==record.applied[j]) fields[j]=record.original[j];
+        }
+        record={};
     }
 }
 
@@ -1206,7 +1362,6 @@ static void TimedPart(const char* name, void (*fn)(const TickObjs&), const TickO
 // ---------------------------------------------------------------- the tick
 static void TickSync(const TickObjs& t);   // sync.inc
 static void TickWaitGuest(const TickObjs& t);  // sync.inc
-static bool StoryCoopRunning();
 static void ExitStoryScene(const TickObjs& t);
 static void TickGfxDiag(const TickObjs& t);
 static void GameTick() {
@@ -1222,16 +1377,13 @@ static void GameTick() {
     TimedPart("TickLobby", TickLobby, t);
     bool story=StoryMapNow(t);
     bool coop=story && StoryCoopRunning();
-    static BYTE* lastDeathWorld;
-    BYTE* activeWorld=coop && t.ngame && t.npc>=2?t.game[0]:nullptr;
-    if(!activeWorld || activeWorld!=lastDeathWorld) {
-        ClearDeathTimers();g_allDown=false;lastDeathWorld=activeWorld;
-    }
+    DeathScope(t,coop);
     // Resolve the new load BEFORE any movement, input or scene correction.
     TickWaitGuest(t);
     static bool wasCoop=false;
-    if (wasCoop && !coop) ExitStoryScene(t);
+    if (wasCoop && !coop) {TpLeave();TickDowned(t,false);ExitStoryScene(t);}
     wasCoop=coop;
+    if(coop && !StoryRoleCurrent(t)) return;
     if (!coop) {
         if (story) {
             // Observation only. Never invoke gameplay or transport from this path.
@@ -1243,18 +1395,25 @@ static void GameTick() {
         }
         return;
     }
+    // On the guest, accept a new checkpoint before applying pending effects
+    // or touching a pawn. The host still sends its snapshot after observing
+    // this frame's activity and changes to the HUD.
+    if(!t.ngame) TimedPart("TickSync", TickSync, t);
+    bool blocked=StoryLoadBlocked();
     TpSample(t);
     TickMaxPlayers(t);
     if (t.ngame > 0) {   // host only: on a client the old front-end controller lingers during travel, and sharing its
         TickCtrlShare(t); // objects into the new controller / reordering the list dropped the guest (2a, 2026-10-19)
         TickHostFirst(t);
-        TimedPart("TickRescue", TickRescue, t);
-        TimedPart("TickTpFollow", TickTpFollow, t);
-        TimedPart("TickReconcile", TickReconcile, t);
-        TimedPart("TickLeash", TickLeash, t);
+        if(!blocked) {
+            TimedPart("TickRescue", TickRescue, t);
+            TimedPart("TickTpFollow", TickTpFollow, t);
+            TimedPart("TickReconcile", TickReconcile, t);
+            TimedPart("TickLeash", TickLeash, t);
+        }
     }
     TickSpawnHelper(t);
-    TimedPart("TickViewFix", TickViewFix, t);
+    if(!blocked) TimedPart("TickViewFix", TickViewFix, t);
     TimedPart("TickMirror", TickMirror, t);
     TickTraceAll(t);   // timed per subsystem
     TimedPart("TickGfxSync", TickGfxSync, t);
@@ -1267,8 +1426,8 @@ static void GameTick() {
     TickStartFix(t);
     TickSpawnShift(t);
     TickCoopDeath(t);
-    TickDowned(t);
-    TimedPart("TickSync", TickSync, t);
+    TickDowned(t,!blocked);
+    if(t.ngame) TimedPart("TickSync", TickSync, t);
     TickCharDiag(t);
     DWORD now = GetTickCount();
     static DWORD lastDiag = 0, lastStat = 0, lastPawns = 0, lastState = 0;

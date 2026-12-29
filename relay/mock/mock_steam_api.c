@@ -199,9 +199,10 @@ __declspec(dllexport) void API SteamAPI_ISteamMatchmaking_LeaveLobby(void* s, ui
     if (n >= 0) WriteLines(p, lines, m);
 }
 __declspec(dllexport) bool8 API SteamAPI_ISteamMatchmaking_SetLobbyData(void* s, uint64_t lobby, const char* k, const char* v) {
-    static int rejected = 0;
-    if (!rejected && !strcmp(k, "go") && v[0] && getenv("FOC_MOCK_REJECT_FIRST_GO")) {
-        rejected = 1;
+    static char rejected[128];
+    if (!strcmp(k,"go") && v[0] && strcmp(v,rejected) &&
+        (getenv("FOC_MOCK_REJECT_NEW_GO") || (!rejected[0] && getenv("FOC_MOCK_REJECT_FIRST_GO")))) {
+        strncpy_s(rejected,sizeof(rejected),v,_TRUNCATE);
         return 0;
     }
     (void)s; char p[MAX_PATH]; LobbyPath(lobby, p); char lines[64][160]; int n = ReadLines(p, lines, 63), found = 0; if (n < 0) return 0;
@@ -229,7 +230,10 @@ __declspec(dllexport) void API SteamAPI_SteamNetworkingIdentity_SetSteamID64(uin
 __declspec(dllexport) uint64_t API SteamAPI_SteamNetworkingIdentity_GetSteamID64(uint8_t* id) { uint64_t sid; memcpy(&sid, id, 8); return sid; }
 __declspec(dllexport) void* API SteamAPI_SteamNetworkingMessages_SteamAPI_v002(void) { return (void*)4; }
 __declspec(dllexport) int API SteamAPI_ISteamNetworkingMessages_SendMessageToUser(void* s, const uint8_t* id, const void* d, uint32_t n, int flags, int ch) {
-    (void)s; (void)flags; if (n > 4000) return 2;
+    (void)s; if (n > 4000) return 2;
+    static int refused;
+    if(!ch && (flags&8) && n>=6 && !memcmp(d,"FOCK1\n",6) &&
+       refused<2 && getenv("FOC_MOCK_BUSY_EVENTS")){++refused;return 25;}
     uint64_t to; memcpy(&to, id, 8); char buf[4096 + 9]; memcpy(buf, &g_me, 8); buf[8] = (char)ch; memcpy(buf + 9, d, n);
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(PortOf(to));
     sendto(g_sock, buf, n + 9, 0, (struct sockaddr*)&a, sizeof(a)); return 1;

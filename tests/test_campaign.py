@@ -14,13 +14,14 @@ code=r"""
 #include <cstring>
 static DWORD clockMs=10000;
 #define GetTickCount() clockMs
-struct TickObjs { int npc,ngame,nuworld; BYTE *pc[4], *game[1], *uworld[3]; };
+struct TickObjs { int npc,ngame,nuworld; BYTE *pc[4], *game[2], *uworld[3]; };
 static BYTE data[10][2048];
 static char mission[]="L01_TheExodus_BASE_m";
 static int g_urlOff=32;
 static bool menu=false,g_cineSync=true,g_allDown=false,ok=true;
 static int delivered,mode,reported=-1;
 static bool Rd(BYTE* p,int){return p!=nullptr;}
+static TickObjs g_to;
 static const char* GuestMissionMap(){return mission;}
 static bool IsObjFast(BYTE* p){return p!=nullptr;}
 static bool IsLocalPC(BYTE* p){return p==data[0];}
@@ -46,6 +47,9 @@ static bool CallScript(BYTE*,const char* name,void* raw,int cap){
 }
 struct MirrorProp {int off;unsigned mask;};
 static int g_readyEpoch=1,g_storyActions=-1;
+static LONG g_syncGeneration=1;
+static bool loadBlocked;
+static bool StoryLoadBlocked(){return loadBlocked;}
 static BYTE* wounded;
 static bool MirrorPropFind(const char*,const char* name,MirrorProp& p){
     if(!strcmp(name,"_bGodMode")) {p={128,4};return true;}
@@ -55,19 +59,18 @@ static bool MirrorPropFind(const char*,const char* name,MirrorProp& p){
 static BYTE* PawnOf(BYTE* p){return p;}
 static bool PawnDowned(BYTE* p){return p==wounded;}
 static BYTE* scripted;
-static bool SceneScripted(BYTE* pc){return pc==scripted;}
+static int stateQueries;
+static bool SceneScripted(BYTE* pc){++stateQueries;return pc==scripted;}
 static bool g_sceneTp=true, anchor;
-static BYTE *g_sceneActPc,*g_sceneActGame,*preferred;
-static int g_sceneForced=-1,g_sceneActLoad=-1,groups,guards;
-static DWORD g_sceneActAt;
-static const char g_sceneActWhy[]="test";
+static BYTE *preferred;
+static int g_sceneForced=-1,groups,guards;
 static bool StoryMapNow(const TickObjs&){return !menu;}
 static bool TpCanAnchor(BYTE* p){return p && anchor;}
 static void TpPrefer(BYTE* pc){preferred=pc;}
 static void SceneGather(const TickObjs&,BYTE* pc,const char*){assert(pc==preferred && anchor);++groups;}
 static void TpStreamGuard(const char*){++guards;}
 static void ObjLabel(BYTE*,char* s,size_t){*s=0;}
-"""+section("gametick","static char guestWorldMap","static bool KnownMapName")+section("sync","struct StoryActivity","static bool NewStorySnapshot")+section("sync","static void TickCinematic(const TickObjs& t) {","static char g_relayPersona")+section("scene","static MirrorProp g_spGod","static void SceneCommand(")+r"""
+"""+section("gametick","struct StoryObject","// Offsets discovered")+section("gametick","static char g_pendingMap","static int g_outerOff")+section("sync","struct StoryActivity","static bool NewStorySnapshot")+section("sync","static void TickCinematic(const TickObjs& t) {","static char g_relayPersona")+section("scene","struct SceneCue","static int g_sceneForced")+section("scene","static MirrorProp g_spGod","static void SceneCommand(")+r"""
 static BYTE* g_classObjById[8192];
 static bool g_waitingGuest,g_loadFailed,cut;
 static bool TpAnyCinematic(){return cut;}
@@ -80,7 +83,8 @@ static unsigned ClassIdByName(const char*){return 11;}
 static bool ClassIsA(BYTE*,BYTE*){return true;}
 static bool visible;
 static void StateName(BYTE*,char* name,size_t n){strcpy_s(name,n,visible?"Pickup":"Sleeping");}
-"""+section("trace","struct CrateSample","static void WatchCrate")+section("trace","static void ShareReserve","static void AuditEquipment")+section("trace","struct FuseFields","static void AuditFuse")+r"""
+static bool ObjNameStr(BYTE*,char* name,size_t n){strcpy_s(name,n,"TnAmmoCratePickupFactory");return true;}
+"""+section("trace","struct CrateSample","static int InventoryObjectField")+section("trace","static void ShareReserve","static void AuditEquipment")+section("trace","struct FuseFields","static void AuditFuse")+r"""
 static void TestFuseInventory(){
     BYTE host[512]={},guest[512]={},manager[512]={},weapon[512]={};
     FuseFields fields={256,260,264};
@@ -100,7 +104,7 @@ static void TestFuseInventory(){
     assert(fields.carried(host)==-1);
     puts("PASS: fuse in inventory, missing manager, stale link, cycle and unknown metadata");
 }
-static int requested,loadHud=1,g_syncGeneration=1;
+static int requested,loadHud=1;
 static bool g_chapterSync=true;
 static bool MoviePlaying(){return false;}
 static int SyncGetInt(const char*,const char* field,int){return !strcmp(field,"load")?loadHud:1;}
@@ -131,12 +135,27 @@ int main(){
     ok=true;clockMs+=500;TickCinematic(t);assert(delivered==1);
     clockMs+=500;TickCinematic(t);assert(delivered==2 && mode);
     t.pc[1]=data[8];TickCinematic(t);assert(delivered==3 && mode);
+    // A streamed GameInfo can move ahead of the actual campaign game
+    // exactly as the cinematic ends. The guest still needs the unlock.
+    t.ngame=2;t.game[0]=data[6];t.game[1]=data[2];
     *(DWORD*)(data[0]+0x360)=0;TickCinematic(t);assert(delivered==4 && !mode);
+    t.ngame=1;t.game[0]=data[2];
     reported=1;clockMs+=1000;TickCinematic(t);assert(delivered==5 && !mode);
     reported=0;clockMs+=1000;TickCinematic(t);assert(delivered==5);
     t.pc[1]=data[1];reported=-1;clockMs+=500;TickCinematic(t);assert(delivered==5);
     reported=1;clockMs+=500;TickCinematic(t);assert(delivered==6 && !mode);
     t.pc[1]=data[8];clockMs+=7000;TickCinematic(t);assert(delivered==6);
+    // Never inherit a previous object's successful delivery or retry budget.
+    reported=-1;*(DWORD*)(data[0]+0x360)=0x20000;
+    TickCinematic(t);assert(delivered==7 && mode);
+    ++data[8][0x18];TickCinematic(t);TickCinematic(t);assert(delivered==8 && mode);
+    ++data[2][0x18];TickCinematic(t);assert(delivered==9 && mode);
+    ++g_readyEpoch;TickCinematic(t);assert(delivered==10 && mode);
+    ++g_syncGeneration;TickCinematic(t);assert(delivered==11 && mode);
+    *(DWORD*)(data[0]+0x360)=0;TickCinematic(t);TickCinematic(t);
+    assert(delivered==12 && !mode);
+    ++data[8][4];TickCinematic(t);assert(delivered==12);
+    puts("PASS: cinematic unlock across GameInfo reorder, owner reuse, reload and reconnect");
     t.npc=3;t.pc[2]=data[7];TickAbilities(t);
     wounded=data[8];data[0][144]=1;TickAbilities(t);
     assert(data[7][144]==1 && !data[8][144]);
@@ -168,16 +187,15 @@ int main(){
     g_allDown=false;scripted=nullptr;TickScene(t);
     // Consume previous end timer before tracking an actual interaction.
     clockMs+=1800;TickScene(t);guards=0;
-    g_sceneActPc=data[8];g_sceneActGame=t.game[0];g_sceneActLoad=g_readyEpoch;
-    g_sceneActAt=clockMs;scripted=data[0];TickScene(t);
+    RememberScene(t,data[8]);scripted=data[0];TickScene(t);
     t.uworld[0]=data[6];TickScene(t);scripted=nullptr;TickScene(t);
     clockMs+=1600;TickScene(t);assert(!groups && !guards);
     anchor=true;clockMs+=500;TickScene(t);assert(groups==1 && guards==1 && preferred==data[8]);
     clockMs+=500;TickScene(t);assert(groups==1 && guards==1);
-    g_sceneActPc=data[8];g_sceneActAt=clockMs;scripted=data[0];TickScene(t);
+    RememberScene(t,data[8]);scripted=data[0];TickScene(t);
     scripted=nullptr;TickScene(t);++g_readyEpoch;clockMs+=1600;TickScene(t);
     assert(groups==1 && guards==1);
-    g_sceneActPc=data[8];g_sceneActAt=clockMs;scripted=data[0];TickScene(t);
+    RememberScene(t,data[8]);scripted=data[0];TickScene(t);
     scripted=nullptr;TickScene(t);clockMs+=5600;TickScene(t);
     assert(groups==1 && guards==1);
     puts("PASS: scripted permissions, protection cleanup, streamed scene, slow anchor and cancelled travel");
@@ -198,7 +216,7 @@ int main(){
     t.ngame=1;clockMs+=400;TutorialActions(t,9,0);assert(data[0][144]==15);
     t.npc=4;t.pc[2]=data[6];t.pc[3]=data[7];
     for(int i=0;i<4;i++){LocOf(t.pc[i])[0]=500.f*i;*(BYTE**)(t.pc[i]+400)=data[9];}
-    crateClass=1;ncrates=1;crates[0].obj=data[5];*(unsigned*)(data[5]+0x14)=1;
+    crateClass=1;*(unsigned*)(data[5]+0x14)=1;WatchCrate(data[5]);assert(ncrates==1);
     auto edge=[&](bool show,int ms=200){visible=show;clockMs+=ms;TickCrates(t,clockMs);};
     visible=true;TickCrates(t,clockMs,true);visible=false;clockMs+=200;TickCrates(t,clockMs,true);
     edge(false);assert(!refills);
@@ -207,13 +225,200 @@ int main(){
     edge(true);edge(false,1000);assert(refills==5);
     edge(true);cut=true;edge(false);cut=false;edge(false);assert(refills==5);
     LocOf(data[5])[0]=3000.f;edge(true);edge(false);assert(refills==5);
+    LocOf(data[5])[0]=500.f;edge(true);++data[5][0x18];edge(false);
+    if(refills!=5){puts("FAIL: replacement crate inherited the previous pickup");return 1;}
+    WatchCrate(data[5]);edge(true);++data[5][4];WatchCrate(data[5]);edge(false);
+    assert(refills==5);edge(true);edge(false);assert(refills==7);
+    int failures=0;
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    t.npc=2;t.pc[1]=data[8];wounded=scripted=nullptr;menu=false;
+    data[8][128]=0;data[0][144]=1;data[8][144]=0;
+    ++g_readyEpoch;TickScene(t);assert(data[8][144]==1);
+    data[8][144]=0;t.ngame=2;t.game[0]=data[6];t.game[1]=data[2];
+    TickScene(t);check(!data[8][144],"secondary game reorder overwrote a local ability");
+    t.ngame=1;t.game[0]=data[2];TickScene(t);
+    data[8][144]=0;++data[8][0x18];TickScene(t);
+    check(data[8][144]==1,"replacement guest missed initial host permissions");
+    data[8][144]=0;++data[2][0x18];TickScene(t);
+    check(data[8][144]==1,"replacement game missed initial host permissions");
+    stateQueries=0;TickScene(t);
+    printf("MEASURE: scene state queries for two players %d\n",stateQueries);
+    check(stateQueries==2,"repeated scripted state checks on a single tick");
+    loadBlocked=true;data[8][144]=0;++g_readyEpoch;TickScene(t);
+    check(!data[8][144] && g_storyActions<0,"permissions propagated before release");
+    loadBlocked=false;TickScene(t);
+    scripted=data[0];TickScene(t);assert(data[8][128]==4);
+    t.npc=1;TickScene(t);
+    check(!data[8][128],"lost controller kept temporary protection");
+    t.npc=2;TickScene(t);++data[8][0x18];scripted=nullptr;TickScene(t);
+    check(data[8][128]==4,"old controller cleanup cleared new controller protection");
+    data[8][128]=0;clockMs+=1800;TickScene(t);
+    int baseline=groups;
+    auto cue=[&](){
+        RememberScene(t,data[8]);scripted=data[0];TickScene(t);
+        scripted=nullptr;TickScene(t);clockMs+=1600;
+    };
+    cue();++data[8][0x18];TickScene(t);
+    check(groups==baseline,"scene gathered at a recycled controller");
+    baseline=groups;cue();++data[2][0x18];TickScene(t);
+    check(groups==baseline,"scene from a previous game fired after replacement");
+    baseline=groups;cue();t.ngame=2;t.game[0]=data[6];t.game[1]=data[2];TickScene(t);
+    check(groups==baseline+1,"secondary game reorder cancelled queued scene");
+    t.ngame=0;data[0][144]=8;TutorialActions(t,11,73);clockMs+=500;
+    ++data[0][0x18];TutorialActions(t,11,73);
+    check(data[0][144]==8,"recycled pawn accepted an earlier tutorial observation");
+    data[0][144]=8;TutorialActions(t,12,73);clockMs+=500;++g_syncGeneration;
+    TutorialActions(t,12,73);
+    check(data[0][144]==8,"reconnected tutorial reused the first observation");
+    ++loadHud;ChapterApply(t,"");clockMs+=600;++data[5][0x18];ChapterApply(t,"");
+    check(requested==2,"HUD replacement skipped visibility delay");
+    clockMs+=600;ChapterApply(t,"");check(requested==3,"stable replacement HUD did not receive title");
+    char map[96]={};
+    g_to=t;g_to.ngame=0;NoteTravel("open L01_A?listen");
+    t.ngame=1;t.game[0]=data[2];
+    check(KnownMapName(t,map,sizeof(map)) && !strcmp(map,"L01_A"),"initial known map unresolved");
+    t.ngame=2;t.game[1]=data[6];g_to=t;NoteTravel("open L02_B?listen");
+    t.game[0]=data[6];t.game[1]=data[2];
+    check(KnownMapName(t,map,sizeof(map)) && !strcmp(map,"L01_A"),"table reorder committed pending travel");
+    t.ngame=1;t.game[0]=data[2];++data[2][0x18];
+    check(KnownMapName(t,map,sizeof(map)) && !strcmp(map,"L02_B"),"same-address world replacement missed travel");
+    ++data[2][0x18];
+    check(!KnownMapName(t,map,sizeof(map)),"recycled world inherited previous map");
+    g_to=t;NoteTravel("open L03_C?listen");clockMs+=121000;t.game[0]=data[6];
+    check(!KnownMapName(t,map,sizeof(map)),"expired command marked next world as pending map");
+    if(failures)return 1;
     puts("PASS: ammo host/guest, no repeats, stale, downed, cinematic, distant");
     puts("PASS: weapon/transform permissions, revive and HUD replacement");
     puts("PASS: mixed FrontEnd and campaign worlds, controller swap, failed RPC, camera unlock retry, bounded guest protection");
 }
 """
+# Run the mod's state machine on dummy objects only. Native instrumentation
+# and every actual UE3 call stay out of this executable.
+death=r"""
+#include <windows.h>
+#include <cstdio>
+#include <cstring>
+#include <cassert>
+#include <initializer_list>
+static DWORD clockMs=10000;
+#define GetTickCount() clockMs
+struct TickObjs { int npc,ngame,npawn,nhelper; BYTE *pc[4],*game[2],*pawn[4],*helper[1]; };
+struct TArr { void** Data; int Num,Max; };
+struct Entry { BYTE* pc; int state; };
+static BYTE buf[12][3072];
+static TickObjs g_to={2,1,2,1,{buf[0],buf[1]},{buf[2]},{buf[3],buf[4]},{buf[5]}};
+static bool g_coopDeath=true,blocked,solo,scene;
+static signed char g_spawnState[16];
+static void ClassNameOf(BYTE*,char* name,size_t){*name=0;}
+static const void* unreadable;
+static int queries;
+static DWORD g_cdSkippedAt,g_gameOverAt;
+static BYTE* g_cdSkippedObj;
+static LONG g_cdRespawns,g_cdSkipped;
+static int g_downedSec,forced;
+static bool IsObjFast(BYTE* p){return p!=nullptr;}
+static bool Rd(const void* p,size_t){++queries;return p && p!=unreadable;}
+static bool IsLocalPC(BYTE* p){return p==buf[0];}
+static bool StoryMapNow(const TickObjs&){return true;}
+static bool StoryCoopRunning(){return !solo;}
+static bool StoryLoadBlocked(){return blocked;}
+static bool ScriptedMomentNow(const TickObjs&){return scene;}
+static bool InList(BYTE* p,BYTE* const* list,int n){while(n--)if(list[n]==p)return true;return false;}
+static BYTE* PawnOf(BYTE* p){return *(BYTE**)(p+0x1d0);}
+static bool PawnDowned(BYTE* p){return p && p[9];}
+static bool PawnDead(BYTE* pc){return !PawnOf(pc) || PawnOf(pc)[8];}
+static bool PawnAlive(BYTE* pc){return !PawnDead(pc) && !PawnDowned(PawnOf(pc));}
+static void ObjLabel(BYTE*,char* name,size_t){*name=0;}
+static void StateName(BYTE*,char* name,size_t){*name=0;}
+static void Log(const char*,...){}
+static bool GotoStateNamed(BYTE*,const char*){++forced;return true;}
+"""+section("gametick","struct StoryObject","// Offsets discovered")+section("gametick","static int g_shGameOff","static void SafeAscii")+section("gametick","struct RespawnWatch","    static bool armed = false;")+section("gametick","    if (t.ngame < 1) return;   // respawning","        if (!g_rpAddr)")+section("gametick","        InterlockedIncrement(&g_cdRespawns);","// ---------------------------------------------------------------- chardiag")+r"""
+int main(){
+    Entry slots[2]={{buf[0],3},{buf[1],3}};
+    g_shGameOff=0x100;g_shPlayersOff=0x20;
+    *(BYTE**)(buf[2]+g_shGameOff)=buf[5];
+    *(TArr*)(buf[5]+g_shPlayersOff)={(void**)slots,2,2};
+    *(BYTE**)(buf[0]+0x1d0)=buf[3];
+    *(BYTE**)(buf[1]+0x1d0)=buf[4];
+    int failures=0;
+    auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    TickSpawnHelper(g_to);assert(g_spawnState[1]==3);
+    g_to.ngame=2;g_to.game[0]=buf[6];g_to.game[1]=buf[2];queries=0;
+    TickSpawnHelper(g_to);
+    check(g_spawnState[1]==3,"game reorder lost spawn helper");
+    printf("MEASURE: helper queries across table order %d\n",queries);
+    check(queries<=4,"cached helper triggered another full search");
+    g_to.ngame=1;g_to.game[0]=buf[2];
+    unreadable=slots;check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"unreadable helper payload accepted");
+    unreadable=buf[5]+g_shPlayersOff;
+    check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"unreadable helper header accepted");
+    unreadable=nullptr;
+    DeathScope(g_to,true);
+    buf[4][8]=1;assert(CoopDeathSkip(buf[0]));
+    g_to.ngame=2;g_to.game[0]=buf[6];g_to.game[1]=buf[2];DeathScope(g_to,true);
+    check(g_cdSkippedObj==buf[0],"table reorder cancelled pending death");
+    g_to.ngame=1;g_to.game[0]=buf[2];DeathScope(g_to,true);
+    assert(CoopDeathSkip(buf[0]));++buf[2][0x18];DeathScope(g_to,true);
+    check(!g_cdSkippedObj,"new world inherited a pending failure");
+    ClearDeathTimers();assert(CoopDeathSkip(buf[0]));++buf[0][0x18];clockMs+=15100;TickCoopDeath(g_to);
+    check(!forced && !g_gameOverAt,"request delivered to replacement controller");
+    ClearDeathTimers();forced=0;assert(CoopDeathSkip(buf[0]));
+    g_to.pc[0]=buf[7];clockMs+=15100;TickCoopDeath(g_to);
+    check(!forced,"removed controller retained pending game-over ownership");g_to.pc[0]=buf[0];
+    ClearDeathTimers();forced=0;assert(CoopDeathSkip(buf[0]));++buf[4][0x18];clockMs+=15100;TickCoopDeath(g_to);
+    check(!forced,"replacement dead pawn inherited prior rescue deadline");
+    ClearDeathTimers();forced=0;assert(CoopDeathSkip(buf[0]));buf[4][8]=0;TickCoopDeath(g_to);
+    buf[3][8]=1;clockMs+=15100;TickCoopDeath(g_to);
+    check(!forced,"different death consumed a recovered player's timer");
+    ClearDeathTimers();forced=0;buf[3][8]=0;buf[4][8]=1;
+    assert(CoopDeathSkip(buf[0]));scene=true;clockMs+=15100;TickCoopDeath(g_to);
+    check(!forced,"scripted moment interrupted by stale game over");
+    ClearDeathTimers();forced=0;scene=false;assert(CoopDeathSkip(buf[0]));
+    clockMs+=15100;TickCoopDeath(g_to);check(forced==1,"sustained death lost");
+    ClearDeathTimers();forced=0;
+    *(BYTE**)(buf[1]+0x1d0)=buf[4];slots[1].state=3;
+    TickCoopDeath(g_to);clockMs+=4100;ClearDeathTimers();TickCoopDeath(g_to);
+    check(PawnOf(buf[1])==buf[4] && slots[1].state==3,"old respawn timer survived restart");
+    *(BYTE**)(buf[1]+0x1d0)=buf[4];slots[1].state=3;
+    TickCoopDeath(g_to);clockMs+=4100;++buf[1][0x18];TickCoopDeath(g_to);
+    check(PawnOf(buf[1])==buf[4] && slots[1].state==3,"replacement controller inherited dead duration");
+    *(BYTE**)(buf[1]+0x1d0)=buf[4];slots[1].state=3;
+    TickCoopDeath(g_to);clockMs+=4100;TickCoopDeath(g_to);
+    check(!PawnOf(buf[1]) && slots[1].state==0,"normal respawn was not attempted");
+    *(BYTE**)(buf[1]+0x1d0)=buf[4];slots[1].state=3;
+    blocked=true;check(!CoopDeathSkip(buf[0]),"load barrier allowed game-over override");blocked=false;
+    solo=true;check(!CoopDeathSkip(buf[0]),"old coop handler changed a solo mission");solo=false;
+    buf[4][8]=0;
+    for(auto p:{buf[3],buf[4]}) {*(float*)(p+0x84c)=300;*(float*)(p+0x850)=10;}
+    TickDowned(g_to);check(*(float*)(buf[3]+0x84c)>1000,"downed protection not installed");
+    g_to.npc=1;TickDowned(g_to);
+    check(*(float*)(buf[3]+0x84c)==300 && *(float*)(buf[3]+0x850)==10,
+          "last guest left permanent bleed-out override");
+    g_to.npc=2;TickDowned(g_to);
+    buf[3][9]=buf[4][9]=1;TickDowned(g_to);
+    clockMs+=5100;TickDowned(g_to);
+    check(*(float*)(buf[3]+0x84c)==400 && *(float*)(buf[3]+0x850)==400,
+          "all down did not trigger bleed-out");
+    buf[3][9]=buf[4][9]=0;TickDowned(g_to);
+    check(*(float*)(buf[3]+0x84c)>1000,"reviving did not restore co-op mode");
+    *(float*)(buf[3]+0x850)=15;TickDowned(g_to);
+    ++buf[4][0x18];TickDowned(g_to,false);
+    check(*(float*)(buf[3]+0x84c)==300 && *(float*)(buf[3]+0x850)==15,
+          "cleanup overwrote scripted drain");
+    check(*(float*)(buf[4]+0x84c)>1000,"cleanup changed a replacement pawn");
+    slots[1].pc=buf[0];
+    check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"duplicate helper controller accepted");
+    slots[1].pc=buf[1];slots[1].state=9;
+    check(!PlayersArrayAt(buf[5],g_shPlayersOff,g_to),"malformed helper entry accepted");
+    if(failures)return 1;
+    puts("PASS: game identity, death ownership, respawn timer, load/solo gates and downed cleanup");
+}
+"""
 vc=vcvars()
 with tempfile.TemporaryDirectory() as work:
+    (Path(work)/'death.cpp').write_text(death,encoding="utf8")
+    subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc death.cpp',cwd=work,shell=True,check=True)
+    subprocess.run([Path(work)/'death.exe'],cwd=work,check=True,timeout=10)
     (Path(work)/'campaign.cpp').write_text(code,encoding="utf8")
     subprocess.run(f'call "{vc}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc campaign.cpp',cwd=work,shell=True,check=True)
     subprocess.run([Path(work)/'campaign.exe'],cwd=work,check=True,timeout=10)

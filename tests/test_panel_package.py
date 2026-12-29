@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tempfile
 
-from support import VERSION, vcvars
+from support import ROOT, VERSION, vcvars
 from native_panel import CHAPTER_CONSTANTS, badge, compile_panel, layout
 
 DRIVER = r"""
@@ -58,6 +58,10 @@ def test(manager, *native):
         csc = vcvars().parents[3] / "MSBuild/Current/Bin/Roslyn/csc.exe"
         subprocess.run([csc, "/nologo", "/platform:x86", "check.cs"], cwd=root, check=True, timeout=60)
         paths = [Path(file).resolve() for file in native]
+        notice = (ROOT / "third_party/imgui/LICENSE.txt").read_text(encoding="utf-8").encode("utf-8")
+        for component in paths:
+            if component.name.lower() == "dinput8.dll":
+                assert notice and notice in component.read_bytes()
         subprocess.run([root/"check.exe", VERSION, Path(manager).resolve(), *paths],
                        cwd=root, check=True, timeout=30)
         after = (root/"output.bin").read_bytes()

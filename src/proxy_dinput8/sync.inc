@@ -15,6 +15,7 @@ struct SyncPeer { sockaddr_in addr; DWORD seen; };
 static SyncPeer g_syncPeers[8]; static int g_syncNPeers = 0;
 static DWORD g_syncRxAt;
 static char g_syncRx[1200]; static volatile LONG g_syncRxSeq = 0;   // last snapshot received (guest)
+static int g_syncRxSize, g_syncRxEpoch;
 static volatile LONG g_syncTx = 0, g_syncRxCount = 0;
 // Network thread writes under g_syncCs. A ready report is scoped to one
 // controller and one load of one map, including reloads of the same chapter.
@@ -24,18 +25,55 @@ static int g_readyEpoch, g_releaseEpoch;
 static bool MoviePlaying();
 static DWORD g_guestLoadedAt;
 static int g_guestLoadedEpoch;
+static int g_guestReleaseEpoch;
+static bool g_orderedPositions;
 static volatile LONG g_syncGeneration;
 static LONG g_loadedGeneration;
 static bool StoryGuestLoaded() {
     return g_loadedGeneration==g_syncGeneration && g_guestLoadedAt && GetTickCount()-g_guestLoadedAt<2000 && !MoviePlaying();
 }
+// These messages contain exactly one complete row after the six-byte magic.
+// Check token boundaries before conversion. scanf widths alone allow a
+// truncated final token or an overflowing sequence to masquerade as valid.
+template<size_t N,size_t M>
+static int SyncFields(const char* buf,int len,char (&text)[N],char* (&fields)[M]) {
+    if(len<=7 || (size_t)len>=N || buf[len-1]!='\n' || memchr(buf,0,len)) return 0;
+    memcpy(text,buf+6,len-7);text[len-7]=0;
+    size_t count=0;
+    for(char* p=text;*p;) {
+        if(count==M || *p==' ') return 0;
+        fields[count++]=p;
+        while(*p && *p!=' ') {
+            if((unsigned char)*p<32) return 0;
+            ++p;
+        }
+        if(*p) { *p++=0; if(!*p) return 0; }
+    }
+    return (int)count;
+}
+static bool SyncNatural(const char* text,int& value) {
+    if(!*text) return false;
+    unsigned n=0;
+    for(const char* p=text;*p;++p) {
+        unsigned digit=(unsigned)(*p-'0');
+        if(digit>9 || p-text>=10 || n>(2147483647u-digit)/10u) return false;
+        n=n*10u+digit;
+    }
+    value=(int)n;return true;
+}
+static bool SyncOrder(char* tag,int& epoch,int& sequence) {
+    char* sep=strchr(tag,':');
+    if(!sep) return false;
+    *sep=0;
+    return SyncNatural(tag,epoch) && epoch>0 && SyncNatural(sep+1,sequence) && sequence>0;
+}
 static bool RecordReady(const char* buf, int len) {
-    if (len <= 6 || len >= 144 || memchr(buf,0,len)) return false; // consume legacy anonymous ready packets without counting them
-    char text[144], extra;
-    memcpy(text,buf,len); text[len]=0;
+    char text[144],*fields[3];
     GuestReady r={};
-    if (sscanf_s(text+6,"%d %d %95s %c",&r.pid,&r.epoch,r.map,(unsigned)sizeof(r.map),&extra,1u)!=3 ||
-        r.pid<0 || r.epoch<=0 || r.map[0]!='L' || r.map[1]<'0' || r.map[1]>'9') return false;
+    if(SyncFields(buf,len,text,fields)!=3 || !SyncNatural(fields[0],r.pid) ||
+       !SyncNatural(fields[1],r.epoch) || !r.epoch || strlen(fields[2])>=sizeof(r.map) ||
+       fields[2][0]!='L' || fields[2][1]<'0' || fields[2][1]>'9') return false;
+    strcpy_s(r.map,fields[2]);
     r.at=GetTickCount();
     EnterCriticalSection(&g_syncCs);
     int slot=0;
@@ -54,6 +92,28 @@ static void KMirrorQueue(const char* buf, int len);   // kmirror.inc
 // Only use a fresh position associated with a specific player.
 struct GuestPos { int pid; float p[3]; char st[48]; int cine; DWORD at; };
 static GuestPos g_gp[8]; static CRITICAL_SECTION g_gpCs; static bool g_gpCsInit = false;
+// A respawn invalidates coordinates, but must not make an older datagram
+// eligible again. Keep ordering until a new connection or load starts.
+struct PositionOrder { int pid, sequence; DWORD at; };
+static PositionOrder g_positionOrder[8];
+template<class Sample>
+static Sample& PositionSlot(Sample (&rows)[8],int pid,DWORD now) {
+    Sample* oldest=&rows[0];
+    for(auto& row:rows) {
+        if(row.at && row.pid==pid) return row;
+        if(oldest->at && (!row.at || now-row.at>now-oldest->at)) oldest=&row;
+    }
+    return *oldest;
+}
+static int g_positionEpoch;
+static void SetPositionLoad(int epoch) {
+    if(!g_gpCsInit) return;
+    EnterCriticalSection(&g_gpCs);
+    g_positionEpoch=epoch;
+    memset(g_positionOrder,0,sizeof(g_positionOrder));
+    memset(g_gp,0,sizeof(g_gp));
+    LeaveCriticalSection(&g_gpCs);
+}
 static int PriPlayerId(BYTE* pc);   // scene.inc
 
 static void SyncInit() { InitializeCriticalSection(&g_syncCs); InitializeCriticalSection(&g_gpCs); g_gpCsInit = true; }
@@ -64,12 +124,10 @@ static void SyncClosed(SOCKET s) {
     EnterCriticalSection(&g_syncCs);
     if (s==g_syncSock) {
         g_syncSock=INVALID_SOCKET; g_syncNPeers=0; g_syncRx[0]=0;
-        g_syncRxAt=0; g_syncRxSeq=0;
+        g_syncRxAt=0; g_syncRxSeq=0; g_syncRxSize=g_syncRxEpoch=0;
         InterlockedIncrement(&g_syncGeneration);
         memset(g_ready,0,sizeof(g_ready));
-        EnterCriticalSection(&g_gpCs);
-        memset(g_gp,0,sizeof(g_gp));
-        LeaveCriticalSection(&g_gpCs);
+        SetPositionLoad(0);
     }
     LeaveCriticalSection(&g_syncCs);
 }
@@ -94,6 +152,41 @@ static SyncPeer* SyncExisting(const sockaddr* from) {
     }
     return nullptr;
 }
+// A partial header must not bump the receive high-water mark. The sender
+// always writes these five fields first, even when there is no HUD yet.
+static bool SnapshotNumber(const char*& p,const char* end,const char* key,unsigned& value) {
+    size_t n=strlen(key);
+    if((size_t)(end-p)<=n || memcmp(p,key,n)) return false;
+    p+=n;
+    const char* start=p;
+    value=0;
+    while(p<end && *p>='0' && *p<='9') {
+        unsigned digit=(unsigned)(*p++-'0');
+        if(value>(2147483647u-digit)/10u || p-start>10) return false;
+        value=value*10u+digit;
+    }
+    if(p==start || p>=end || *p!='\n') return false;
+    ++p;
+    return true;
+}
+static bool SnapshotHeader(const char* buf,int len,unsigned& seq,unsigned& epoch) {
+    if(len>=sizeof(g_syncRx) || len<12 || buf[len-1]!='\n' || memchr(buf,0,len)) return false;
+    const char *p=buf+6,*end=buf+len;
+    if(!SnapshotNumber(p,end,"seq=",seq) || !seq || end-p<7 || memcmp(p,"map=L",5) ||
+       p[5]<'0' || p[5]>'9') return false;
+    p+=4;
+    const char* mapEnd=(const char*)memchr(p,'\n',end-p);
+    if(!mapEnd || mapEnd-p>=96) return false;
+    p=mapEnd+1;
+    unsigned release,objective;
+    if(!SnapshotNumber(p,end,"load=",epoch) || !epoch ||
+       !SnapshotNumber(p,end,"release=",release) || (release && release!=epoch)) return false;
+    if(end-p>=5 && !memcmp(p,"obj=-",5)) {
+        p+=5;
+        return SnapshotNumber(p,end,"",objective) && (objective==1 || objective==2);
+    }
+    return SnapshotNumber(p,end,"obj=",objective);
+}
 static bool SyncFilterIn(SOCKET sock, const char* buf, int len, const sockaddr* from) {
     if (!g_syncOn || !g_gpCsInit) return false;
     if (sock!=g_syncSock) return false;
@@ -104,55 +197,71 @@ static bool SyncFilterIn(SOCKET sock, const char* buf, int len, const sockaddr* 
         LeaveCriticalSection(&g_syncCs);
         return true;
     }
-    if (len >= 6 && !memcmp(buf, "FOCT1\n", 6)) { TexSyncQueue(buf, len); return true; }   // host -> guest: forced texture names (gfxsync.inc)
-    if (len >= 6 && !memcmp(buf, "FOCK1\n", 6)) { KMirrorQueue(buf, len); return true; }   // host -> guest: Kismet op to run (kmirror.inc)
+    if (len>=6 && (!memcmp(buf,"FOCT1\n",6) || !memcmp(buf,"FOCK1\n",6))) {
+        // Use the same route as snapshots. Hold the connection stable while
+        // the queue stamps the packet, including on socket reuse.
+        EnterCriticalSection(&g_syncCs);
+        if(sock==g_syncSock && (!g_syncNPeers || SyncExisting(from))) {
+            if(buf[3]=='T') TexSyncQueue(buf,len);
+            else KMirrorQueue(buf,len);
+        }
+        LeaveCriticalSection(&g_syncCs);
+        return true;
+    }
     if (len >= 6 && !memcmp(buf, "FOCP1\n", 6)) {
-        if (len>=200 || memchr(buf,0,len)) return true;
-        char extra;   // guest -> host: its own pawn position
-        char tmp[200]; memcpy(tmp, buf, len); tmp[len] = 0; float x=0, y=0, z=0; char st[48] = ""; int c = 0, pid = -1;
-        int got = sscanf_s(tmp + 6, "%f %f %f %47s %d %d %c", &x, &y, &z, st, (unsigned)sizeof(st), &c, &pid, &extra, 1u);
-        float position[3]={x,y,z};
-        if (got==6 && pid>=0 && g_gpCsInit && Movement::Valid(position) && (c==0 || c==1)) {
+        char text[200],*fields[7];
+        int got=SyncFields(buf,len,text,fields);
+        int epoch=0,sequence=0,c=0,pid=0;
+        // A 1.1.0 sender omits the optional load:sequence field.
+        if((got!=6 && got!=7) || strlen(fields[3])>=sizeof(g_gp[0].st) ||
+           !SyncNatural(fields[4],c) || c>1 || !SyncNatural(fields[5],pid) ||
+           (got==7 && !SyncOrder(fields[6],epoch,sequence))) return true;
+        float position[3];
+        for(int i=0;i<3;++i) {
+            char* end=nullptr;
+            position[i]=strtof(fields[i],&end);
+            if(*end || end==fields[i]) return true;
+        }
+        if (Movement::Valid(position)) {
             EnterCriticalSection(&g_syncCs);
             SyncPeer* peer=SyncExisting(from);
             if (!peer || sock!=g_syncSock) { LeaveCriticalSection(&g_syncCs); return true; }
-            DWORD tick=peer->seen=GetTickCount();
+            DWORD tick=GetTickCount();
             EnterCriticalSection(&g_gpCs);
-            int k=0;
-            for (int i=0;i<8;i++) {
-                if (g_gp[i].at && g_gp[i].pid==pid) { k=i; break; }
-                if (g_gp[k].at && (!g_gp[i].at || tick-g_gp[i].at>tick-g_gp[k].at)) k=i;
+            GuestPos& e=PositionSlot(g_gp,pid,tick);
+            PositionOrder& high=PositionSlot(g_positionOrder,pid,tick);
+            bool older=high.sequence && high.pid==pid && sequence<=high.sequence;
+            if(g_positionEpoch>0 && (!epoch || epoch==g_positionEpoch) && !older) {
+                e.pid=pid; memcpy(e.p,position,sizeof(position)); strcpy_s(e.st,fields[3]);
+                e.cine=c; e.at=peer->seen=tick;
+                if(sequence) high={pid,sequence,tick};
             }
-            GuestPos& e=g_gp[k];
-            e.pid=pid; memcpy(e.p,position,sizeof(position)); strncpy_s(e.st,st,_TRUNCATE);
-            e.cine=c; e.at=tick;
             LeaveCriticalSection(&g_gpCs);
             LeaveCriticalSection(&g_syncCs);
         }
         return true;
     }
     if (len >= (int)sizeof(kSyncMagic) - 1 && !memcmp(buf, kSyncMagic, sizeof(kSyncMagic) - 1)) {
-        if (len>=sizeof(g_syncRx) || len<12 || buf[len-1]!='\n' || memchr(buf,0,len) || memcmp(buf+6,"seq=",4)) return true;
-        unsigned seq=0; int i=10;
-        while(i<len && buf[i]>='0' && buf[i]<='9'){
-            if(seq>214748364u) return true;
-            seq=10*seq+unsigned(buf[i++]-'0');
-        }
-        if(!seq || seq>2147483647u || i>=len || buf[i]!='\n') return true;
-        DWORD now=GetTickCount();
+        unsigned seq,epoch;
+        if(!SnapshotHeader(buf,len,seq,epoch)) return true;
         EnterCriticalSection(&g_syncCs);
-        if (sock==g_syncSock && (seq>(unsigned)g_syncRxSeq || now-g_syncRxAt>=10000)) {
-            SyncPeer* peer=SyncExisting(from);
+        DWORD now=GetTickCount();
+        SyncPeer* peer=SyncExisting(from);
+        bool newer=epoch>(unsigned)g_syncRxEpoch ||
+            (epoch==(unsigned)g_syncRxEpoch && seq>(unsigned)g_syncRxSeq);
+        if (sock==g_syncSock && (!g_syncNPeers || peer) && (newer || now-g_syncRxAt>=10000)) {
             if (peer) peer->seen=now;
             memcpy(g_syncRx,buf,len); g_syncRx[len]=0; g_syncRxAt=now; g_syncRxSeq=seq;
+            g_syncRxSize=len+1; g_syncRxEpoch=(int)epoch;
+            InterlockedIncrement(&g_syncRxCount);
         }
         LeaveCriticalSection(&g_syncCs);
-        InterlockedIncrement(&g_syncRxCount);
         return true;
     }
     if (from && from->sa_family == AF_INET) {
         const sockaddr_in* in = (const sockaddr_in*)from;
         EnterCriticalSection(&g_syncCs);
+        if(sock!=g_syncSock) {LeaveCriticalSection(&g_syncCs);return false;}
         int i = 0;
         for (; i < g_syncNPeers; i++) if (g_syncPeers[i].addr.sin_addr.s_addr == in->sin_addr.s_addr && g_syncPeers[i].addr.sin_port == in->sin_port) break;
         DWORD now=GetTickCount();
@@ -238,18 +347,20 @@ static void ApplyObjective(BYTE* m, int cur) {
 // (FString), +0xc MarkerBase (Actor), +0x10 MarkerId, +0x14 MarkerTypeClass, +0x18 MarkerType (an instance of that
 // class; the HUD only calls its functions). Host sends "mk=<base actor>,<type class>,<id>" per marker; level actors
 // can share a label across streamed packages. Only replace rows we emitted.
+static unsigned StoryLabelStem(const char* label,char (&stem)[96]) {
+    strncpy_s(stem,label,_TRUNCATE);
+    char* suffix=strrchr(stem,'_');
+    if(!suffix || !suffix[1]) return 0;
+    char* end=nullptr;
+    unsigned long parsed=strtoul(suffix+1,&end,10);
+    if(*end || parsed>=16383) return 0;
+    *suffix=0;return (unsigned)parsed+1;
+}
 static BYTE* FindObjByLabel(const char* label, bool unique=false) {
     TArr* go = GObj();
     BYTE* match=nullptr;
     const TArr* names=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
-    char stem[96];strncpy_s(stem,label,_TRUNCATE);
-    unsigned number=0;
-    char* suffix=strrchr(stem,'_');
-    if(suffix && suffix[1]) {
-        char* end=nullptr;
-        unsigned long parsed=strtoul(suffix+1,&end,10);
-        if (!*end && parsed<16383) {number=parsed+1;*suffix=0;}
-    }
+    char stem[96];unsigned number=StoryLabelStem(label,stem);
     for (int i = 0; i < go->Num; i++) {
         BYTE* o=(BYTE*)go->Data[i];
         if (!o) continue;
@@ -266,17 +377,36 @@ static BYTE* FindObjByLabel(const char* label, bool unique=false) {
 }
 static BYTE* FindInstanceOfClass(const char* cls, BYTE** clsObj) {
     unsigned cid = ClassIdByName(cls);
-    *clsObj = cid ? g_classObjById[cid] : nullptr;
-    if (!cid) return nullptr;
+    *clsObj = cid && RegisteredClassCurrent(cid) ? g_classObjById[cid] : nullptr;
+    if (!*clsObj) return nullptr;
     TArr* go = GObj(); BYTE* def = nullptr;
     for (int i = 0; i < go->Num; i++) {
         BYTE* o = (BYTE*)go->Data[i];
         if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cid) continue;
+        if (!IsObjFast(o)) continue;
         if (*(unsigned*)(o + 4) & 0x3fff) return o;   // a live instance
         def = o;                                        // Default__ object
     }
     return def;
 }
+// ObjLabel appends the packed FName number minus one. A literal name may
+// already contain that suffix, so number zero must always pass this filter.
+struct StoryLabelFilter {
+    unsigned bits[512];
+    void add(const char* label) {
+        const char* sep=strrchr(label,'_');
+        if(!sep || !sep[1]) return;
+        char* end=nullptr;
+        unsigned long parsed=strtoul(sep+1,&end,10);
+        if(*end || parsed>=16383) return;
+        unsigned number=(unsigned)parsed+1;
+        bits[number>>5]|=1u<<(number&31);
+    }
+    bool possible(const BYTE* object) const {
+        unsigned number=*(const unsigned*)(object+4)&0x3fff;
+        return number==0 || (bits[number>>5]&(1u<<(number&31)))!=0;
+    }
+};
 // Replicate progress, never replay a pickup, camera input, switch or checkpoint.
 struct StoryActivity {
     int revision, counts[5];
@@ -321,35 +451,117 @@ static bool MarkerLandmark(const char* cls) {
         !strcmp(cls,"StaticMeshActor") || strstr(cls,"PickupFactory") ||
         strstr(cls,"ObjectivePoint") || strstr(cls,"InteractPoint");
 }
-static BYTE* MarkerActor(const char* label,const char* cls,int x,int y,int z,int& ambiguous) {
-    if(!cls[0]) return FindObjByLabel(label,true);
-    if(!MarkerLandmark(cls) || (!x && !y && !z)) return nullptr;
-    float target[3]={(float)x,(float)y,(float)z};
-    if(!Movement::Valid(target)) return nullptr;
-    unsigned cid=ClassIdByName(cls);
-    if(!cid) return nullptr;
-    TArr* all=GObj();
-    BYTE *match=nullptr,*exact=nullptr;
-    bool multiple=false;
-    for(int i=0;i<all->Num;++i) {
-        BYTE* actor=(BYTE*)all->Data[i];
-        if(!actor || (*(unsigned*)(actor+0x14)&0x1fff)!=cid || !IsObjFast(actor)) continue;
-        float* loc=LocOf(actor);
-        if(!Rd(loc,12) || !Movement::Valid(loc)) continue;
-        float a=loc[0]-target[0], b=loc[1]-target[1], c=loc[2]-target[2];
-        if(a*a+b*b+c*c>48.f*48.f) continue;
-        char actual[96]={}; ObjLabel(actor,actual,sizeof(actual));
-        if(!actual[0] || !strncmp(actual,"Default__",9)) continue;
-        if(!strcmp(actual,label)) {
-            if(exact) { ++ambiguous; return nullptr; }
+// Parsed once per changed set. An exact label has priority only when it
+// names a single actor. A spatial fallback must also be unique.
+struct MarkerQuery {
+    char label[96],type[80],anchor[96],stem[96];
+    int id, next;
+    unsigned number, cid;
+    float target[3];
+    BYTE *exact,*nearby;
+    bool duplicate,multiple;
+    void consider(BYTE* actor,const char* name) {
+        if(!strcmp(label,name)) {
+            if(exact) duplicate=true;
             exact=actor;
         }
-        if(match) multiple=true;
-        match=actor;
+        if(nearby) multiple=true;
+        nearby=actor;
     }
-    if(exact) return exact;
-    if(multiple) {++ambiguous;return nullptr;}
-    return match;
+    BYTE* result(int& ambiguous) const {
+        if(duplicate || (!exact && multiple)) {++ambiguous;return nullptr;}
+        return exact ? exact : nearby;
+    }
+};
+static bool MarkerInteger(const char* field,int& result,bool coordinate) {
+    const char* digits=field+(*field=='-' && coordinate);
+    if(!*digits || digits[strspn(digits,"0123456789")]) return false;
+    long n=strtol(field,nullptr,10);
+    if(coordinate ? (n < -10000000 || n > 10000000) : (n < 0 || n >= 1000)) return false;
+    result=(int)n;return true;
+}
+static bool MarkerRow(const char* line,size_t length,MarkerQuery& q) {
+    char row[320];
+    if(!length || length>=sizeof(row)) return false;
+    memcpy(row,line,length);row[length]=0;
+    char* fields[7]={row};
+    int count=1;
+    for(char* p=row;*p;++p) {
+        if(*p=='\r' || *p=='\n') return false;
+        if(*p!=',') continue;
+        if(count==7) return false;
+        *p=0;fields[count++]=p+1;
+    }
+    if((count!=3 && count!=7) || !*fields[0] || strlen(fields[0])>=sizeof(q.label) ||
+       strncmp(fields[1],"TnObjectiveMarkerType",21) || strlen(fields[1])>=sizeof(q.type) ||
+       !MarkerInteger(fields[2],q.id,false)) return false;
+    strcpy_s(q.label,fields[0]);strcpy_s(q.type,fields[1]);
+    if(count==7) {
+        if(!*fields[3] || strlen(fields[3])>=sizeof(q.anchor)) return false;
+        strcpy_s(q.anchor,fields[3]);
+        for(int i=0;i<3;++i) {
+            int v;
+            if(!MarkerInteger(fields[i+4],v,true)) return false;
+            q.target[i]=(float)v;
+        }
+    }
+    return true;
+}
+// Resolve a whole HUD update in one walk of GObjects. Group landmarks by
+// class, and use the packed label number to skip unrelated dynamic objects.
+// The scratch lists contain indices plus one. No engine pointers are reused
+// for resolution across frames.
+static void ResolveMarkerActors(MarkerQuery* requests,int count) {
+    if(!count) return;
+    static BYTE heads[8192];
+    memset(heads,0,sizeof(heads));
+    StoryLabelFilter names={};
+    int unanchored=0;
+    for(int i=0;i<count;++i) {
+        MarkerQuery& q=requests[i];
+        if(!q.anchor[0]) {
+            names.add(q.label);
+            q.number=StoryLabelStem(q.label,q.stem);
+            q.next=unanchored;unanchored=i+1;
+            continue;
+        }
+        if(!MarkerLandmark(q.anchor) || (!q.target[0] && !q.target[1] && !q.target[2]) ||
+           !Movement::Valid(q.target)) continue;
+        int j=0;
+        while(j<i && (!requests[j].cid || strcmp(q.anchor,requests[j].anchor))) ++j;
+        q.cid=j<i ? requests[j].cid : ClassIdByName(q.anchor);
+        if(!q.cid || q.cid>=8192) continue;
+        q.next=heads[q.cid];heads[q.cid]=(BYTE)(i+1);
+    }
+    TArr* all=GObj();
+    if(!all || !all->Data) return;
+    const TArr* table=(TArr*)((BYTE*)GetModuleHandleW(nullptr)+kGNamesRva);
+    for(int i=0;i<all->Num;++i) {
+        BYTE* actor=(BYTE*)all->Data[i];
+        if(!actor) continue;
+        int chain=heads[*(unsigned*)(actor+0x14)&0x1fff];
+        bool byName=unanchored && names.possible(actor);
+        if(!chain && !byName) continue;
+        char actual[96]={};
+        if(byName) for(int j=unanchored;j;j=requests[j-1].next) {
+            MarkerQuery& q=requests[j-1];
+            if(!NameCandidate(table,actor,q.stem,0,q.number) &&
+               (!q.number || !NameCandidate(table,actor,q.label,0))) continue;
+            if(!actual[0]) ObjLabel(actor,actual,sizeof(actual));
+            if(!strcmp(actual,q.label) && IsObjFast(actor)) q.consider(actor,actual);
+        }
+        if(!chain || !IsObjFast(actor)) continue;
+        float* loc=LocOf(actor);
+        if(!Rd(loc,12) || !Movement::Valid(loc)) continue;
+        for(int j=chain;j;j=requests[j-1].next) {
+            MarkerQuery& q=requests[j-1];
+            float a=loc[0]-q.target[0], b=loc[1]-q.target[1], c=loc[2]-q.target[2];
+            if(a*a+b*b+c*c>48.f*48.f) continue;
+            if(!actual[0]) ObjLabel(actor,actual,sizeof(actual));
+            if(!actual[0] || !strncmp(actual,"Default__",9)) break;
+            q.consider(actor,actual);
+        }
+    }
 }
 static int HostMarkers(BYTE* m, char* out, size_t n) {
     TArr* a = (TArr*)(m + 0x28); int k = 0;
@@ -443,25 +655,30 @@ static const char* CompleteMarkers(const char* body,int epoch,LONG generation) {
     memcpy(rows+1+offset,sep+1,take); mask|=1ull<<index;
     if(mask!=(1ull<<((bytes+kMarkerPage-1)/kMarkerPage))-1ull) return nullptr;
     rows[0]='\n'; rows[1+bytes]=0;
-    if(rows[bytes]!='\n' || strncmp(rows+1,"mk=",3)) return nullptr;
+    if(rows[bytes]!='\n') return nullptr;
+    // A paged body contains marker rows only. A damaged line must not
+    // silently remove a valid row from the previously complete set.
+    for(const char* p=rows+1;*p;p=strchr(p,'\n')+1) if(strncmp(p,"mk=",3)) return nullptr;
     return rows;
 }
 static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
-    static BYTE* owner=nullptr;
+    static StoryObject owner;
     static int sentCount=0;
     static int lastEpoch=-1,lastRevision=-1,expected=-1;
     static DWORD retry=0;
     DWORD now=GetTickCount();
-    if (owner!=m || epoch!=lastEpoch || revision!=lastRevision) {
-        if(owner!=m) sentCount=0;
-        owner=m; lastEpoch=epoch; lastRevision=revision; expected=-1;retry=0;
+    if (!IsObjFast(m)) return;
+    bool sameOwner=owner.matches(m);
+    if (!sameOwner || epoch!=lastEpoch || revision!=lastRevision) {
+        if(!sameOwner) sentCount=0;
+        owner=StoryObject::capture(m); lastEpoch=epoch; lastRevision=revision; expected=-1;retry=0;
     }
-    if (retry && now-retry<750) return;
-    retry=0;
     static char applied[kMarkerBytes] = "\x01";
     static char want[kMarkerBytes]; want[0]=0; size_t w = 0; unsigned entries=0;
     for (const char* p = strstr(body, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
-        const char* e = strchr(p + 1, '\n'); size_t L = e ? (size_t)(e - p) : strlen(p);
+        const char* e = strchr(p + 1, '\n');
+        if(!e) return;
+        size_t L=(size_t)(e-p);
         if (w+L>=sizeof(want) || ++entries>64) return;
         memcpy(want+w,p,L); w+=L; want[w]=0;
     }
@@ -470,61 +687,79 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     // Keep native local objectives, teammate and revive markers. The old
     // implementation erased them even when the host sent an empty list.
     alignas(4) static BYTE tmp[64 * 0x1c];
-    struct Shadow { BYTE *actor,*cls,*type; int id; };
+    struct Shadow { StoryObject actor,cls,type; int id; };
     static Shadow sent[64];
-    bool claimed[64]={};
+    // Native rows can be inserted ahead of our row with the same ID, type
+    // and empty description. Prefer its original actor regardless of order.
+    // A changed actor is recoverable only if exactly one candidate remains.
+    int assignedRow[64]={};
+    for(int j=0;j<sentCount;++j) {
+        const Shadow& old=sent[j];
+        int match=-1,possible=0;
+        for(int i=0;i<a->Num;++i) {
+            BYTE* row=(BYTE*)a->Data+i*0x1c;
+            if(*(int*)(row+0x10)!=old.id || *(void**)row || *(int*)(row+4) || *(int*)(row+8) ||
+               old.cls.object!=*(BYTE**)(row+0x14) || old.type.object!=*(BYTE**)(row+0x18)) continue;
+            match=i;++possible;
+            BYTE* actor=*(BYTE**)(row+0xc);
+            if(actor==old.actor.object && IsObjFast(actor) && old.actor.matches(actor)) {
+                possible=1;break;
+            }
+        }
+        if(possible==1) assignedRow[match]=j+1;
+    }
     int n=0,present=0;
     bool same=true;
     for (int i=0;i<a->Num;i++) {
         BYTE* e=(BYTE*)a->Data+i*0x1c;
-        int id=*(int*)(e+0x10);
-        // Native IDs may overlap the preferred wire range. The mod creates
-        // rows with an empty description and records the actual assigned ID
-        // and type. Actor references can change underneath a streamed row.
-        int owned=-1;
-        if(id>=1000 && id<2000 && !*(void**)e && !*(int*)(e+4) && !*(int*)(e+8))
-            for(int j=0;j<sentCount;++j) if(!claimed[j] && sent[j].id==id &&
-                sent[j].cls==*(BYTE**)(e+0x14) && sent[j].type==*(BYTE**)(e+0x18)) {
-                owned=j;break;
-            }
+        int owned=assignedRow[i]-1;
         if(owned>=0) {
-            claimed[owned]=true;
             const Shadow& old=sent[owned];
-            if (owned!=present || old.actor!=*(BYTE**)(e+0xc) ||
-                !IsObjFast(old.actor) || !IsObjFast(old.type)) same=false;
+            BYTE *actor=*(BYTE**)(e+0xc),*cls=*(BYTE**)(e+0x14),*type=*(BYTE**)(e+0x18);
+            if (owned!=present || !IsObjFast(actor) || !old.actor.matches(actor) ||
+                !IsObjFast(cls) || !old.cls.matches(cls) || !IsObjFast(type) || !old.type.matches(type)) same=false;
             ++present;
         } else memcpy(tmp+0x1c*n++,e,0x1c);
     }
     // A native marker may temporarily hide a matching host marker. When its
     // actor/class changes, re-evaluate even if the host snapshot is identical.
-    struct LocalKey {BYTE* actor; BYTE* cls; int id;};
+    struct LocalKey {StoryObject actor,cls; int id;};
     static LocalKey previous[64];
     static int previousCount=-1;
     LocalKey keys[64];
     const int locals=n;
     for(int i=0;i<locals;++i) {
         BYTE* row=tmp+i*0x1c;
-        keys[i]={*(BYTE**)(row+0xc),*(BYTE**)(row+0x14),*(int*)(row+0x10)};
+        BYTE *actor=*(BYTE**)(row+0xc),*cls=*(BYTE**)(row+0x14);
+        keys[i]={IsObjFast(actor)?StoryObject::capture(actor):StoryObject{},
+                 IsObjFast(cls)?StoryObject::capture(cls):StoryObject{},*(int*)(row+0x10)};
     }
-    if (same && present==expected && present+n==a->Num && !strcmp(want,applied) &&
-        previousCount==locals && !memcmp(previous,keys,sizeof(LocalKey)*locals)) return;
-    retry=now;
+    bool unchanged=same && previousCount==locals && !strcmp(want,applied) &&
+        !memcmp(previous,keys,sizeof(LocalKey)*locals);
+    if(unchanged && (present==expected || (retry && now-retry<750 && present==sentCount))) return;
+    // Validate every line before touching the HUD. A bad row or repeated ID
+    // cannot turn a previous complete set into a partial one.
+    static MarkerQuery requests[64];
+    bool ids[1000]={};
+    int count=0;
+    for(const char* p=want;*p;) {
+        const char* start=p+4;
+        const char* next=strchr(start,'\n');
+        if(!next) next=start+strlen(start);
+        MarkerQuery& q=requests[count++];
+        q={};
+        if(!MarkerRow(start,next-start,q) || ids[q.id]) return;
+        ids[q.id]=true;
+        p=next;
+    }
+    ResolveMarkerActors(requests,count);
     int mirrored=0, pending=0, unresolved=0, missingType=0, ambiguous=0;
     struct Kind { char name[80]; BYTE* cls; BYTE* type; };
     Kind kinds[64]; int used=0;
-    for (const char* p = strstr(want, "\nmk="); p; p = strstr(p + 1, "\nmk=")) {
-        if (n>=64) return;
-        char base[96] = "", cls[80] = ""; int id = 0;
-        if (sscanf_s(p + 4, "%95[^,],%79[^,],%d", base, (unsigned)sizeof(base), cls, (unsigned)sizeof(cls), &id) != 3 || id<0 || id>=1000 || strncmp(cls,"TnObjectiveMarkerType",21)) return;
-        char anchorClass[96]={};
-        int x=0,y=0,z=0;
-        const char* tail=strchr(p+4,',');
-        tail=tail?strchr(tail+1,','):nullptr;
-        if(!tail) return;
-        const char* metadata=tail+1+strspn(tail+1,"0123456789");
-        if(*metadata==',' && sscanf_s(metadata,",%95[^,],%d,%d,%d",anchorClass,
-            (unsigned)sizeof(anchorClass),&x,&y,&z)!=4) return;
-        BYTE* actor=MarkerActor(base,anchorClass,x,y,z,ambiguous);
+    for (int row=0;row<count;++row) {
+        const MarkerQuery& q=requests[row];
+        const char* cls=q.type;int id=q.id;
+        BYTE* actor=q.result(ambiguous);
         if(!actor) {++pending;++unresolved;continue;}
         int k=0;
         while(k<used && strcmp(kinds[k].name,cls)) ++k;
@@ -540,6 +775,7 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
             if (*(BYTE**)(row+0xc)==actor && *(BYTE**)(row+0x14)==clsObj) {exists=true;break;}
         }
         if (exists) continue;
+        if (n>=64) return;
         // At most 63 other rows occupy the 1000 candidate IDs.
         int assigned=1000+id;
         for(int i=0;i<n;++i) if(*(int*)(tmp+0x1c*i+0x10)==assigned) {
@@ -558,13 +794,12 @@ static void ApplyMarkers(BYTE* m, const char* body,int epoch,int revision) {
     sentCount=mirrored;
     for(int i=0;i<mirrored;++i) {
         BYTE* row=tmp+(locals+i)*0x1c;
-        sent[i]={*(BYTE**)(row+0xc),*(BYTE**)(row+0x14),*(BYTE**)(row+0x18),*(int*)(row+0x10)};
+        sent[i]={StoryObject::capture(*(BYTE**)(row+0xc)),StoryObject::capture(*(BYTE**)(row+0x14)),
+                 StoryObject::capture(*(BYTE**)(row+0x18)),*(int*)(row+0x10)};
     }
-    if(!pending) {
-        retry=0; strcpy_s(applied,want);
-        previousCount=locals;
-        memcpy(previous,keys,sizeof(LocalKey)*locals);
-    }
+    retry=pending?now:0; strcpy_s(applied,want);
+    previousCount=locals;
+    memcpy(previous,keys,sizeof(LocalKey)*locals);
     static DWORD logged;
     if(!pending || now-logged>5000) {
         logged=now;
@@ -627,20 +862,45 @@ static void SyncInstallBink() {
 
 // ---------------------------------------------------------------- guest -> host "ready"
 // SendReady echoes the current host load identifier only on a matching story map.
-// guest -> host: "FOCP1\nx y z controllerState cine" four times a second while the guest has a pawn (host: reconcile)
+// Sample movement at 8 Hz. Identical state is a 4 Hz heartbeat. A host
+// advertises ordered positions in its snapshot before we extend the row.
 static void SendPos(const TickObjs& t) {
-    static DWORD last = 0; if (t.ngame > 0 || GetTickCount() - last < 125 || g_syncSock == INVALID_SOCKET) return;
-    BYTE* pc = nullptr; for (int a = 0; a < t.npc; a++) if (IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) pc = t.pc[a];
+    static DWORD sampled,lastSent;
+    static LONG connection;
+    static int load,order;
+    static char last[128];
+    static StoryObject previousPawn;
+    DWORD now=GetTickCount();
+    if (t.ngame > 0 || g_syncSock==INVALID_SOCKET) return;
+    if(connection!=g_syncGeneration || load!=g_guestLoadedEpoch) {
+        connection=g_syncGeneration;load=g_guestLoadedEpoch;last[0]=0;sampled=now-125;
+    }
+    if(now-sampled<125) return;
+    BYTE* pc = nullptr;
+    for (int a=0;a<t.npc;a++) if(IsObjFast(t.pc[a]) && IsLocalPC(t.pc[a])) {
+        if(pc) return;
+        pc=t.pc[a];
+    }
     BYTE* pw = pc ? PawnOf(pc) : nullptr; if (!pw) return;
-    last = GetTickCount();
+    sampled=now;
     char st[48] = "-"; StateName(pc, st, sizeof(st)); if (!st[0]) strcpy_s(st, "-");
-    float* l = LocOf(pw); char msg[160];
-    if (!l || !Movement::Valid(l) || PriPlayerId(pc)<0) return;
-    int n = _snprintf_s(msg, _TRUNCATE, "FOCP1\n%.0f %.0f %.0f %s %d %d\n", l[0], l[1], l[2], st, (*(unsigned*)(pc + 0x360) & 0x20000) ? 1 : 0, PriPlayerId(pc));
-    if (n<=0) return;
+    float* l=LocOf(pw); int pid=PriPlayerId(pc);
+    if(!l || !Movement::Valid(l) || pid<0) return;
+    char row[128],msg[160];
+    if(_snprintf_s(row,_TRUNCATE,"%.0f %.0f %.0f %s %d %d",l[0],l[1],l[2],st,
+                   (*(unsigned*)(pc+0x360)&0x20000)?1:0,pid)<=0) return;
+    if(now-lastSent<250 && previousPawn.matches(pw) && !strcmp(row,last)) return;
+    order=order>=2147483647?1:order+1;
+    int n=g_orderedPositions && load>0 ? _snprintf_s(msg,_TRUNCATE,"FOCP1\n%s %d:%d\n",row,load,order)
+                                       : _snprintf_s(msg,_TRUNCATE,"FOCP1\n%s\n",row);
+    if(n<=0) return;
+    bool sent=false;
     EnterCriticalSection(&g_syncCs);
-    for (int i = 0; i < g_syncNPeers; i++) if (GetTickCount() - g_syncPeers[i].seen < 10000) o_sendto(g_syncSock, msg, n, 0, (const sockaddr*)&g_syncPeers[i].addr, sizeof(sockaddr_in));
+    if(connection==g_syncGeneration)
+        for(int i=0;i<g_syncNPeers;i++) if(GetTickCount()-g_syncPeers[i].seen<10000 &&
+            o_sendto(g_syncSock,msg,n,0,(const sockaddr*)&g_syncPeers[i].addr,sizeof(sockaddr_in))==n) sent=true;
     LeaveCriticalSection(&g_syncCs);
+    if(sent) {strcpy_s(last,row);lastSent=now;previousPawn=StoryObject::capture(pw);}
 }
 // The 250 ms throttle applies to sending, never to revoking readiness. UE3
 // can replace a local controller while both the map and epoch still match.
@@ -657,30 +917,6 @@ static BYTE* GuestLoadController(const TickObjs& t,const char* map) {
         pc=t.pc[i];
     }
     return pc;
-}
-// Pointers and names can both be reused across a same-map restart. Callers
-// validate the live object before reading its header. A saved pointer alone
-// is never evidence that a world, controller or script still owns a slot.
-struct StoryObject {
-    BYTE* object;
-    unsigned name,cls,index;
-    static StoryObject capture(BYTE* p) {
-        return {p,*(unsigned*)(p+4),*(unsigned*)(p+0x14)&0x1fff,*(unsigned*)(p+0x18)&0x3ffff};
-    }
-    bool matches(BYTE* p) const {
-        return p && p==object && name==*(unsigned*)(p+4) &&
-            cls==(*(unsigned*)(p+0x14)&0x1fff) && index==(*(unsigned*)(p+0x18)&0x3ffff);
-    }
-};
-static BYTE* StoryGame(const TickObjs& t,const StoryObject& previous) {
-    BYTE* first=nullptr;
-    for(int i=0;i<t.ngame;++i) {
-        BYTE* p=t.game[i];
-        if(!IsObjFast(p)) continue;
-        if(previous.matches(p)) return p;
-        if(!first) first=p;
-    }
-    return first;
 }
 struct GuestLoadOwner {
     StoryObject pc;
@@ -700,6 +936,7 @@ static bool GuestAckReady(const TickObjs& t) {
 static void SendReady(const TickObjs& t, const char* map, int epoch) {
     static DWORD last = 0;
     if (epoch!=g_guestLoadedEpoch || g_loadedGeneration!=g_syncGeneration) {
+        g_guestReleaseEpoch=0;g_orderedPositions=false;
         g_guestLoadedAt=0; g_guestLoadedEpoch=epoch; g_loadedGeneration=g_syncGeneration;
     }
     BYTE* pc=epoch>0 ? GuestLoadController(t,map) : nullptr;
@@ -785,6 +1022,11 @@ static void TickEscalationRules(const TickObjs& t) {
 static volatile LONG g_waitingGuest = 0;
 static volatile LONG g_lobbyGuest = 0;
 static volatile LONG g_loadFailed=0, g_loadExpected=0, g_loadReady=0;
+static bool StoryLoadBlocked() {
+    return g_waitingGuest || g_loadFailed || (g_lobbyGuest &&
+        (!g_guestLoadedAt || !g_guestReleaseEpoch || g_guestReleaseEpoch!=g_guestLoadedEpoch ||
+         g_loadedGeneration!=g_syncGeneration || GetTickCount()-g_guestLoadedAt>=2000));
+}
 static int g_loadMissingIds[8]; // local game PlayerIDs, -1 if a controller never arrived
 static int ExpectedStoryGuests();
 static int StoryLaunchGuestCount();
@@ -861,6 +1103,7 @@ struct PartyRespawn {
 };
 static void TickWaitGuest(const TickObjs& t) {
     static StoryObject gameSeen;
+    static LONG connection;
     static PartyRespawn respawn={};
     static DWORD since=0, readySince=0;
     static bool active=false, aborted=false;
@@ -869,10 +1112,11 @@ static void TickWaitGuest(const TickObjs& t) {
     static int required=0;
     char map[96]={}; MapName(t,map,sizeof(map));
     const bool story=map[0]=='L' && map[1]>='0' && map[1]<='9';
-    if (!story || t.ngame>0) g_guestLoadedAt=0;
+    if (!story || t.ngame>0) {g_guestLoadedAt=0; g_guestReleaseEpoch=0;}
     int launch=StoryLaunchGuestCount();
     if (!story || g_lobbyGuest || (!active && launch<=0)) {
         if (active) LoadPause(t,nullptr,false);
+        if (gameSeen.object) SetPositionLoad(0);
         g_waitingGuest=0; gameSeen={}; active=false; aborted=false; respawn={};
         if (!g_loadFailed) {g_loadReady=0; g_loadExpected=0;}
         return;
@@ -885,14 +1129,19 @@ static void TickWaitGuest(const TickObjs& t) {
     BYTE* game=t.nuworld ? StoryGame(t,gameSeen) : nullptr;
     bool sameGame=gameSeen.matches(game);
     bool sameMap=!_stricmp(map,previousMap);
-    bool checkpoint=!active && sameMap && sameGame && respawn.observe(t,launch,now);
-    if (game && (checkpoint || !sameGame || !sameMap)) {
+    const LONG generation=g_syncGeneration;
+    bool reconnect=connection!=generation;
+    bool checkpoint=!reconnect && !active && sameMap && sameGame && respawn.observe(t,launch,now);
+    if (game && (reconnect || checkpoint || !sameGame || !sameMap)) {
         bool replaced=sameMap && gameSeen.object && !sameGame;
+        // SyncClosed retired the old ready and position reports. Renew the
+        // barrier even when UE3 kept the same GameInfo at the same address.
+        connection=generation;
         respawn={};
         if (!active) { since=now; required=launch; }
         gameSeen=StoryObject::capture(game); strcpy_s(previousMap,map); active=true;
         readySince=0; previousCount=0; previousReady=previousExpected=-1;
-        g_loadFailed=0; g_releaseEpoch=0;
+        g_loadFailed=0; g_releaseEpoch=0; SetPositionLoad(0);
         ClearDeathTimers(); g_allDown=false; g_scriptDownAt=0;
         g_readyEpoch=g_readyEpoch>0 && g_readyEpoch<2147483647 ? g_readyEpoch+1 : 1+(int)(since & 0x3fffffff);
         EnterCriticalSection(&g_syncCs);
@@ -912,7 +1161,12 @@ static void TickWaitGuest(const TickObjs& t) {
     bool canPause=false;
     if (IsObjFast(pri)) for (int i=0;i<t.nworld;i++) if (IsObjFast(t.world[i])) {canPause=true;break;}
     GuestReady reports[8];
-    EnterCriticalSection(&g_syncCs); memcpy(reports,g_ready,sizeof(reports)); LeaveCriticalSection(&g_syncCs);
+    EnterCriticalSection(&g_syncCs);
+    memcpy(reports,g_ready,sizeof(reports));
+    // The receive thread may have updated a report after the frame began.
+    // Use one timestamp for the copied rows, sampled while holding the lock.
+    const DWORD reportsAt=GetTickCount();
+    LeaveCriticalSection(&g_syncCs);
     int ids[8]={}, count=0, confirmed=0, missing=0;
     int live=ExpectedStoryGuests();
     bool complete=localCount==1 && canPause && gameSeen.matches(game) && !_stricmp(map,previousMap) && live==required;
@@ -934,7 +1188,7 @@ static void TickWaitGuest(const TickObjs& t) {
         ids[pos]=id;
         bool seen=false;
         for (const GuestReady& report:reports) {
-            if (report.pid==id && report.epoch==g_readyEpoch && now-report.at<2000 &&
+            if (report.pid==id && report.epoch==g_readyEpoch && reportsAt-report.at<2000 &&
                 !_stricmp(report.map,map)) {seen=true; break;}
         }
         if (seen) ++confirmed; else g_loadMissingIds[missing++]=id;
@@ -959,7 +1213,7 @@ static void TickWaitGuest(const TickObjs& t) {
     // Spawning may be deferred until the host resumes. In that case every
     // guest still has to report the correct local map and replicated ID for 3s.
     bool timeout=now-since>=(DWORD)g_waitGuestSec*1000u;
-    bool release=!timeout && ready && now-readySince >= (guestPawns ? 500u : 3000u);
+    bool release=!timeout && connection==g_syncGeneration && ready && now-readySince >= (guestPawns ? 500u : 3000u);
     LoadPause(t,canPause?pri:nullptr,!release);
     if (timeout) {
         aborted=true; g_loadFailed=1; g_waitingGuest=0;
@@ -967,7 +1221,7 @@ static void TickWaitGuest(const TickObjs& t) {
             g_readyEpoch,confirmed,required,live,count,g_loadMissingIds[0],g_loadMissingIds[1],g_loadMissingIds[2]);
         QueueCommand("disconnect");
     } else if (release) {
-        active=false; g_releaseEpoch=g_readyEpoch; g_waitingGuest=0;
+        active=false; g_releaseEpoch=g_readyEpoch; g_waitingGuest=0; SetPositionLoad(g_readyEpoch);
         Log("waitguest: host released load=%d ready=%d/%d",g_readyEpoch,confirmed,required);
     } else g_waitingGuest=(LONG)(g_waitGuestSec-(now-since)/1000);
 }
@@ -1090,17 +1344,31 @@ static bool CallScript(BYTE* obj, const char* name, void* parms, int parmsCap) {
 static bool StoryGuestCine(BYTE* pc,int* cine);
 static void TickCinematic(const TickObjs& t) {
     // Delivery and controller lifetime are independent for each guest.
-    struct Delivery { BYTE* pc; int desired, attempts; DWORD last; bool done; };
+    struct Delivery { StoryObject pc; int desired, attempts; DWORD last; bool done; };
     static Delivery clients[16];
-    static BYTE* world;
+    static StoryObject world;
+    static int load;
+    static LONG connection;
     static DWORD unlocked;
     static bool wasCine;
-    BYTE* active=t.ngame && g_cineSync ? t.game[0] : nullptr;
-    if (active!=world) { memset(clients,0,sizeof(clients)); world=active; unlocked=0; wasCine=false; }
-    if (!active) return;
+    BYTE* active=g_cineSync ? StoryGame(t,world) : nullptr;
+    if(!active) {world={};return;}
+    // Streaming can reorder GameInfo in the exact frame that needs an
+    // unlock. Reset delivery only for a new world, load or connection.
+    if(!world.matches(active) || load!=g_readyEpoch || connection!=g_syncGeneration) {
+        memset(clients,0,sizeof(clients));
+        world=StoryObject::capture(active);load=g_readyEpoch;connection=g_syncGeneration;
+        unlocked=0;wasCine=false;
+    }
     BYTE* host=nullptr;
-    for(int i=0;i<t.npc;i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) host=t.pc[i];
-    for(auto& d:clients) if (d.pc && !InList(d.pc,t.pc,t.npc)) d={};
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+        if(host) return;
+        host=t.pc[i];
+    }
+    for(auto& d:clients) {
+        BYTE* pc=d.pc.object;
+        if(pc && (!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || !d.pc.matches(pc))) d={};
+    }
     if (!host) return;
     int cine=(*(unsigned*)(host+0x360)&0x20000)!=0;
     DWORD now=GetTickCount();
@@ -1110,10 +1378,13 @@ static void TickCinematic(const TickObjs& t) {
         BYTE* pc=t.pc[i];
         if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
         Delivery* slot=nullptr;
-        for(auto& d:clients) if(d.pc==pc) slot=&d;
-        if(!slot) for(auto& d:clients) if(!d.pc) {slot=&d;d={pc,0,0,now,true};break;}
+        for(auto& d:clients) {
+            if(d.pc.object==pc) {slot=&d;break;}
+            if(!slot && !d.pc.object) slot=&d;
+        }
         if(!slot) continue;
-        if(slot->desired!=cine) *slot={pc,cine,0,0,false};
+        if(!slot->pc.matches(pc)) *slot={StoryObject::capture(pc),0,0,now,true};
+        if(slot->desired!=cine) *slot={slot->pc,cine,0,0,false};
         if(slot->attempts>=4 || (slot->attempts && now-slot->last<900)) continue;
         if(slot->done) {
             int reported;
@@ -1187,6 +1458,7 @@ static int StoryPacket(const TickObjs& t,const char* map,const StoryActivity& ev
         int n=0;
         n += _snprintf_s(snap + n, sizeof(snap) - n, _TRUNCATE, "%sseq=%ld\nmap=%s\nload=%d\nrelease=%d\nobj=%d\n", kSyncMagic, seq, map, preview?0:g_readyEpoch, preview?0:g_releaseEpoch, m ? *(int*)(m + 0x3c) : -2);
         const int* counts=events.counts;
+        if(!preview) n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"posrev=2\n");
         n+=_snprintf_s(snap+n,sizeof(snap)-n,_TRUNCATE,"activity=%d,%d,%d,%d,%d,%d\n",events.revision,
             counts[0],counts[1],counts[2],counts[3],counts[4]);
         if(!_stricmp(map,"L01_TheExodus_BASE_m") && permissions>=0)
@@ -1248,10 +1520,12 @@ static SnapshotRead ReadGuestSnapshot(DWORD now,bool lobbyGuest,const char* map,
     SnapshotRead result=SnapshotRead::unavailable;
     EnterCriticalSection(&g_syncCs);
     stamp={g_syncGeneration,g_syncRxSeq,g_syncRxAt};
-    if(g_syncRx[0] && now-stamp.at<2000) {
+    // The writer may have sampled its clock after this frame began.
+    if(now!=stamp.at && stamp.at-now<=250) now=GetTickCount();
+    if(g_syncRxSize>0 && now-stamp.at<2000) {
         if(lobbyGuest && applied.matches(stamp,map)) result=SnapshotRead::unchanged;
         else {
-            memcpy(out,g_syncRx,sizeof(g_syncRx));
+            memcpy(out,g_syncRx,g_syncRxSize);
             result=SnapshotRead::fresh;
         }
     }
@@ -1261,16 +1535,16 @@ static SnapshotRead ReadGuestSnapshot(DWORD now,bool lobbyGuest,const char* map,
 
 static void TickSync(const TickObjs& t) {
     TickEscalationRules(t);
-    if (!g_waitingGuest && !g_loadFailed) TickCinematic(t);
+    if (!StoryLoadBlocked()) TickCinematic(t);
     // B11: everybody is down and the host shows MISSION FAILED: its first item is "Restart From Last Checkpoint";
     // press Enter for the host after 4 s (window message, no focus needed). Tested: the level restarts, the guest stays.
     // A second Enter 1.5 s later confirms "Load Checkpoint - all unsaved progress will be lost" (Continue is selected).
     if(g_gameOverAt || confirmAt) {
         char state[64]={};
-        if(g_autoRestart && t.ngame && t.game[0]==deathWorld && IsObjFast(deathRequester)
-           && !g_waitingGuest && !g_loadFailed) StateName(deathRequester,state,sizeof(state));
+        bool current=DeathRequestCurrent(t);
+        if(g_autoRestart && current && !StoryLoadBlocked()) StateName(deathRequester,state,sizeof(state));
         DWORD age=GetTickCount()-g_gameOverAt;
-        if(!g_autoRestart || g_waitingGuest || g_loadFailed || !t.ngame || t.game[0]!=deathWorld ||
+        if(!g_autoRestart || StoryLoadBlocked() || !current ||
            (g_gameOverAt && age>9000) || (confirmAt && (LONG)(GetTickCount()-confirmAt)>2000) ||
            ((confirmAt || age>4000) && strcmp(state,"CampaignGameOver"))) {
             confirmAt=g_gameOverAt=0; Log("autorestart: cancelled stale or unconfirmed game over");
@@ -1283,6 +1557,7 @@ static void TickSync(const TickObjs& t) {
     static DWORD last = 0, lastLog = 0; DWORD now = GetTickCount();
     char map[96]; MapName(t, map, sizeof(map));
     if (now - lastLog > 10000) { lastLog = now; Log("sync: %s sent=%ld received=%ld peers=%d", t.ngame ? "host" : "guest", g_syncTx, g_syncRxCount, g_syncNPeers); }
+    if(g_loadFailed || (g_lobbyGuest && t.ngame)) return;
     if (t.ngame >= 1) {   // host: send the snapshot (only in a game with guests, not in the front end)
         static int sentRevision=-1;
         if ((now-last<250 && (sentRevision==storyActivity.revision || now-last<50)) || g_syncSock == INVALID_SOCKET || t.npc < 2) return;
@@ -1291,8 +1566,9 @@ static void TickSync(const TickObjs& t) {
         int n=StoryPacket(t,map,storyActivity,g_storyActions,++seq,false,snap);
         unsigned attempted=0,accepted=0;
         EnterCriticalSection(&g_syncCs);
+        const DWORD sendAt=GetTickCount();
         for (int i = 0; i < g_syncNPeers; i++) {
-            if (now - g_syncPeers[i].seen > 10000) continue;
+            if (sendAt - g_syncPeers[i].seen >= 10000) continue;
             attempted|=1u<<i;
             if(o_sendto(g_syncSock,snap,n,0,(const sockaddr*)&g_syncPeers[i].addr,sizeof(sockaddr_in))==n) {
                 accepted|=1u<<i; InterlockedIncrement(&g_syncTx);
@@ -1304,34 +1580,40 @@ static void TickSync(const TickObjs& t) {
         return;
     }
     // guest: tell the host when ready, apply the latest snapshot
-    SendPos(t);
     static AppliedSnapshot applied={};
     ReceivedSnapshot received;
     char snap[sizeof(g_syncRx)];
     SnapshotRead read=ReadGuestSnapshot(now,g_lobbyGuest,map,applied,received,snap);
-    if(read==SnapshotRead::unavailable) { g_guestLoadedAt=0; return; }
-    if(read==SnapshotRead::unchanged) return;
+    if(read==SnapshotRead::unavailable) { g_guestLoadedAt=0; g_guestReleaseEpoch=0; return; }
+    if(read==SnapshotRead::unchanged) {
+        if(!StoryLoadBlocked() && GuestAckReady(t)) SendPos(t);
+        return;
+    }
+    if(g_lobbyGuest) {
+        applied.stamp=received;
+        strcpy_s(applied.map,map);
+    }
     char hmap[96]; SyncGetStr(snap + sizeof(kSyncMagic) - 2, "map", hmap, sizeof(hmap));
     if (_stricmp(hmap, map) != 0) {
         static DWORD mismatch;
         if(g_ptrace && now-mismatch>2000) {mismatch=now; Log("sync: drop=wrong_map seq=%d",SyncGetInt(snap,"seq",0));}
-        g_guestLoadedAt=0; return;
+        g_guestLoadedAt=0; g_guestReleaseEpoch=0; return;
     }   // still loading, or another map
     const char* body = snap + sizeof(kSyncMagic) - 2;   // starts at the '\n' that ends the magic
     int epoch=SyncGetInt(body,"load",0);
     LONG generation=received.generation;
     if (generation!=g_syncGeneration || (g_lobbyGuest && !NewStorySnapshot(epoch,received.sequence,now,generation))) return;
-    if(g_lobbyGuest) {
-        applied.stamp=received;
-        strcpy_s(applied.map,map);
-    }
     SendReady(t,map,epoch);
     // The host repeats its release decision in every snapshot. Lost snapshots
     // cannot strand a guest and a release for another load cannot be reused.
     if (g_lobbyGuest && (epoch<=0 || SyncGetInt(body,"release",0)!=epoch || !StoryGuestLoaded())) {
+        g_guestReleaseEpoch=0;
         if(g_ptrace) PacketAudit("guest_wait",snap,(int)strlen(snap),0,0);
         return;
     }
+    g_guestReleaseEpoch=epoch;
+    g_orderedPositions=SyncGetInt(body,"posrev",0)==2;
+    SendPos(t);
     progressStamp={epoch,received.sequence,1,generation,now,true};
     if(g_ptrace) PacketAudit("guest_accepted",snap,(int)strlen(snap),0,0);
     if(g_lobbyGuest && !_stricmp(map,"L01_TheExodus_BASE_m"))

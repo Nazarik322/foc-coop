@@ -141,7 +141,23 @@ static int LoadApi(void) {
 enum { CH_GAME = 0, CH_CTRL = 1, CH_SVC = 2 };
 enum { SEND_UNRELIABLE_NONAGLE = 1, SEND_RELIABLE_NONAGLE = 9 };
 #define MAXPEERS 8
-typedef struct { uint64_t id; SOCKET s; DWORD seen, probe, pingAt; int ready, ping; unsigned long long tx, rx; } Peer;
+/* A roster slot is a display position. An ACK and consent belong to this
+   connection, even when a lower numbered guest leaves and the slots move. */
+typedef struct {
+    int mission, epoch, consent, runSent;
+    DWORD loadedAt, consentAt;
+    uint32_t sampleMission, sampleEpoch, sampleSeq;
+    DWORD sampleAt;
+} PeerMetrics;
+enum { EVENT_CAPACITY=32, EVENT_TTL_MS=250, EVENT_RETRY_MS=10 };
+typedef struct { DWORD at; int size; char data[240]; } ScriptEvent;
+typedef struct { ScriptEvent items[EVENT_CAPACITY]; int first, count; DWORD lastTry; } EventQueue;
+typedef struct {
+    uint64_t id; SOCKET s; DWORD seen, probe, pingAt;
+    int ready, ping; unsigned long long tx, rx;
+    PeerMetrics metrics;
+    EventQueue events;
+} Peer;
 static Peer g_peers[MAXPEERS]; static int g_npeers;
 static void *g_user, *g_mm, *g_fr, *g_nm, *g_nu;
 static int32_t g_pipe;
@@ -176,7 +192,7 @@ static volatile LONG g_quit; static char g_stopWhy[64];
 static int g_isSvc; static SOCKET g_svc = INVALID_SOCKET; static int g_svcPort;
 static struct sockaddr_in g_dllAddr; static int g_haveDll;
 static uint64_t g_members[16]; static int g_nmembers;
-static int g_waitInvite;
+static int g_waitInvite, g_storySession;
 static uint64_t g_pendingLobby, g_joining;
 static int g_storyChapter, g_storyDifficulty=-1;
 static DWORD g_pendingSince, g_joiningSince;
@@ -247,7 +263,8 @@ static int StorySlot(uint64_t id) {
 }
 static Peer* FindPeer(uint64_t sid);
 static int PrivateStory(void);
-static void MetricsStatus(FILE* f);
+static void MetricsStatus(FILE* f, const uint64_t ids[4], int n);
+static void MetricsDropPeer(uint64_t sid);
 static int Snapshot(PartyMsg* m) {
     memset(m,0,sizeof(*m));
     m->type='S'; m->lobby=g_lobby; m->revision=g_chapterRev;
@@ -294,7 +311,7 @@ static void Status(void) {
         }
         fprintf(f,"readyMask=%d\nselfSlot=%d\nchapterRev=%u\n",m.mask,self,g_chapterRev);
         for(int i=0;i<4;i++) fprintf(f,"ping%d=%d\n",i,m.ping[i]);
-        MetricsStatus(f);
+        MetricsStatus(f,m.id,n);
     }
     fclose(f);
     MoveFileExA(t, p, MOVEFILE_REPLACE_EXISTING);
@@ -308,13 +325,55 @@ static int SendTo(uint64_t sid, const void* d, int n, int flags, int ch) {
         int r = SteamAPI_ISteamNetworkingMessages_SendMessageToUser(g_nm, &id, d, (uint32_t)n, flags, ch);
         if (r == 1 /* k_EResultOK */) return 1;
         if (!(flags & 8) || ch == CH_GAME) break;
-        /* Periodic keepalives already retry. Never stall the other players
-           waiting for the offline peer to accept a heartbeat. */
-        if (ch == CH_CTRL && n == 1 && *(const char*)d == 'K') break;
+        /* Periodic messages retry on the next tick. Avoid blocking every
+           other player when a peer cannot accept a refresh. */
+        if (ch == CH_CTRL && ((n == 1 && *(const char*)d == 'K') ||
+                             (n >= 2 && *(const char*)d == 'M'))) break;
         if (tries < 4) Sleep(5);
     }
-    if (ch == CH_GAME) g_sendDrops++;
     return 0;
+}
+/* A failed submission is not retried by the transport. Keep only the
+   one-shot script operations, per peer, in original order. Other traffic
+   always bypasses the queue. Count a drop only when the item is discarded. */
+static int SendGame(Peer* p,const char* data,int n,int flags){
+    if(!SendTo(p->id,data,n,flags,CH_GAME))return 0;
+    p->tx+=n;g_tx+=n;return 1;
+}
+static void ForwardGame(Peer* p,const char* data,int n){
+    EventQueue* q=&p->events;
+    if(n<6 || n>=(int)sizeof(q->items[0].data) || memcmp(data,"FOCK1\n",6)){
+        if(!SendGame(p,data,n,SEND_UNRELIABLE_NONAGLE))++g_sendDrops;
+        return;
+    }
+    if(!q->count && SendGame(p,data,n,SEND_RELIABLE_NONAGLE))return;
+    DWORD now=GetTickCount();
+    if(!q->count)q->lastTry=now;
+    if(q->count==EVENT_CAPACITY){
+        q->first=(q->first+1)%EVENT_CAPACITY;
+        --q->count;++g_sendDrops;
+    }
+    ScriptEvent* item=&q->items[(q->first+q->count)%EVENT_CAPACITY];
+    memcpy(item->data,data,n);item->size=n;item->at=now;++q->count;
+}
+static void FlushEvents(Peer* p){
+    EventQueue* q=&p->events;
+    if(!q->count)return;
+    DWORD now=GetTickCount();
+    for(int budget=4;budget && q->count;--budget){
+        ScriptEvent* item=&q->items[q->first];
+        if(now-item->at>=EVENT_TTL_MS)++g_sendDrops;
+        else {
+            if(now-q->lastTry<EVENT_RETRY_MS)return;
+            if(!SendGame(p,item->data,item->size,SEND_RELIABLE_NONAGLE)){
+                q->lastTry=now;return;
+            }
+        }
+        q->first=(q->first+1)%EVENT_CAPACITY;--q->count;
+    }
+}
+static void DiscardEvents(Peer* p){
+    g_sendDrops+=p->events.count;p->events.count=0;
 }
 static int IsLobbyMember(uint64_t sid) {
     if (!sid || sid==g_me || Removed(sid) || !g_inLobby) return 0;
@@ -337,25 +396,32 @@ static SOCKET GameSocket(void) {
     }
     return s;
 }
-static Peer* AddPeer(uint64_t sid) {
-    if (g_npeers >= MAXPEERS) return NULL;
+static SOCKET PeerSocket(int port) {
     SOCKET s = GameSocket();
     struct sockaddr_in a = {0}; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = 0;
-    if (s == INVALID_SOCKET) return NULL;
+    if (s == INVALID_SOCKET) return INVALID_SOCKET;
     u_long nb = 1;
     if (bind(s, (struct sockaddr*)&a, sizeof(a)) || ioctlsocket(s, FIONBIO, &nb)) {
-        closesocket(s); return NULL;
+        closesocket(s); return INVALID_SOCKET;
     }
-    a.sin_port = htons((u_short)g_gamePort);
-    if (g_gamePort && connect(s, (struct sockaddr*)&a, sizeof(a))) {
-        closesocket(s); return NULL;
+    a.sin_port = htons((u_short)port);
+    if (port && connect(s, (struct sockaddr*)&a, sizeof(a))) {
+        closesocket(s); return INVALID_SOCKET;
     }
+    return s;
+}
+static Peer* AddPeer(uint64_t sid) {
+    if (g_npeers >= MAXPEERS) return NULL;
+    SOCKET s=PeerSocket(g_gamePort);
+    if (s==INVALID_SOCKET) return NULL;
     Peer* p = &g_peers[g_npeers++]; memset(p, 0, sizeof(*p)); p->id = sid; p->s = s; p->seen = GetTickCount();
     printf("peer %llu (%s) connected, local socket -> 127.0.0.1:%d\n", sid, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, sid), g_gamePort);
     return p;
 }
 static void DropPeer(int i, const char* why) {
     printf("peer %llu dropped: %s\n", g_peers[i].id, why);
+    MetricsDropPeer(g_peers[i].id);
+    DiscardEvents(&g_peers[i]);
     NetIdentity id; Ident(&id, g_peers[i].id); SteamAPI_ISteamNetworkingMessages_CloseSessionWithUser(g_nm, &id);
     closesocket(g_peers[i].s); g_peers[i] = g_peers[--g_npeers];
 }
@@ -386,12 +452,19 @@ static void RefreshFriends(void) {
     if (!PrivateStory() || !g_inLobby || (last && now-last < 3000)) return;
     last = now;
     g_listedCount = 0;
+    /* A single roster snapshot is enough to render the friend picker.
+       SendSelectedInvite still checks live membership on the actual click. */
+    uint64_t ids[4];
+    int members=StoryMembers(ids);
     FILE* f = fopen("friends.txt.tmp", "wb");
     if (!f) return;
-    int n = SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4 /* immediate */);
+    int n = members ? SteamAPI_ISteamFriends_GetFriendCount(g_fr, 4 /* immediate */) : 0;
     for (int i = 0; i < n && g_listedCount < (int)_countof(g_listed); ++i) {
         uint64_t id = SteamAPI_ISteamFriends_GetFriendByIndex(g_fr, i, 4);
-        if (!id || id == g_me || IsLobbyMember(id)) continue;
+        if (!id || id == g_me || Removed(id)) continue;
+        int j=0;
+        while(j<members && ids[j]!=id) ++j;
+        if(j<members) continue;
         char name[64]; DisplayName(name, SteamAPI_ISteamFriends_GetFriendPersonaName(g_fr, id));
         if (fprintf(f, "%llu|%s\n", id, name) < 0) break;
         g_listed[g_listedCount++] = id;
@@ -403,7 +476,7 @@ static void RefreshFriends(void) {
 }
 static void SendSelectedInvite(uint64_t id) {
     g_inviteResult = "failed";
-    if (id && PrivateStory() && g_inLobby && g_lobby && SteamAPI_ISteamMatchmaking_InviteUserToLobby &&
+    if (id && !Removed(id) && PrivateStory() && g_inLobby && g_lobby && SteamAPI_ISteamMatchmaking_InviteUserToLobby &&
         SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm, g_lobby) == g_me &&
         SteamAPI_ISteamMatchmaking_GetNumLobbyMembers(g_mm, g_lobby) < g_maxPlayers) {
         for (int i=0; i<g_listedCount; ++i) if (g_listed[i] == id) {
@@ -578,10 +651,9 @@ static void OnLobbyEntered(uint64_t lobby, uint32_t response) {
     if (!g_isHost) {
         const char* tag = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "foccoop");
         int valid = tag && !strcmp(tag, "1");
-        if (g_waitInvite) {
-            const char* mode = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "mode");
-            valid = valid && mode && !strcmp(mode, "Story");
-        }
+        const char* mode = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, lobby, "mode");
+        g_storySession = mode && !strcmp(mode,"Story");
+        if (g_waitInvite) valid = valid && g_storySession;
         if (!valid) {
             SteamAPI_ISteamMatchmaking_LeaveLobby(g_mm, lobby);
             SetState("incompatible lobby"); return;
@@ -687,7 +759,8 @@ static void Dispatch(void) {
             WriteLobbyList(((LobbyMatchList_t*)data)->count); g_listPending = 0;
         } else if (cb == 506 && g_isHost) {                  /* LobbyChatUpdate: someone left */
             LobbyChatUpdate_t* u = (LobbyChatUpdate_t*)data;
-            if (u->state_change & (2 | 4 | 8 | 16)) for (int i = 0; i < g_npeers; i++) if (g_peers[i].id == u->user_changed) { DropPeer(i, "left the lobby"); break; }
+            if (u->lobby==g_lobby && (u->state_change & (2 | 4 | 8 | 16)))
+                for (int i = 0; i < g_npeers; i++) if (g_peers[i].id == u->user_changed) { DropPeer(i, "left the lobby"); break; }
         } else if (cb == 503 && g_waitInvite && !g_inLobby && !g_joining) {
             /* LobbyInvite is notification only, never consent. */
             uint64_t* v = (uint64_t*)data;
@@ -711,8 +784,9 @@ static void Dispatch(void) {
 #include "story_metrics.inc"
 static void PartyTick(void){
     if(!g_inLobby || g_isSvc) return;
+    PartyMsg m={0}; int n=0;
     if(PrivateStory()){
-        PartyMsg m; int n=Snapshot(&m);
+        n=Snapshot(&m);
         for(int i=1;i<n;i++){
             Peer* p=FindPeer(m.id[i]);
             if(!p) continue;
@@ -720,13 +794,13 @@ static void PartyTick(void){
             if(SendTo(p->id,&m,sizeof(m),SEND_UNRELIABLE_NONAGLE,CH_CTRL)) p->probe=m.probe;
         }
     }
-    MetricsTick();
+    MetricsTick(m.id,n);
 }
 static void PartyReceive(uint64_t sid,Peer* p,const char *data,int size) {
     if(!g_inLobby || !sid || size<=0 || g_isSvc) return;
     if(data[0]=='M'){
         int slot=StorySlot(sid);
-        if((p && slot>0) || (!p && slot==0)) MetricsRecv(sid,slot,data,size);
+        if((p && slot>0) || (!p && slot==0)) MetricsRecv(sid,p,slot,data,size);
         return;
     }
     if(size!=sizeof(PartyMsg)) return;
@@ -812,6 +886,8 @@ static void PumpSteam(void) {
                 }
             } else if (sid && sid == g_hostId) {
                 g_hostSeen = GetTickCount();
+                if (!strcmp(g_state,"host silent for 20 s"))
+                    SetState(g_haveGame?"connected: game traffic flows through Steam":"joined: waiting for the game to connect");
                 if (ch == CH_CTRL) PartyReceive(sid,NULL,data,size);
                 if (ch == CH_GAME) {
                     if (g_haveGame && sendto(g_cs, data, size, 0, (struct sockaddr*)&g_gameAddr, sizeof(g_gameAddr)) == size) g_rx += size;
@@ -823,18 +899,18 @@ static void PumpSteam(void) {
     }
 }
 static void PumpLocal(void) {
-    char buf[2048];
+    /* One reusable buffer for the largest IPv4 UDP payload. A short buffer
+       discards the whole datagram on WSAEMSGSIZE, before send accounting. */
+    static char buf[65507];
     static unsigned cursor;
     if (g_isHost || g_isSvc) {
         unsigned first=g_npeers ? cursor++ % g_npeers : 0;
         for (int turn=0;turn<g_npeers;turn++) {
             int i=(int)((first+turn)%g_npeers);
             int n;
+            FlushEvents(&g_peers[i]);
             for (int j = 0; j < LOCAL_BATCH && (n = recv(g_peers[i].s, buf, sizeof(buf), 0)) > 0; j++) {
-                /* One-shot script changes must survive network loss. Leave
-                   transient position snapshots and normal game traffic alone. */
-                int mode = n >= 6 && !memcmp(buf, "FOCK1\n", 6) ? SEND_RELIABLE_NONAGLE : SEND_UNRELIABLE_NONAGLE;
-                if (SendTo(g_peers[i].id, buf, n, mode, CH_GAME)) { g_peers[i].tx += n; g_tx += n; }
+                ForwardGame(&g_peers[i],buf,n);
                 if (j + 1 == LOCAL_BATCH) g_backlog = 1;
             }
         }
@@ -843,7 +919,10 @@ static void PumpLocal(void) {
         struct sockaddr_in from; int fl = sizeof(from), n;
         for (int j = 0; j < LOCAL_BATCH && (n = recvfrom(g_cs, buf, sizeof(buf), 0, (struct sockaddr*)&from, &fl)) > 0; j++) {
             if (!g_haveGame || from.sin_port != g_gameAddr.sin_port) { g_gameAddr = from; g_haveGame = 1; SetState("connected: game traffic flows through Steam"); }
-            if (g_hostId && SendTo(g_hostId, buf, n, SEND_UNRELIABLE_NONAGLE, CH_GAME)) g_tx += n;
+            if(g_hostId){
+                if(SendTo(g_hostId,buf,n,SEND_UNRELIABLE_NONAGLE,CH_GAME))g_tx+=n;
+                else ++g_sendDrops;
+            }
             if (j + 1 == LOCAL_BATCH) g_backlog = 1;
             fl = sizeof(from);
         }
@@ -899,6 +978,32 @@ static void ChapterPreview(void) {
         }
     }
 }
+static void GuestMission(const char* go){
+    if(!go || !strcmp(go,g_go))return;
+    if(g_storySession){
+        int seq;char map[96],extra;
+        if(go[0]<'1' || go[0]>'9' || sscanf(go,"%9d|%95[A-Za-z0-9_]%c",&seq,map,&extra)!=2 ||
+           seq<=g_goSeq || map[0]!='L' || map[1]<'0' || map[1]>'9')return;
+        g_goSeq=seq;
+    }
+    strncpy_s(g_go,sizeof(g_go),go,_TRUNCATE);
+    printf("go: %s\n",g_go);
+    Status();
+}
+/* A failed publication must not route already connected players to the
+   attempted mission. Preserve their local socket ports whenever possible. */
+static void RestorePeerPorts(int changed){
+    struct sockaddr_in old={0};
+    old.sin_family=AF_INET;
+    old.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
+    old.sin_port=htons((u_short)g_gamePort);
+    for(int i=changed-1;i>=0;i--){
+        if(g_gamePort && !connect(g_peers[i].s,(struct sockaddr*)&old,sizeof(old)))continue;
+        SOCKET replacement=PeerSocket(g_gamePort);
+        if(replacement==INVALID_SOCKET){DropPeer(i,"cannot restore mission socket");continue;}
+        closesocket(g_peers[i].s);g_peers[i].s=replacement;
+    }
+}
 static void ReadMission(void) {
     if (!g_isHost || g_isSvc || !g_lobby || !g_inLobby) return;
     FILE* f = fopen("mission.cmd", "r");
@@ -915,28 +1020,38 @@ static void ReadMission(void) {
     if(PrivateStory() && !g_goSeq){
         PartyMsg m; int members=Snapshot(&m);
         if(!members || members!=g_npeers+1 || m.mask!=(1<<members)-1 || !g_storyChapter) {
-            printf("mission rejected: party not ready\\n"); return;
+            printf("mission rejected: party not ready\n"); return;
         }
     }
     struct sockaddr_in a = {0};
     a.sin_family = AF_INET;
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     a.sin_port = htons((u_short)port);
-    for (int i = 0; i < g_npeers; i++) {
-        if (connect(g_peers[i].s, (struct sockaddr*)&a, sizeof(a))) {
+    int changed=0;
+    while(port!=g_gamePort && changed<g_npeers){
+        if (connect(g_peers[changed].s, (struct sockaddr*)&a, sizeof(a))) {
             printf("mission: peer socket error %d\n", WSAGetLastError());
+            RestorePeerPorts(changed);
             return;
         }
+        ++changed;
     }
     char portText[16], go[128];
     sprintf(portText, "%d", port);
     sprintf(go, "%d|%s", seq, map);
-    if (!SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "port", portText) ||
-        !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "map", map) ||
-        !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", go)) {
+    int portSet=SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"port",portText);
+    int mapSet=portSet && SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"map",map);
+    if (!mapSet || !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"go",go)) {
+        RestorePeerPorts(changed);
+        sprintf(portText,"%d",g_gamePort);
+        if(mapSet && !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"map",g_map))
+            printf("mission: map rollback failed\n");
+        if(portSet && !SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm,g_lobby,"port",portText))
+            printf("mission: port rollback failed\n");
         printf("mission: metadata rejected\n");
         return;
     }
+    for(int i=0;i<g_npeers;i++)DiscardEvents(&g_peers[i]);
     g_gamePort = port;
     g_goSeq = seq;
     strcpy(g_map, map);
@@ -1051,8 +1166,7 @@ int main(int argc, char** argv) {
                 SetState(g_npeers ? "hosting: friends connected" : "hosting: lobby open, waiting for friends");
             } else if (g_hostId) {
                 SendTo(g_hostId, "K", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
-                const char* go = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, g_lobby, "go");   /* host started a mission */
-                if (go && strcmp(go, g_go)) { strncpy(g_go, go, sizeof(g_go) - 1); printf("go: %s\n", g_go); Status(); }
+                GuestMission(SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, g_lobby, "go"));
                 if (now - g_hostSeen > 20000) SetState("host silent for 20 s");
                 uint64_t owner = SteamAPI_ISteamMatchmaking_GetLobbyOwner(g_mm, g_lobby);
                 const char* closed = SteamAPI_ISteamMatchmaking_GetLobbyData(g_mm, g_lobby, "closed");   /* set by the host on exit */
@@ -1110,6 +1224,7 @@ int main(int argc, char** argv) {
         Sleep(1);
     }
     if (timer) CloseHandle(timer);
+    for(int i=0;i<g_npeers;i++)DiscardEvents(&g_peers[i]);
     if (g_isHost) for (int i = 0; i < g_npeers; i++) SendTo(g_peers[i].id, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     else if (g_hostId) SendTo(g_hostId, "B", 1, SEND_RELIABLE_NONAGLE, CH_CTRL);
     if (g_isHost && !g_isSvc && g_lobby) { SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "go", ""); SteamAPI_ISteamMatchmaking_SetLobbyData(g_mm, g_lobby, "closed", "1"); }   /* a closed lobby: no stale start for a late joiner */

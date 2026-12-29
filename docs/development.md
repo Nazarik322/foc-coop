@@ -14,17 +14,17 @@ python tests/run.py
 
 ### Один файл для игроков
 
-Для локальной сборки укажите путь к официальной 32-битной библиотеке Steamworks.NET 2025.164.1 в переменной `FOC_STEAM_API`. Сборщик сверяет SHA-256. Библиотека и установщик остаются вне Git.
+Для локальной сборки укажите путь к официальной 32-битной библиотеке Steamworks.NET 2025.164.1 в переменной `FOC_STEAM_API`. Сборщик сверяет SHA-256. Сборщик включает эту библиотеку в менеджер. В исходниках Git нет бинарных файлов Steam и игры. Уведомление о лицензии Dear ImGui встроено в DLL.
 
 ```powershell
 python tests/run.py --api "$env:FOC_STEAM_API"
-Get-FileHash .\dist\FoCCoop-1.1.0.exe -Algorithm SHA256
+Get-FileHash .\dist\FoCCoop-1.1.1.exe -Algorithm SHA256
 ```
 
-Перед передачей проверьте результат на собственных изолированных копиях. Укажите в переменных путь к копии TFOC.exe, каталог с тремя исходными файлами меню и корень тестовой установки 1.0.9. Проверка копирует нужные файлы во временный каталог, сверяет установку и откат, повреждённые файлы и повторное обновление. Уберите параметр `--previous`, если проверяете только чистую установку.
+Проверьте установку на изолированных копиях. Укажите копию TFOC.exe и каталог с тремя штатными меню. Дополнительный параметр `--previous` принимает корень управляемой установки 1.0.9, а `--baseline-manager` принимает проверенный менеджер 1.1.0. Уберите оба параметра для проверки чистой установки. Стенд работает во временном каталоге, проверяет повторную установку, удаление, повреждённые файлы и откат при ошибке. Игру он не запускает.
 
 ```powershell
-python tests/test_manager.py .\dist\FoCCoop-1.1.0.exe "$env:FOC_TEST_EXE" "$env:FOC_TEST_MENUS" --previous "$env:FOC_TEST_PREVIOUS"
+python tests/test_manager.py .\dist\FoCCoop-1.1.1.exe "$env:FOC_TEST_EXE" "$env:FOC_TEST_MENUS" --previous "$env:FOC_TEST_PREVIOUS" --baseline-manager "$env:FOC_BASELINE_MANAGER"
 ```
 
 ### Структура
@@ -50,17 +50,17 @@ This builds the proxy, relay, local mock and a temporary manager without a Steam
 
 ### Single Windows manager
 
-Set `FOC_STEAM_API` to a local copy of the official Steamworks.NET 2025.164.1 Windows x86 redistributable. The build verifies its SHA-256. Keep dependencies and installers out of Git.
+Set `FOC_STEAM_API` to a local copy of the official Steamworks.NET 2025.164.1 Windows x86 redistributable. The build verifies its SHA-256. The manager bundles the verified library. Keep Steam binaries, game files and installers out of Git. The proxy embeds the Dear ImGui license notice.
 
 ```powershell
 python tests/run.py --api "$env:FOC_STEAM_API"
-Get-FileHash .\dist\FoCCoop-1.1.0.exe -Algorithm SHA256
+Get-FileHash .\dist\FoCCoop-1.1.1.exe -Algorithm SHA256
 ```
 
-For installation checks, supply a private copy of TFOC.exe, a directory with the three stock menus and the root of a managed 1.0.9 fixture. The harness copies selected files to a temporary directory, tests upgrade, repair, rollback and unknown files, and never executes the game. Omit `--previous` for clean-install checks alone.
+Supply a private copy of TFOC.exe and a directory with the three stock menus. The optional `--previous` argument points to a managed 1.0.9 fixture. The optional `--baseline-manager` argument points to the pinned 1.1.0 manager. Omit both for clean installation tests. The harness copies selected files into a temporary directory, tests repeat installation, removal, modified files and rollback on failure, and never executes the game.
 
 ```powershell
-python tests/test_manager.py .\dist\FoCCoop-1.1.0.exe "$env:FOC_TEST_EXE" "$env:FOC_TEST_MENUS" --previous "$env:FOC_TEST_PREVIOUS"
+python tests/test_manager.py .\dist\FoCCoop-1.1.1.exe "$env:FOC_TEST_EXE" "$env:FOC_TEST_MENUS" --previous "$env:FOC_TEST_PREVIOUS" --baseline-manager "$env:FOC_BASELINE_MANAGER"
 ```
 
 The release identity lives in [src/version.h](../src/version.h). The UE3 integration is in [src/proxy_dinput8](../src/proxy_dinput8/), networking in [relay](../relay/), the manager and local diagnostics in [installer](../installer/), and the build and UI compiler in [tools](../tools/). Start with [tests/run.py](../tests/run.py) for offline coverage.

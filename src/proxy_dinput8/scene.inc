@@ -11,8 +11,27 @@
 // `scenegather` = gather everybody at the activator now.
 static MirrorProp g_spInstigator = {}, g_spController = {};
 static MirrorProp g_tpTrigCount = {};   // SequenceEvent.TriggerCount (trace.inc counts events with it)
-static BYTE* g_sceneActPc = nullptr; static DWORD g_sceneActAt = 0; static char g_sceneActWhy[96] = "";
-static BYTE* g_sceneActGame = nullptr; static int g_sceneActLoad = -1;
+// Keep the event and the deferred gather tied to their original owner.
+struct SceneCue {
+    StoryObject player,game;
+    DWORD at;
+    int load;
+    LONG connection;
+    bool current(const TickObjs& t,BYTE* active,DWORD now) const {
+        BYTE* pc=player.object;
+        return at && now-at<15000 && load==g_readyEpoch && connection==g_syncGeneration &&
+            game.matches(active) && InList(pc,t.pc,t.npc) && IsObjFast(pc) && player.matches(pc);
+    }
+};
+static StoryObject sceneWorld;
+static SceneCue pendingScene;
+static char g_sceneActWhy[96] = "";
+static void RememberScene(const TickObjs& t,BYTE* pc) {
+    BYTE* active=StoryGame(t,sceneWorld);
+    if(!active || !IsObjFast(pc)) {pendingScene={};return;}
+    pendingScene={StoryObject::capture(pc),StoryObject::capture(active),
+                  GetTickCount(),g_readyEpoch,g_syncGeneration};
+}
 static int g_sceneForced = -1;   // sceneact: controller index for the next scene
 
 // PlayerReplicationInfo.PlayerID of a controller (replicated: the same number on the host and on that guest); -1 unknown.
@@ -27,14 +46,14 @@ static int PriPlayerId(BYTE* pc) {
 }
 static BYTE* ScenePcOf(const TickObjs& t, BYTE* a) {   // the player controller behind an actor (pawn, form, controller)
     if (!IsObjFast(a)) return nullptr;
-    if (g_spController.off <= 0) MirrorPropFind("Pawn", "Controller", g_spController);
     for (int i = 0; i < t.npc; i++) {
         BYTE* pc = t.pc[i]; if (!IsObjFast(pc)) continue;
         if (pc == a || PawnOf(pc) == a) return pc;
     }
+    if (g_spController.off <= 0) MirrorPropFind("Pawn", "Controller", g_spController);
     if (g_spController.off > 0 && Rd(a + g_spController.off, 4)) {   // a vehicle form or another pawn the player drives
         BYTE* c = *(BYTE**)(a + g_spController.off);
-        for (int i = 0; i < t.npc; i++) if (t.pc[i] == c) return c;
+        for (int i = 0; i < t.npc; i++) if (t.pc[i] == c && IsObjFast(c)) return c;
     }
     return nullptr;
 }
@@ -58,14 +77,14 @@ static void SceneNoteOp(const TickObjs& t, BYTE* op, const char* cls) {
         if (InterlockedIncrement(&nu) <= 40) { char on[96]; ObjLabel(op, on, sizeof(on)); char in[96] = "none"; if (IsObjFast(inst)) ObjLabel(inst, in, sizeof(in)); Log("scene: event %s (%s) instigator %s - not a player", on, cls, in); }
         return;
     }
+    if(StoryLoadBlocked()) return;
     if (!strcmp(cls,"TnSeqEvent_Interact")) {
         TpPrefer(pc);
         TpStreamGuard("interaction");
     }
     // Ambient touches must not steal a panel activation from a guest.
     if (rallyLeader && pc!=rallyLeader && GetTickCount()-rallyLeaderAt<5000) return;
-    g_sceneActPc = pc; g_sceneActAt = GetTickCount();
-    g_sceneActGame=t.ngame?t.game[0]:nullptr; g_sceneActLoad=g_readyEpoch;
+    RememberScene(t,pc);
     char on[96]; ObjLabel(op, on, sizeof(on)); char pn[64]; ObjLabel(pc, pn, sizeof(pn));
     _snprintf_s(g_sceneActWhy, _TRUNCATE, "%s by %s", on, pn);
     static volatile LONG nl = 0; if (InterlockedIncrement(&nl) <= 300) Log("scene: event %s (%s) by %s", on, cls, pn);
@@ -73,14 +92,16 @@ static void SceneNoteOp(const TickObjs& t, BYTE* op, const char* cls) {
 // a guest's pawn was moved on the server: move its own copy too (ClientSetLocation RPC), else the guest's next move
 // undid it and reconcile put the server copy back (4 copies, 2026-10-24); no reconcile for 6 s meanwhile
 static void SceneClientMove(BYTE* pc, BYTE* p) {
+    if(StoryLoadBlocked() || !IsObjFast(pc) || !IsObjFast(p) || PawnOf(pc)!=p) return;
     if (TpTrack* track=TpFind(p)) {
-        track->trail.resetAfterMove(GetTickCount());
-        track->drift={};
+        track->afterMove(GetTickCount());
     }
     if (IsLocalPC(pc)) return;
     DWORD parms[16] = {0}; memcpy(parms, LocOf(p), 12); memcpy(parms + 3, p + 0xf0, 12);   // NewLocation, NewRotation
-    bool ok = CallScript(pc, "ClientSetLocation", parms, sizeof(parms));
-    char pn[64]; ObjLabel(pc, pn, sizeof(pn)); Log("scene: %s.ClientSetLocation (%.0f,%.0f,%.0f) %s", pn, LocOf(p)[0], LocOf(p)[1], LocOf(p)[2], ok ? "ok" : "failed");
+    char pn[64];ObjLabel(pc,pn,sizeof(pn));
+    float position[3];memcpy(position,LocOf(p),sizeof(position));
+    bool ok=CallScript(pc,"ClientSetLocation",parms,sizeof(parms));
+    Log("scene: %s.ClientSetLocation (%.0f,%.0f,%.0f) %s",pn,position[0],position[1],position[2],ok?"ok":"failed");
 }
 // where the player sees its pawn: a guest's own report when there is one, else the server copy
 static const float* SceneViewPos(BYTE* pc, BYTE* p, GuestPos* tmp) {
@@ -88,11 +109,16 @@ static const float* SceneViewPos(BYTE* pc, BYTE* p, GuestPos* tmp) {
     return LocOf(p);
 }
 static void SceneGather(const TickObjs& t, BYTE* actPc, const char* why) {
-    BYTE* ap = actPc ? PawnOf(actPc) : nullptr;
+    if(StoryLoadBlocked() || !IsObjFast(actPc)) return;
+    BYTE* ap=PawnOf(actPc);
     if (!ap) { Log("scene: %s - the activator has no pawn, nobody moved", why); return; }
+    TpTrack* owner=TpFind(ap);
+    if(!owner || owner->pc!=actPc) return;
+    char an[64];ObjLabel(actPc,an,sizeof(an));
     GuestPos ar; const float* at = SceneViewPos(actPc, ap, &ar);
     int moved = 0, nearby = 0;
     for (int i = 0; i < t.npc; i++) {
+        if(!owner->current() || owner->pawn!=ap || owner->pc!=actPc) break;
         BYTE* pc = t.pc[i]; if (!IsObjFast(pc) || pc == actPc) continue;
         BYTE* p = PawnOf(pc); if (!p) continue;
         GuestPos r; const float* v = SceneViewPos(pc, p, &r);
@@ -100,7 +126,6 @@ static void SceneGather(const TickObjs& t, BYTE* actPc, const char* why) {
         if (!TpGuestNear(ap, p, nullptr, IsLocalPC(pc) ? "scene host" : "scene guest")) continue;
         moved++;
     }
-    char an[64]; ObjLabel(actPc, an, sizeof(an));
     Log("scene: %s - gathered at %s: %d moved, %d already near", why, an, moved, nearby);
 }
 // A player in a scripted moment: cinematic mode, matinee control (AnimControl) or the script walking it (InputDisabled:
@@ -120,11 +145,16 @@ static bool SceneScripted(BYTE* pc) {
 // game ends only when everybody is down - TickDowned g_allDown), and every other player while one player is in a
 // scripted moment. Only the flags set here are cleared again. Ini scenetp (with the gathering).
 static MirrorProp g_spGod = {};
-static void TickProtect(const TickObjs& t,bool enabled=true) {
-    // A disconnected controller can be replaced at the same address during
-    // travel. Never clear a bit using only the address of an old controller.
-    struct Protected { BYTE* pc; unsigned name,cls; };
-    static Protected owned[16];
+static int SceneMask(const TickObjs& t) {
+    int mask=0;
+    for(int i=0;i<t.npc;++i) {
+        BYTE* pc=t.pc[i];
+        if(IsObjFast(pc) && PawnOf(pc) && SceneScripted(pc)) mask|=1<<i;
+    }
+    return mask;
+}
+static void TickProtect(const TickObjs& t,bool enabled=true,int scripted=-1) {
+    static StoryObject owned[16];
     static DWORD retry;
     if(g_spGod.off<=0 || !g_spGod.mask) {
         if(!enabled || (retry && GetTickCount()-retry<3000)) return;
@@ -132,35 +162,36 @@ static void TickProtect(const TickObjs& t,bool enabled=true) {
         if(!MirrorPropFind("Controller","_bGodMode",g_spGod) || !g_spGod.mask || g_spGod.off<=0) return;
     }
     for(auto& slot:owned) {
-        BYTE* pc=slot.pc;
+        BYTE* pc=slot.object;
         if(!pc) continue;
-        if(!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || *(unsigned*)(pc+4)!=slot.name ||
-           (*(unsigned*)(pc+0x14)&0x1fff)!=slot.cls) slot={};
+        if(!IsObjFast(pc) || !slot.matches(pc)) {slot={};continue;}
+        if(!InList(pc,t.pc,t.npc)) {
+            if(Rd(pc+g_spGod.off,4)) *(unsigned*)(pc+g_spGod.off)&=~g_spGod.mask;
+            slot={};
+        }
     }
     const bool allow=enabled && !g_allDown && t.ngame && t.npc>=2;
-    bool scripted=false;
-    if(allow) for(int i=0;i<t.npc;i++) {
-        BYTE* pc=t.pc[i];
-        if(IsObjFast(pc) && PawnOf(pc) && SceneScripted(pc)) { scripted=true; break; }
-    }
+    if(allow && scripted<0) scripted=SceneMask(t);
+    bool shieldGuests=allow && storyActivity.scriptedShield(GetTickCount());
     for(int i=0;i<t.npc;i++) {
         BYTE* pc=t.pc[i];
-        if(!IsObjFast(pc) || !Rd(pc+g_spGod.off,4)) continue;
-        Protected *slot=nullptr,*empty=nullptr;
+        if(!IsObjFast(pc)) continue;
+        StoryObject *slot=nullptr,*empty=nullptr;
         for(auto& entry:owned) {
-            if(entry.pc==pc) slot=&entry;
-            if(!entry.pc) empty=&entry;
+            if(entry.object==pc) {slot=&entry;break;}
+            if(!entry.object) empty=&entry;
         }
         BYTE* p=allow?PawnOf(pc):nullptr;
         bool downed=p && PawnDowned(p);
-        bool shield=p && scripted && !SceneScripted(pc);
-        bool guest=p && !IsLocalPC(pc) && storyActivity.scriptedShield(GetTickCount());
+        bool shield=p && scripted && !(scripted&(1<<i));
+        bool guest=p && shieldGuests && !IsLocalPC(pc);
+        if((!slot && !downed && !shield && !guest) || !Rd(pc+g_spGod.off,4)) continue;
         unsigned* w=(unsigned*)(pc+g_spGod.off);
         if(downed || shield || guest) {
             if(*w & g_spGod.mask) continue; // includes a bit set by the game
             if(!slot) {
                 if(!empty) continue;
-                *empty={pc,*(unsigned*)(pc+4),*(unsigned*)(pc+0x14)&0x1fff};
+                *empty=StoryObject::capture(pc);
             }
             *w|=g_spGod.mask;
             Log("protect: controller=%d enabled downed=%d scene=%d guest=%d",i,downed,shield,guest);
@@ -208,7 +239,8 @@ static unsigned ReadActions(BYTE* p) {
 static void TutorialActions(const TickObjs& t,int epoch,int value) {
     struct Pending {DWORD since; bool active,want;};
     static Pending pending[kNAbility];
-    static BYTE *last=nullptr,*controller=nullptr;
+    static StoryObject last,controller;
+    static LONG connection;
     static int load;
     BYTE* pc=nullptr;
     for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
@@ -216,12 +248,13 @@ static void TutorialActions(const TickObjs& t,int epoch,int value) {
         pc=t.pc[i];
     }
     BYTE* p=pc?PawnOf(pc):nullptr;
-    if(t.ngame || epoch<=0 || value<0 || value>255 || !IsObjFast(p) ||
+    if(t.ngame || StoryLoadBlocked() || epoch<=0 || value<0 || value>255 || !IsObjFast(p) ||
        SceneScripted(pc) || PawnDowned(p) || !AbilityProps()) {
-        last=nullptr; return;
+        last={}; return;
     }
-    if(last!=p || controller!=pc || load!=epoch) {
-        last=p; controller=pc; load=epoch; memset(pending,0,sizeof(pending));
+    if(!last.matches(p) || !controller.matches(pc) || load!=epoch || connection!=g_syncGeneration) {
+        last=StoryObject::capture(p);controller=StoryObject::capture(pc);
+        load=epoch;connection=g_syncGeneration;memset(pending,0,sizeof(pending));
     }
     // A flicker of jump/melee, or even a different tutorial flag, must not
     // cancel an already stable request to restore shooting or transformation.
@@ -241,43 +274,52 @@ static void TutorialActions(const TickObjs& t,int epoch,int value) {
     }
     if(fixed) Log("activity: tutorial permissions fixed mask=%u actions=%d load=%d",fixed,value,epoch);
 }
-static void TickAbilities(const TickObjs& t,bool enabled=true) {
+static void TickAbilities(const TickObjs& t,bool enabled=true,int scripted=-1) {
     g_storyActions=-1;
-    struct Guest {BYTE* pc; BYTE* pawn; unsigned applied;};
+    struct Guest {StoryObject pc,pawn;unsigned applied;};
     static Guest known[16];
-    static BYTE* world;
-    static BYTE* lastHost;
+    static StoryObject world,lastHost,lastController;
     static int load;
-    if (!enabled || !t.ngame || t.npc<2 || world!=t.game[0] || load!=g_readyEpoch) {
-        memset(known,0,sizeof(known)); lastHost=nullptr;
-        world=t.ngame?t.game[0]:nullptr; load=g_readyEpoch;
-        if(!enabled || !t.ngame || t.npc<2) return;
+    static LONG connection;
+    BYTE* active=enabled && t.npc>=2 ? StoryGame(t,world) : nullptr;
+    if(!active) {world={};return;}
+    if(!world.matches(active) || load!=g_readyEpoch || connection!=g_syncGeneration) {
+        world=StoryObject::capture(active);lastHost={};
+        load=g_readyEpoch;connection=g_syncGeneration;
     }
-    for(auto& g:known) if(g.pc && !InList(g.pc,t.pc,t.npc)) g={};
     if(!AbilityProps()) return;
-    BYTE* host=nullptr;
+    BYTE* host=nullptr;int hostIndex=-1;
     for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
-        if(host && host!=t.pc[i]) {host=nullptr; break;}
-        host=t.pc[i];
+        if(host) {host=nullptr;break;}
+        host=t.pc[i];hostIndex=i;
     }
+    if(scripted<0) scripted=SceneMask(t);
     BYTE* hp=host?PawnOf(host):nullptr;
     // Cinematics can temporarily replace a pawn's permissions. Do not copy
     // those locks into another player's live input state. A fresh comparison
     // on exit also catches a script that changed only the guest.
-    if(!IsObjFast(hp) || PawnDowned(hp) || SceneScripted(host)) {lastHost=nullptr; return;}
-    if(lastHost!=hp) {lastHost=hp;memset(known,0,sizeof(known));}
+    if(!IsObjFast(hp) || PawnDowned(hp) || (scripted&(1<<hostIndex))) {
+        lastHost={};return;
+    }
+    if(!lastHost.matches(hp) || !lastController.matches(host)) {
+        lastHost=StoryObject::capture(hp);lastController=StoryObject::capture(host);
+        memset(known,0,sizeof(known));
+    }
+    for(auto& g:known) if(g.pc.object && !InList(g.pc.object,t.pc,t.npc)) g={};
     unsigned cur=ReadActions(hp);
     g_storyActions=(int)cur;
     for(int a=0;a<t.npc;a++) {
         BYTE* pc=t.pc[a];
         if(!IsObjFast(pc) || IsLocalPC(pc)) continue;
         Guest* g=nullptr;
-        for(auto& entry:known) if(entry.pc==pc) g=&entry;
-        if(!g) for(auto& entry:known) if(!entry.pc) {g=&entry;g->pc=pc;break;}
+        for(auto& entry:known) {
+            if(entry.pc.object==pc) {g=&entry;break;}
+            if(!g && !entry.pc.object) g=&entry;
+        }
         if(!g) continue;
         BYTE* gp=PawnOf(pc);
-        if(!IsObjFast(gp) || PawnDowned(gp) || SceneScripted(pc)) { g->pawn=nullptr; continue; }
-        unsigned diff=g->pawn==gp ? (cur^g->applied) : 0xffu;
+        if(!IsObjFast(gp) || PawnDowned(gp) || (scripted&(1<<a))) { *g={};continue; }
+        unsigned diff=g->pc.matches(pc) && g->pawn.matches(gp) ? (cur^g->applied) : 0xffu;
         if(!diff) continue;
         int set=0;
         for(int i=0;i<kNAbility;i++) if(diff&(1u<<i)) {
@@ -290,77 +332,90 @@ static void TickAbilities(const TickObjs& t,bool enabled=true) {
             if(g_spForceNet.off>0 && g_spForceNet.mask) *(unsigned*)(gp+g_spForceNet.off)|=g_spForceNet.mask;
             Log("abilities: controller=%d flags=%d load=%d",a,set,load);
         }
-        g->pawn=gp; g->applied=cur;
+        *g={StoryObject::capture(pc),StoryObject::capture(gp),cur};
     }
 }
 
 static void TickScene(const TickObjs& t) {
-    static int lastCine=-1, load=-1;
-    static BYTE *sceneAct=nullptr,*game=nullptr;
-    static DWORD endAt=0;
-    bool local=false;
-    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) local=true;
-    bool active=g_sceneTp && t.ngame && t.npc>=2 && t.nuworld && local && StoryMapNow(t);
-    // The local controller may survive the departure of the last guest.
+    static int lastCine=-1,load=-1;
+    static LONG connection;
+    static StoryObject sceneAct;
+    static DWORD endAt;
+    int locals=0;
+    for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) ++locals;
+    bool enabled=g_sceneTp && t.ngame && t.npc>=2 && t.nuworld && locals==1 &&
+                 !StoryLoadBlocked() && StoryMapNow(t);
+    BYTE* active=enabled?StoryGame(t,sceneWorld):nullptr;
+    int scripted=active?SceneMask(t):0;
     // Release our protection even on the first tick with only one player.
-    TickProtect(t,active);
-    TickAbilities(t,active);
+    TickProtect(t,active!=nullptr,scripted);
+    TickAbilities(t,active!=nullptr,scripted);
     if(!active) {
-        lastCine=-1; sceneAct=nullptr; endAt=0; game=nullptr; g_sceneActPc=nullptr;
+        lastCine=-1;sceneAct={};endAt=0;sceneWorld={};pendingScene={};g_sceneForced=-1;
         return;
     }
     // A sublevel replacing the first UWorld during a cutscene is not a new
-    // mission. Only the authoritative game or load can invalidate this scene.
-    if(game!=t.game[0] || load!=g_readyEpoch) {
-        game=t.game[0]; load=g_readyEpoch; lastCine=-1; sceneAct=nullptr; endAt=0;
-        if(g_sceneActGame!=game || g_sceneActLoad!=load) g_sceneActPc=nullptr;
+    // mission. Only the authoritative game, load or connection invalidates it.
+    if(!sceneWorld.matches(active) || load!=g_readyEpoch || connection!=g_syncGeneration) {
+        sceneWorld=StoryObject::capture(active);load=g_readyEpoch;connection=g_syncGeneration;
+        lastCine=-1;sceneAct={};endAt=0;g_sceneForced=-1;
+        if(!pendingScene.current(t,active,GetTickCount())) pendingScene={};
     }
-    int cine=0;
-    for(int i=0;i<t.npc;i++) {
-        BYTE* pc=t.pc[i];
-        if(IsObjFast(pc) && PawnOf(pc) && SceneScripted(pc)) cine=1;
-    }
-    DWORD now = GetTickCount();
-    if (cine != lastCine) {
-        if (cine && lastCine == 0) {
-            if (g_sceneForced >= 0 && g_sceneForced < t.npc) { sceneAct = t.pc[g_sceneForced]; Log("scene: cutscene started, activator forced to controller %d", g_sceneForced); g_sceneForced = -1; }
-            else if (g_sceneActPc && InList(g_sceneActPc,t.pc,t.npc) && now - g_sceneActAt < 15000) { sceneAct = g_sceneActPc; Log("scene: cutscene started, activator %s (%lu ms before)", g_sceneActWhy, now - g_sceneActAt); }
-            else { sceneAct = nullptr; Log("scene: cutscene started, no player event before it (level script) - nobody will be moved"); }
-            g_sceneActPc=nullptr;
-            endAt = 0;
-        } else if (!cine && lastCine == 1) { endAt = now + 1500; Log("scene: cutscene ended"); }
-        lastCine = cine;
+    int cine=scripted!=0;
+    DWORD now=GetTickCount();
+    if(cine!=lastCine) {
+        if(cine && lastCine==0) {
+            if(g_sceneForced>=0 && g_sceneForced<t.npc && IsObjFast(t.pc[g_sceneForced])) {
+                sceneAct=StoryObject::capture(t.pc[g_sceneForced]);
+                Log("scene: cutscene started, activator forced to controller %d",g_sceneForced);
+            } else if(pendingScene.current(t,active,now)) {
+                sceneAct=pendingScene.player;
+                Log("scene: cutscene started, activator %s (%lu ms before)",g_sceneActWhy,now-pendingScene.at);
+            } else {
+                sceneAct={};Log("scene: cutscene started, no player event before it (level script) - nobody will be moved");
+            }
+            pendingScene={};g_sceneForced=-1;endAt=0;
+        } else if(!cine && lastCine==1) {
+            endAt=now+1500;Log("scene: cutscene ended");
+        }
+        lastCine=cine;
     }
     if(endAt && (LONG)(now-endAt)>=0 && !cine) {
-        if(sceneAct) {
-            // The guest who touched the panel can still be spawning or
-            // streaming the new floor. Retry instead of choosing the host
-            // behind the door as a replacement destination.
-            if(!InList(sceneAct,t.pc,t.npc) || !IsObjFast(sceneAct) || now-endAt>4000) {
+        BYTE* pc=sceneAct.object;
+        if(pc) {
+            // Wait for this activator to finish spawning or streaming the
+            // floor. Never substitute someone else at a reused address.
+            if(!InList(pc,t.pc,t.npc) || !IsObjFast(pc) || !sceneAct.matches(pc) || now-endAt>4000) {
                 Log("scene: activator unavailable after cutscene, gather cancelled");
-                endAt=0; sceneAct=nullptr; return;
+                endAt=0;sceneAct={};return;
             }
-            if(!TpCanAnchor(PawnOf(sceneAct))) return;
-            TpPrefer(sceneAct);
-            SceneGather(t,sceneAct,"after the cutscene");
+            if(!TpCanAnchor(PawnOf(pc))) return;
+            TpPrefer(pc);
+            SceneGather(t,pc,"after the cutscene");
         }
-        endAt=0; sceneAct=nullptr;
+        endAt=0;sceneAct={};
         TpStreamGuard("scene end");
     }
 }
 static void SceneCommand(const TickObjs& t, const char* verb, const char* args) {
+    if(StoryLoadBlocked()) return;
     if (!strcmp(verb, "sceneact")) { g_sceneForced = atoi(args); Log("scene: next activator = controller %d", g_sceneForced); }
     else if (!strcmp(verb, "scenemove")) {   // `scenemove <n> dx dy dz` (tests): move controller n's pawn on the server
         int n = -1; float o[3]; if (sscanf_s(args, "%d %f %f %f", &n, &o[0], &o[1], &o[2]) != 4 || n < 0 || n >= t.npc) { Log("scene: usage scenemove <n> dx dy dz"); return; }
+        if(!IsObjFast(t.pc[n])) return;
         BYTE* p = PawnOf(t.pc[n]); if (!p) { Log("scene: controller %d has no pawn", n); return; }
         float* l = LocOf(p); float d[3] = {l[0] + o[0], l[1] + o[1], l[2] + o[2]};
+        StoryObject identity=StoryObject::capture(p),owner=StoryObject::capture(t.pc[n]);
+        if(!Movement::Valid(d)) return;
         bool ok = TpNativeSetLocation(p, d);
-        if (ok) SceneClientMove(t.pc[n], p);
+        if(!IsObjFast(p) || !identity.matches(p) || !IsObjFast(t.pc[n]) || !owner.matches(t.pc[n])) return;
         Log("scene: scenemove %d -> (%.0f,%.0f,%.0f) ret=%d now (%.0f,%.0f,%.0f)", n, d[0], d[1], d[2], (int)ok, LocOf(p)[0], LocOf(p)[1], LocOf(p)[2]);
+        if(ok) SceneClientMove(t.pc[n],p);
     }
     else if (!strcmp(verb, "scenegather")) {
         int n = args && args[0] ? atoi(args) : -1;
-        BYTE* pc = (n >= 0 && n < t.npc) ? t.pc[n] : g_sceneActPc;
+        BYTE* pc=(n>=0 && n<t.npc) ? t.pc[n] :
+            (pendingScene.current(t,StoryGame(t,sceneWorld),GetTickCount()) ? pendingScene.player.object : nullptr);
         SceneGather(t, pc, "scenegather");
     }
 }
@@ -485,11 +540,27 @@ static void MeshNodesCommand() {
 // Head, Legs, CapL/R ...) HiddenGame=1 while the guest's own pawn shows them - only the arms and the gun draw. For every
 // player pawn that is not ours: each *_CHARSKEL_<part> mesh takes the visibility of our own pawn's mesh with the same
 // <part> (weapons and other meshes stay as they are). Tries PrimitiveComponent.SetHidden, else the bit + reattach flag.
+// Scene rendering asks for these classes repeatedly. Validate against
+// the game-thread registry before reusing a result across streaming.
+static unsigned SceneMeshClass(bool skeletal) {
+    struct Entry {StoryObject owner;unsigned id;DWORD retry;};
+    static Entry components[2];
+    Entry& cache=components[skeletal?0:1];
+    if(cache.id && RegisteredClassCurrent(cache.id) && cache.owner.matches(g_classObjById[cache.id]))
+        return cache.id;
+    DWORD now=GetTickCount();
+    if(!cache.id && cache.retry && (LONG)(now-cache.retry)<0) return 0;
+    unsigned id=ClassIdByName(skeletal?"SkeletalMeshComponent":"StaticMeshComponent");
+    if(!RegisteredClassCurrent(id)) {cache={{},0,now+1000};return 0;}
+    cache={StoryObject::capture(g_classObjById[id]),id,0};
+    return id;
+}
+
 static int PartShowPass(const TickObjs& t, bool verbose) {
     static MirrorProp owner = { 0x3c, 0, true }, skm = {}, hid = {}, reat = {};
     MirrorPropFind("SkeletalMeshComponent", "SkeletalMesh", skm); MirrorPropFind("PrimitiveComponent", "HiddenGame", hid);
     MirrorPropFind("ActorComponent", "bNeedsReattach", reat);
-    unsigned cid = ClassIdByName("SkeletalMeshComponent"); if (!cid || skm.off <= 0 || hid.off <= 0 || !hid.mask) return 0;
+    unsigned cid = SceneMeshClass(true); if (!cid || skm.off <= 0 || hid.off <= 0 || !hid.mask) return 0;
     BYTE* own = nullptr; for (int i = 0; i < t.npc; i++) if (IsLocalPC(t.pc[i])) own = PawnOf(t.pc[i]);
     if (!own) return 0;
     struct Part { BYTE* comp; BYTE* pawn; char part[32]; int hidden; };
@@ -533,59 +604,85 @@ static void PartShowCommand(const TickObjs& t) { int n = PartShowPass(t, true); 
 // B5 leftovers (2026-10-25): in a scene the host's own pawn takes part (matinee-animated, lit - e.g. Bumblebee in the
 // chapter 1 intro), but its copy on a guest is not driven by the guest's matinee (that binds the guest's own player)
 // and its light environment drops out of the lights' lists: a dark, stretched robot (black chest polygons) in the
-// middle of the guest's scene; the guest's own pawn shows the same. While the local player is in a scene on a guest, all player pawns are hidden
-// (HiddenGame + reattach on every mesh), and shown again afterwards; partshow waits meanwhile. Ini cinehide (default 1).
-static bool g_cineHideOn = false;
-static void TickCineHide(const TickObjs& t, bool restore=false) {
-    static DWORD next = 0; DWORD now = GetTickCount();
-    if (restore && !g_cineHideOn) return;
-    if (!restore && ((!g_cineHide && !g_cineHideOn) || (next && (LONG)(now-next)<0))) return;
+// middle of the guest's scene. Hide only a remote player's possessed pawn.
+// Never hide the local pawn, current view target or an unpossessed stand-in.
+static bool g_cineHideOn=false;
+static void TickCineHide(const TickObjs& t,bool restore=false) {
+    static DWORD next;
+    DWORD now=GetTickCount();
+    if(restore && !g_cineHideOn) return;
+    if(!restore && ((!g_cineHide && !g_cineHideOn) || (next && (LONG)(now-next)<0))) return;
     next=now+250;
-    static MirrorProp hid = {}, reat = {};
-    MirrorPropFind("PrimitiveComponent", "HiddenGame", hid); MirrorPropFind("ActorComponent", "bNeedsReattach", reat);
-    if (hid.off <= 0 || !hid.mask) return;
-    struct HiddenPart { BYTE* mesh; BYTE* owner; unsigned name,cls; };
-    static HiddenPart hidden[256]; static int nh=0;
-    BYTE* lpc = nullptr; for (int i = 0; i < t.npc; i++) if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) lpc = t.pc[i];
-    bool guest = t.ngame == 0;   // the host's own pawn is the real scene actor; only guests hide copies
-    bool cine = !restore && g_cineHide && guest && lpc && StoryMapNow(t) && (*(unsigned*)(lpc + 0x360) & 0x20000);
-    if (cine) {
-        unsigned c1 = ClassIdByName("SkeletalMeshComponent"), c2 = ClassIdByName("StaticMeshComponent");
-        TArr* go = GObj(); int added = 0;
-        for (int i = 0; i < go->Num && nh < 256; i++) {
-            BYTE* o = (BYTE*)go->Data[i]; if (!o) continue; unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
-            if (!cid || (cid!=c1 && cid!=c2)) continue;
-            BYTE* ow = *(BYTE**)(o + 0x3c); if (!IsObjFast(ow)) continue;   // own pawn too: the guest's matinee does not pose it right either (black chest)
-            if (KindOf(ow)!=K_PAWN || ow==PawnOf(lpc) || ow==*(BYTE**)(lpc+0x378)) continue;
-            bool other=false;
-            for(int j=0;j<t.npc;++j) if(IsObjFast(t.pc[j]) && !IsLocalPC(t.pc[j]) && PawnOf(t.pc[j])==ow) other=true;
-            if(!other) continue; // never hide unpossessed cinematic stand-ins
-            unsigned* w = (unsigned*)(o + hid.off); if (*w & hid.mask) continue;
-            *w |= hid.mask; if (reat.off > 0 && reat.mask) *(unsigned*)(o + reat.off) |= reat.mask;
-            hidden[nh++] = {o,ow,*(unsigned*)(o+4),cid}; added++;
+    struct HiddenPart {StoryObject mesh,owner;};
+    static HiddenPart hidden[256];
+    static int nh;
+    BYTE* players[16];int count=0;
+    if(!restore && g_cineHide && !t.ngame && t.npc>1 && !StoryLoadBlocked()) {
+        BYTE* local=nullptr;
+        for(int i=0;i<t.npc;i++) if(IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i])) {
+            if(local) {local=nullptr;break;}
+            local=t.pc[i];
         }
-        if (added) Log("cinehide: scene - %d mesh(es) of player pawns hidden on this guest", added);
-        g_cineHideOn = true;
-    } else if (g_cineHideOn) {
-        int shown = 0;
-        for (int i = 0; i < nh; i++) {
-            const HiddenPart& part=hidden[i];
-            BYTE* o=part.mesh;
-            if (!IsObjFast(o) || (*(unsigned*)(o+0x14)&0x1fff)!=part.cls ||
-                *(unsigned*)(o+4)!=part.name || *(BYTE**)(o+0x3c)!=part.owner ||
-                !IsObjFast(part.owner) || KindOf(part.owner)!=K_PAWN) continue;
-            *(unsigned*)(o + hid.off) &= ~hid.mask; if (reat.off > 0 && reat.mask) *(unsigned*)(o + reat.off) |= reat.mask; shown++;
+        if(local && (*(unsigned*)(local+0x360)&0x20000) && StoryMapNow(t)) {
+            BYTE* own=PawnOf(local);
+            BYTE* view=*(BYTE**)(local+0x378);
+            for(int i=0;i<t.npc && count<16;i++) {
+                BYTE* pc=t.pc[i];
+                if(!IsObjFast(pc) || pc==local) continue;
+                BYTE* p=PawnOf(pc);
+                if(p && p!=own && p!=view && KindOf(p)==K_PAWN) players[count++]=p;
+            }
         }
-        Log("cinehide: scene over - %d mesh(es) shown again", shown);
-        nh = 0; g_cineHideOn = false;
     }
+    if(!count && !nh) {g_cineHideOn=false;return;}
+    static MirrorProp hid={},reat={};
+    MirrorPropFind("PrimitiveComponent","HiddenGame",hid);
+    MirrorPropFind("ActorComponent","bNeedsReattach",reat);
+    if(hid.off<=0 || !hid.mask) return;
+    int shown=0;
+    for(int i=0;i<nh;) {
+        const auto& part=hidden[i];
+        BYTE* o=part.mesh.object;
+        BYTE* owner=part.owner.object;
+        if(IsObjFast(o) && part.mesh.matches(o) && *(BYTE**)(o+0x3c)==owner &&
+           IsObjFast(owner) && part.owner.matches(owner) && KindOf(owner)==K_PAWN) {
+            unsigned* w=(unsigned*)(o+hid.off);
+            if(*w & hid.mask) {
+                if(InList(owner,players,count)) {++i;continue;}
+                *w&=~hid.mask;
+                if(reat.off>0 && reat.mask) *(unsigned*)(o+reat.off)|=reat.mask;
+                ++shown;
+            }
+        }
+        hidden[i]=hidden[--nh];
+    }
+    if(shown) Log("cinehide: %d mesh(es) shown again",shown);
+    g_cineHideOn=count>0;
+    if(!count || nh>=256) return;
+    unsigned skeletal=SceneMeshClass(true),fixed=SceneMeshClass(false);
+    if(!skeletal && !fixed) return;
+    TArr* go=GObj();int added=0;
+    for(int i=0;i<go->Num && nh<256;++i) {
+        BYTE* o=(BYTE*)go->Data[i];if(!o) continue;
+        unsigned cid=*(unsigned*)(o+0x14)&0x1fff;
+        if(!cid || (cid!=skeletal && cid!=fixed)) continue;
+        BYTE* owner=*(BYTE**)(o+0x3c);
+        if(!InList(owner,players,count) || !IsObjFast(o)) continue;
+        unsigned* w=(unsigned*)(o+hid.off);
+        if(*w & hid.mask) continue;
+        *w|=hid.mask;
+        if(reat.off>0 && reat.mask) *(unsigned*)(o+reat.off)|=reat.mask;
+        hidden[nh++]={StoryObject::capture(o),StoryObject::capture(owner)};
+        ++added;
+    }
+    if(added) Log("cinehide: scene - %d mesh(es) of player pawns hidden on this guest",added);
 }
 
 static void TickPartShow(const TickObjs& t) {
     static DWORD next = 0; DWORD now = GetTickCount();
     if ((next && (LONG)(now-next)<0) || !g_partShow) return;
     next=now+2000;
-    if (g_cineHideOn || TpAnyCinematic()) return;
+    if (g_cineHideOn || StoryLoadBlocked() || TpAnyCinematic()) return;
     if (!StoryMapNow(t)) return;
     int n = PartShowPass(t, false);
     static volatile LONG logged = 0; if (n && InterlockedIncrement(&logged) <= 20) Log("partshow: %d hidden body part(s) of other players shown", n);
@@ -633,7 +730,7 @@ static void MeshInfoCommand(const char* want) {
 static int LightFixPass(bool verbose) {
     static MirrorProp par = {}, reat = {};
     MirrorPropFind("SkeletalMeshComponent", "ParentAnimComponent", par); MirrorPropFind("ActorComponent", "bNeedsReattach", reat);
-    unsigned cid = ClassIdByName("SkeletalMeshComponent"); if (!cid || par.off <= 0) return 0;
+    unsigned cid = SceneMeshClass(true); if (!cid || par.off <= 0) return 0;
     auto isLE = [](BYTE* q) { if (!IsObjFast(q)) return false; char qc[64] = ""; ClassNameOf(q, qc, sizeof(qc)); return strstr(qc, "LightEnvironmentComponent") != nullptr; };
     TArr* go = GObj(); int n = 0;
     for (int i = 0; i < go->Num; i++) {
@@ -649,7 +746,7 @@ static int LightFixPass(bool verbose) {
     // 2026-10-25: parts attached to sockets (static meshes like Ratchet's wheels) have no ParentAnimComponent; on a guest
     // they pointed at a light environment without an owner (unlit -> black). Any mesh of a scene robot / pawn whose light
     // environment is not owned by its actor gets the actor's master mesh light environment.
-    unsigned sid = ClassIdByName("StaticMeshComponent");
+    unsigned sid = SceneMeshClass(false);
     std::unordered_map<BYTE*, BYTE*> masterLE;   // actor -> light environment of its master skeletal mesh
     for (int i = 0; i < go->Num; i++) {
         BYTE* o = (BYTE*)go->Data[i]; if (!o || (*(unsigned*)(o + 0x14) & 0x1fff) != cid) continue;
@@ -674,7 +771,7 @@ static int LightFixPass(bool verbose) {
 static void TickLightFix(const TickObjs& t) {
     static DWORD next = 0; DWORD now = GetTickCount();
     if ((next && (LONG)(now - next)<0) || !g_lightFix || TpAnyCinematic()) return; next=now+2000;
-    if (!StoryMapNow(t)) return;
+    if (StoryLoadBlocked() || !StoryMapNow(t)) return;
     static volatile LONG logged = 0; bool verbose = logged < 3;
     int n = LightFixPass(verbose);
     if (n && InterlockedIncrement(&logged) <= 30) Log("lightfix: %d part mesh(es) given their master's light environment", n);

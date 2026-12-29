@@ -5,10 +5,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+import warnings
 import zipfile
 
 from support import VERSION
-from pair_logs import compare, main, parse
+from pair_logs import compare, main, parse, read_export
 
 
 BUILD = VERSION
@@ -113,6 +114,69 @@ class PairLogs(unittest.TestCase):
         self.assertEqual(row["host_logged"], 1)
         self.assertIn("unterminated_final_line", host.warnings)
 
+    def test_partial_or_malformed_run_evidence_does_not_confirm_a_pair(self):
+        run = "b" * 32
+        line = f"2026-12-29T11:00:00Z run={run} player=0 part=0\n".encode()
+        left = export(f"waitguest: {MAP} load=20 waiting\n" + snapshot("host", 9), None)
+        left["team.log"] = line
+        host = parse(left, "host")
+        for data, metadata in [(line.rstrip(), b""), (f"notes run={run}\n".encode(), b""),
+                               (line + b"bad run=abc\n", b""), (line.rstrip() + b" run=bad\n", b""),
+                               (line, b"Game events: 99 / elapsed ms: 8\n"),
+                               (line, b"Game events: 1 / elapsed ms:\n"),
+                               (line, b"Team samples: incomplete\n"), (line, b"Game variant: 1.0.9\n")]:
+            right = export(f"sync: guest load confirmed epoch=20 map={MAP}\n" +
+                           snapshot("guest_accepted", 9), None)
+            right.update({"team.log": data, "session.txt": metadata})
+            report = compare(host, parse(right, "guest"), 1)
+            self.assertNotEqual(report["epochs"][0]["status"], "confirmed_key")
+            self.assertTrue(report["warnings"]["guest"] or report["warnings"]["pair"])
+            self.assertNotIn(run, json.dumps(report))
+
+    def test_collector_count_detects_missing_whole_records(self):
+        game = b"partyui: build 1.1.1\nactivity: fuse_op seq=2\n"
+        markers = (b"limit reached\nincomplete final line\n" * 100)
+        metadata = b"Game events: 2 / elapsed ms: 4\nNetwork log: incomplete\n"
+        files = {"game.log": game + markers, "session.txt": metadata}
+        trace = parse(files, "host")
+        self.assertIn("network_log_incomplete", trace.warnings)
+        self.assertEqual(trace.warnings.count("collector_limit_reached"), 1)
+        self.assertEqual(trace.warnings.count("unterminated_final_line"), 1)
+        self.assertNotIn("event_count_mismatch", trace.warnings)
+        files["game.log"] = game.splitlines(keepends=True)[0]
+        self.assertIn("event_count_mismatch", parse(files, "host").warnings)
+
+    def test_duplicate_fields_and_bounded_event_history(self):
+        count = 501
+        events = "".join(f"activity: fuse_op mode=host epoch=20 seq={j+1} watch={j+1}\n"
+                         for j in range(count))
+        invalid = snapshot("host", 9).replace("markers=2", "markers=2 markers=4")
+        host = parse(export(events + invalid), "host")
+        guest = parse(export(snapshot("guest_accepted", 9)), "guest")
+        report = compare(host, guest, 3)
+        self.assertEqual(report["epochs"][0]["equal"], 0)
+        self.assertEqual(report["epochs"][0]["incomplete_or_ambiguous"], 1)
+        self.assertEqual(report["events"]["host"]["counts"]["fuse_op"], count)
+        self.assertEqual(report["epochs"][0]["event_observations"]["host"]["fuse_op"], count)
+        self.assertEqual([x["watch"] for x in report["events"]["host"]["recent_by_type"]["fuse_op"]],
+                         [499, 500, 501])
+        self.assertEqual(len(compare(host, guest, 200)["events"]["host"]["recent_by_type"]["fuse_op"]), 200)
+
+    def test_duplicate_members_and_size_budget(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "host.zip"
+            with warnings.catch_warnings(), zipfile.ZipFile(path, "w") as archive:
+                warnings.simplefilter("ignore", UserWarning)
+                archive.writestr("game.log", b"first")
+                archive.writestr("game.log", b"second")
+            with self.assertRaisesRegex(ValueError, "duplicate_zip_member"):
+                read_export(path)
+            with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr("game.log", b" " * (16 * 1024 * 1024))
+                archive.writestr("team.log", b"1")
+            with self.assertRaisesRegex(ValueError, "input_too_large"):
+                read_export(path)
+
     def test_cli_mixed_zip_and_raw_then_corrupt_zip(self):
         with tempfile.TemporaryDirectory() as work:
             host = Path(work) / "host.zip"
@@ -131,6 +195,22 @@ class PairLogs(unittest.TestCase):
             with contextlib.redirect_stdout(output):
                 self.assertEqual(main([str(host), str(guest)]), 2)
             self.assertEqual(json.loads(output.getvalue())["role"], "host")
+
+    def test_bad_compressed_stream_returns_anonymous_cli_error(self):
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "private-filename.zip"
+            for codec in (zipfile.ZIP_LZMA, zipfile.ZIP_DEFLATED):
+                with zipfile.ZipFile(path, "w", compression=codec) as archive:
+                    archive.writestr("game.log", b"activity: fuse_op seq=2\n" * 50)
+                data = bytearray(path.read_bytes())
+                # First data byte after the local header, name and ZIP-LZMA properties.
+                data[30 + len("game.log") + (9 if codec == zipfile.ZIP_LZMA else 0)] ^= 0x77
+                path.write_bytes(data)
+                output = StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main([str(path), str(path)]), 2)
+                self.assertEqual(json.loads(output.getvalue()),
+                                 {"error": "unreadable_or_unsupported_export", "role": "host"})
 
 
 if __name__ == "__main__":

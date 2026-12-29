@@ -12,7 +12,8 @@ using System.Windows.Forms;
 sealed class FoCLogs : Form {
     static readonly Regex gameLine=new Regex(@"^\[\s*(\d+) ms t\d+\] (.+)$",RegexOptions.Compiled);
     static readonly Regex keep=new Regex(@"^(?:partyui|activity|abilities|cinehide|chapter|rally|camview|scene|protect|downed|slow|trace(?:-chg)?|tp\w*|rescue|reconcile|leash|waitguest|ready|kismet|kmirror|texsync|gfxdiag|cinesync|scriptdown|title|stream|spawn|CRASHSTACK|tick|lobby|sync):",RegexOptions.Compiled);
-    static readonly Regex sensitive=new Regex(@"(?i)(?:[a-z]:[\\/]|\\\\|(?:^|[\s?&])(?:name|persona|password|token|access_token|authorization|cookie|secret|email|api[_-]?key)\s*[=:]|https?://|cmdline|steamid|[^\s]+@|(?:\d{1,3}\.){3}\d{1,3})",RegexOptions.Compiled);
+    static readonly Regex sensitive=new Regex(@"(?i)(?:[a-z]:[\\/]|\\\\|(?:^|[^a-z0-9])(?:(?:player[_-]?|user[_-]?)?name|persona|password|token|access[_-]?token|authorization|cookie|secret|email|api[_-]?key|steam[_-]?id)[""']?\s*[=:]|https?://|@|(?:\d{1,3}\.){3}\d{1,3})",RegexOptions.Compiled|RegexOptions.CultureInvariant);
+    static readonly char[] delimiters={'=',':','\\','/','@','.'};
     static readonly Regex buildHeader=new Regex(@"^partyui: build (\d{1,3}\.\d{1,3}\.\d{1,3}(?: Dev)?)(?: Trace| Campaign| Team(?: Restart-Fuse Test \d{1,3})?)?$",RegexOptions.Compiled);
     static readonly Regex ids=new Regex(@"\d{15,}",RegexOptions.Compiled);
     static readonly Regex state=new Regex(@"^(?:waiting for invitation|invitation pending|incompatible lobby|creating lobby|creating the lobby failed|joining lobby|joining the lobby failed|wrong Steam AppID|Steam offline|Steam license unavailable|Steam interface unavailable|unexpected steam_appid.txt|local port busy|host left the lobby|host silent for 20 s|starting)$");
@@ -22,8 +23,7 @@ sealed class FoCLogs : Form {
             if(s.StartsWith(key,StringComparison.Ordinal)) return key.TrimEnd(':');
         return "other";
     }
-    static string Filter(string line){
-        Match m=gameLine.Match(line);
+    static string Filter(Match m){
         if(!m.Success) return null;
         string v=m.Groups[2].Value;
         if(v.StartsWith("EXCEPTION ")){
@@ -34,17 +34,88 @@ sealed class FoCLogs : Form {
         else if(v.StartsWith("lobby: joining")) v="lobby: joining";
         else if(v.StartsWith("sync: objective")) v=v.Split('\'')[0];
         else if(v.StartsWith("autorestart: Enter")) v="autorestart: Enter";
+        else if(v.StartsWith("hudscan: ")){
+            // Report the kind of observation, never dump pointers or object names.
+            if(v=="hudscan: no local controller" || v=="hudscan: myHUD null"){}
+            else if(Regex.IsMatch(v,@"^hudscan: myHUD [a-fA-F0-9]{8,16} ")) v="hudscan: myHUD present";
+            else if(Regex.IsMatch(v,@"^hudscan: \+0x[a-fA-F0-9]+ -> [a-fA-F0-9]{8,16} ")) v="hudscan: movie reference";
+            else return null;
+        }
         else if(v=="guard: LookInversionTutorial remote controller has no dialog owner, completing action") {}
         else if(!keep.IsMatch(v)) return null;
-        if(sensitive.IsMatch(v) || (v.StartsWith("partyui: build") && !buildHeader.IsMatch(v))) return null;
+        if(v.StartsWith("partyui: build") && !buildHeader.IsMatch(v)) return null;
+        if(v.IndexOf("cmdline",StringComparison.OrdinalIgnoreCase)>=0 ||
+           v.IndexOf("steamid",StringComparison.OrdinalIgnoreCase)>=0 ||
+           (v.IndexOfAny(delimiters,v.IndexOf(':')+1)>=0 && sensitive.IsMatch(v))) return null;
         return m.Groups[1].Value+"ms "+ids.Replace(v,"[id]");
     }
+    // The pair analyzer accepts 16 MiB across game, team and metadata.
+    // Keep the most recent game events, including the end of a crash log.
+    // A snapshot taken during a write must not promote a partial record.
+    const int GameTail=12*1024*1024;
+    sealed class LogWindow {
+        public bool limited,partial;
+        public IEnumerable<string> Lines(Stream f,long begin,long end,int max) {
+            f.Position=begin>0?begin-1:0;
+            bool skip=begin>0 && f.ReadByte()!='\n';
+            byte[] buffer=new byte[32768],row=new byte[max];
+            int used=0;
+            while(f.Position<end) {
+                int n=f.Read(buffer,0,(int)Math.Min(end-f.Position,buffer.Length));
+                if(n==0){partial=true;break;}
+                for(int pos=0;pos<n;) {
+                    int nl=Array.IndexOf(buffer,(byte)'\n',pos,n-pos);
+                    int count=(nl<0?n:nl)-pos;
+                    if(!skip && used+count>max){limited=true;skip=true;}
+                    if(!skip){
+                        Buffer.BlockCopy(buffer,pos,row,used,count);
+                        used+=count;
+                    }
+                    if(nl<0)break;
+                    if(!skip) {
+                        if(used>0 && row[used-1]=='\r')--used;
+                        string value=Encoding.UTF8.GetString(row,0,used);
+                        yield return value.Length>0 && value[0]=='\ufeff'?value.Substring(1):value;
+                    }
+                    used=0;skip=false;pos=nl+1;
+                }
+            }
+            if(used!=0 || skip)partial=true;
+        }
+        public IEnumerable<string> Game(Stream f) {
+            const int header=65536;
+            long end=f.Length,begin=end>GameTail+header?end-GameTail:0;
+            if(begin>0){
+                limited=true;
+                // Retain original build and lobby context outside the tail.
+                // The two ranges must not overlap and double-count rows.
+                bool lobby=false;
+                foreach(string line in new LogWindow().Lines(f,0,header,12288)){
+                    Match m=gameLine.Match(line);
+                    if(!m.Success)continue;
+                    string message=m.Groups[2].Value;
+                    if(buildHeader.IsMatch(message))yield return line;
+                    else if(!lobby && (message.StartsWith("lobby: created")||message.StartsWith("lobby: joining"))){
+                        lobby=true;yield return line;
+                    }
+                }
+            }
+            foreach(string line in Lines(f,begin,end,12288))yield return line;
+        }
+    }
+    static Stream OpenLog(string path){
+        if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0 ||
+           (File.GetAttributes(Path.GetDirectoryName(Path.GetFullPath(path)))&FileAttributes.ReparsePoint)!=0)
+            throw new IOException(T("Ссылка вместо журнала.","Expected a regular log file."));
+        return new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete);
+    }
     static StreamReader Reader(string path){
-        return new StreamReader(new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete),Encoding.UTF8);
+        return new StreamReader(OpenLog(path),Encoding.UTF8);
     }
     static string Snapshot(string path){
         var b=new StringBuilder(); int members=0;
         using(var r=Reader(path)){
+            if(r.BaseStream.Length>65536)return "";
             for(int i=0;i<80;i++){
                 string l=r.ReadLine(); if(l==null)break;
                 if(l.StartsWith("member=")) members++;
@@ -62,7 +133,7 @@ sealed class FoCLogs : Form {
     static string RelayVersion(string relay) {
         string path=Path.Combine(relay,"manifest.txt");
         if(File.Exists(path)) {
-            using(var file=new StreamReader(path)) {
+            using(var file=Reader(path)) {
                 if(file.BaseStream.Length>2048)return "unknown";
                 Match version=Regex.Match(file.ReadLine()??"", @"^FoC Co-op (\d{1,4}\.\d{1,4}\.\d{1,4})$");
                 return version.Success ? version.Groups[1].Value : "unknown";
@@ -105,13 +176,17 @@ sealed class FoCLogs : Form {
             else if(markers.IsMatch(line))pending++;
         }
         public void Row(int slot,string row){
+            // Directory order is arbitrary. A late-read old part cannot
+            // replace a more recent UTC sample in the summary.
+            if(seen[slot]!=null && String.CompareOrdinal(row,0,seen[slot],0,20)<0)return;
             Match m=progress.Match(row);
             seen[slot]=row.Substring(0,20)+"  "+(m.Success?
                 String.Format(T("загрузка/снимок {0}/{1}  старт {2}  цель {3}  маркеры {4}  действия {5}  флаги {6}","load/snapshot {0}/{1}  release {2}  objective {3}  markers {4}  actions {5}  flags {6}"),
                      m.Groups[1],m.Groups[2],m.Groups[3],m.Groups[4],m.Groups[5],m.Groups[6],m.Groups[7]):T("без снимка игры","no game snapshot"));
         }
-        public void Write(StreamWriter w,string build,int rows){
+        public void Write(StreamWriter w,string build,int rows,bool incomplete){
             w.WriteLine("FoC Co-op  •  "+(build??T("версия неизвестна","unknown version")));
+            if(incomplete)w.WriteLine(T("Запись неполная. Часть событий не вошла в архив.","Incomplete recording. Some events were omitted."));
             w.WriteLine(T("В журнале учтены события текущей записи. Ноль может означать, что запись была выключена.","Counts cover this recording only. A zero can also mean that recording was disabled."));
             w.WriteLine(T("Хост сформировал {0} снимков. Сеть приняла к отправке хотя бы одному игроку {1}. Последняя загрузка/снимок {2}.","The host prepared {0} snapshots and queued {1} for at least one player. Last load/snapshot {2}."),host,sent,lastHost);
             w.WriteLine(T("Локальный гость принял {0}, ожидал старта {1}. Последняя загрузка/снимок {2}.","The local guest accepted {0} snapshots and waited for release on {1}. Last load/snapshot {2}."),got,held,lastGuest);
@@ -132,7 +207,7 @@ sealed class FoCLogs : Form {
     }
     static readonly Regex teamName=new Regex(@"^FoC-([0-9]{8}-[0-9]{6}-[0-9]{1,10})-(local0|slot[1-4])-([0-9]{1,5})\.log$");
     static readonly Regex teamRow=new Regex(@"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z) session=([0-9]{8}-[0-9]{6}-[0-9]{1,10})(?: run=[0-9a-f]{32})? player=([0-4]) part=([0-9]{1,5}) tx=[0-9]{1,10} rx=[0-9]{1,10} steamDrops=[0-9]{1,10} localDrops=[0-9]{1,10} chapter=([0-9]|1[0-3]) mission=[0-9]{1,9} loaded=[01](?: epoch=[0-9]{1,10} seq=[0-9]{1,10} release=[01] obj=-?[0-9]{1,3} markers=-?[0-9]{1,2} actions=-?[0-9]{1,3} flags=[0-7])?$");
-    static int TeamRows(string relay,DateTime since,DateTime last,StreamWriter w,Report report){
+    static int TeamRows(string relay,DateTime since,DateTime last,StreamWriter w,Report report,LogWindow window){
         if(!Directory.Exists(relay)||since.Year<2001||last<since)return 0;
         int count=0,files=0;long budget=2097152;
         try{
@@ -141,13 +216,12 @@ sealed class FoCLogs : Form {
             foreach(string path in Directory.EnumerateFiles(relay,"FoC-*.log")){
                 Match name=teamName.Match(Path.GetFileName(path));if(!name.Success)continue;
                 var file=new FileInfo(path);
-                if(!file.Exists||(file.Attributes&FileAttributes.ReparsePoint)!=0||file.LastWriteTimeUtc<min||file.Length>2097152)continue;
-                if(++files>128)break;
-                using(var r=Reader(path)){
-                    string row;
-                    while((row=r.ReadLine())!=null){
-                        if((budget-=row.Length+1)<0)return count;
-                        if(row.Length>480)continue;
+                if(!file.Exists||(file.Attributes&FileAttributes.ReparsePoint)!=0||file.LastWriteTimeUtc<min)continue;
+                if(file.Length>2097152){window.limited=true;continue;}
+                if(++files>128){window.limited=true;break;}
+                using(var r=OpenLog(path)){
+                    foreach(string row in window.Lines(r,0,r.Length,481)){
+                        if((budget-=row.Length+2)<0){window.limited=true;return count;}
                         Match m=teamRow.Match(row);
                         if(!m.Success||m.Groups[2].Value!=name.Groups[1].Value||m.Groups[4].Value!=name.Groups[3].Value||
                            !name.Groups[2].Value.EndsWith(m.Groups[3].Value,StringComparison.Ordinal))continue;
@@ -160,30 +234,35 @@ sealed class FoCLogs : Form {
                     }
                 }
             }
-        }catch(IOException){}catch(UnauthorizedAccessException){}
+        }catch(IOException){window.partial=true;}catch(UnauthorizedAccessException){window.partial=true;}
         return count;
     }
     static string Pack(string bin,string dest,string samples,DateTime start,string end){
         string game=Path.Combine(bin,"foc_coop.log"), relay=RelayPath(bin);
         string result=Path.Combine(dest,"FoC-Logs-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+"-"+Guid.NewGuid().ToString("N").Substring(0,6)+".zip");
         string gameBuild=null,variant=null; Report report=new Report();
+        var gameWindow=new LogWindow();var teamWindow=new LogWindow();var networkWindow=new LogWindow();
         int count=0; bool hasRelay=false;long maxMs=0;
         DateTime last=File.GetLastWriteTimeUtc(game);
         if(start==DateTime.MinValue && !File.Exists(game))throw new IOException(T("Журнал foc_coop.log не найден. Проверьте установку мода.","No foc_coop.log found. Check the mod installation."));
+        bool created=false;
         try {
-            using(var f=new FileStream(result+".part",FileMode.CreateNew,FileAccess.Write))
+            var fileOut=new FileStream(result+".part",FileMode.CreateNew,FileAccess.Write);
+            created=true;
+            using(var f=fileOut)
             using(var z=new ZipArchive(f,ZipArchiveMode.Create)){
                 using(var w=Writer(z,"game.log")){
                     if(File.Exists(game) && (start==DateTime.MinValue || last>=start.AddSeconds(-2))){
-                        using(var r=Reader(game)){
-                            string l;
-                            while((l=r.ReadLine())!=null){
-                                if(l.Length>4096) continue;
+                        using(var r=OpenLog(game)){
+                            long remaining=13*1024*1024;
+                            foreach(string l in gameWindow.Game(r)){
+                                if(l.Length>4096){gameWindow.limited=true;continue;}
                                 Match m=gameLine.Match(l); long ms;
                                 if(m.Success && long.TryParse(m.Groups[1].Value,out ms) && ms<864000000) maxMs=Math.Max(maxMs,ms);
-                                string clean=Filter(l); if(clean==null) continue;
+                                string clean=Filter(m); if(clean==null) continue;
+                                if((remaining-=Encoding.UTF8.GetByteCount(clean)+2)<0){gameWindow.limited=true;break;}
                                 if(clean.Contains("lobby: created")||clean.Contains("lobby: joining"))hasRelay=true;
-                                if(++count>500000){w.WriteLine("limit reached");break;}
+                                ++count;
                                 if(clean.Contains("ms partyui: build ")){
                                     Match build=buildHeader.Match(m.Groups[2].Value);
                                     if(build.Success){
@@ -193,6 +272,8 @@ sealed class FoCLogs : Form {
                                 }
                                 report.Add(clean); w.WriteLine(clean);
                             }
+                            if(gameWindow.limited)w.WriteLine("limit reached");
+                            if(gameWindow.partial)w.WriteLine("incomplete final line");
                         }
                     }
                 }
@@ -200,28 +281,36 @@ sealed class FoCLogs : Form {
                 using(var w=Writer(z,"network.log")){
                     w.WriteLine(samples);
                     string file=Path.Combine(relay,"relay.log");
-                    if((hasRelay||samples.Length>0) && File.Exists(file)){
+                    if((hasRelay||samples.Length>0) && since.Year>2000 && last>=since && File.Exists(file)){
                         try{
-                            using(var r=Reader(file)){
-                                bool active=false;string l;
-                                while((l=r.ReadLine())!=null){
+                            using(var r=OpenLog(file)){
+                                bool active=false;
+                                long begin=Math.Max(0,r.Length-4*1024*1024);
+                                networkWindow.limited=begin>0;
+                                foreach(string l in networkWindow.Lines(r,begin,r.Length,4096)){
                                     if(l.StartsWith("==== ")){
                                         DateTime stamp=DateTime.MinValue;
-                                        active=l.Length>=24 && DateTime.TryParseExact(l.Substring(5,19),"yyyy-MM-dd HH:mm:ss",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeLocal,out stamp) && stamp.ToUniversalTime()>=since.AddSeconds(-3);
+                                        active=l.Length>=24 && DateTime.TryParseExact(l.Substring(5,19),"yyyy-MM-dd HH:mm:ss",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.AssumeLocal,out stamp) && stamp.ToUniversalTime()>=since.AddSeconds(-3) && stamp.ToUniversalTime()<=last.AddSeconds(3);
                                         if(active)w.WriteLine("relay UTC "+stamp.ToUniversalTime().ToString("o"));
                                     } else if(active && l.StartsWith("state: ")) w.WriteLine(State(l.Substring(7)));
                                     else if(active && Regex.IsMatch(l,@"^(?:Steam AppID 213120: logged in, subscription verified|CreateLobby failed: \d+|mission: metadata rejected|mission: peer socket error \d+|mission published: \d+\|[A-Za-z0-9_]+ port \d+)$")) w.WriteLine(l);
                                 }
                             }
-                        } catch(IOException){w.WriteLine("relay unavailable");}
+                        } catch(IOException){networkWindow.partial=true;w.WriteLine("relay unavailable");}
+                          catch(UnauthorizedAccessException){networkWindow.partial=true;w.WriteLine("relay unavailable");}
                     }
                 }
                 int rows;
-                using(var w=Writer(z,"team.log"))rows=TeamRows(relay,since,last,w,report);
-                using(var w=Writer(z,"summary.txt"))report.Write(w,variant,rows);
+                using(var w=Writer(z,"team.log"))rows=TeamRows(relay,since,last,w,report,teamWindow);
+                bool teamIncomplete=teamWindow.partial||teamWindow.limited;
+                bool networkIncomplete=networkWindow.limited||networkWindow.partial;
+                using(var w=Writer(z,"summary.txt"))report.Write(w,variant,rows,
+                    teamIncomplete||gameWindow.limited||gameWindow.partial||networkIncomplete);
                 using(var w=Writer(z,"session.txt")){
                     w.WriteLine("FoC Logs 1 / UTC "+DateTime.UtcNow.ToString("o"));
                     w.WriteLine("Capture: "+end);
+                    if(teamIncomplete)w.WriteLine("Team samples: incomplete");
+                    if(networkIncomplete)w.WriteLine("Network log: incomplete");
                     if(since.Year>2000)w.WriteLine("Start UTC (estimated for export): "+since.ToString("o"));
                     w.WriteLine("Game events: "+count+" / elapsed ms: "+maxMs);
                     string relayMarker=RelayVersion(relay);
@@ -235,7 +324,7 @@ sealed class FoCLogs : Form {
             }
             File.Move(result+".part",result);
             return result;
-        }catch{if(File.Exists(result+".part"))File.Delete(result+".part");throw;}
+        }catch{if(created && File.Exists(result+".part"))File.Delete(result+".part");throw;}
     }
     readonly string bin,archiveDirectory;
     string output;
@@ -246,18 +335,40 @@ sealed class FoCLogs : Form {
     Label status=new Label();
     Button save=new Button();
     int misses;
+    bool saving;
     void Finish(string reason){
-        timer.Stop();save.Enabled=false;
-        try{
-            output=Pack(bin,archiveDirectory,samples.ToString(),start,reason);
+        if(saving || output!=null)return;
+        saving=true;timer.Stop();save.Enabled=false;
+        status.Text=T("Сохраняю архив…","Saving archive…");
+        status.ForeColor=Ui.Text;
+        string snapshot=samples.ToString();
+        var culture=System.Globalization.CultureInfo.CurrentUICulture;
+        System.Threading.ThreadPool.QueueUserWorkItem(delegate{
+            string path=null;
+            Exception failure=null;
+            var thread=System.Threading.Thread.CurrentThread;
+            var previous=thread.CurrentUICulture;
+            try{
+                thread.CurrentUICulture=culture;
+                path=Pack(bin,archiveDirectory,snapshot,start,reason);
+            }catch(Exception e){failure=e;}
+            finally{thread.CurrentUICulture=previous;}
+            try{BeginInvoke(new Action(delegate{ExportFinished(path,failure);}));}
+            catch(InvalidOperationException) when(IsDisposed || Disposing || !IsHandleCreated) {}
+        });
+    }
+    void ExportFinished(string path,Exception failure){
+        if(failure!=null){
+            status.Text=T("Не удалось сохранить архив. ","Could not save the archive. ")+failure.Message;
+            status.ForeColor=Ui.Error;
+            if(game==null || misses==0)timer.Start();
+        }else{
+            output=path;
             status.Text=T("Архив на рабочем столе. Откройте summary.txt внутри ZIP.\n","Archive on your desktop. Open summary.txt inside the ZIP.\n")+Path.GetFileName(output);
             save.Text=T("Показать архив","Show archive");
             status.ForeColor=Ui.Success;
-        }catch(Exception e){
-            status.Text=T("Не удалось сохранить архив. ","Could not save the archive. ")+e.Message;
-            status.ForeColor=Ui.Error;
-            if(game==null || misses==0)timer.Start();
-        }finally{save.Enabled=true;}
+        }
+        saving=false;save.Enabled=true;
     }
     void Watch(object sender,EventArgs args){
         try{
@@ -306,6 +417,7 @@ sealed class FoCLogs : Form {
         ResumeLayout(true);
         timer.Interval=1000;timer.Tick+=Watch;timer.Start();
         Shown+=delegate{Watch(null,null);};
+        FormClosing+=delegate(object sender, FormClosingEventArgs e){if(saving)e.Cancel=true;};
         FormClosed+=delegate{timer.Stop();timer.Dispose();if(game!=null)game.Dispose();};
     }
     internal static int Command(string[] args){

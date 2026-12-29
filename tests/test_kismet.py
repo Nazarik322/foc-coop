@@ -43,6 +43,8 @@ static bool IsLocalPC(BYTE*){return true;}
 static BYTE* PawnOf(BYTE*){return data[4];}
 static bool TraceIsSeqOp(BYTE* p){return p!=data[2];}
 static int TraceCount(BYTE* p){return p[0];}
+static unsigned traceVersion;
+static unsigned TraceVersion(BYTE*){return traceVersion;}
 static void MapName(const TickObjs&,char* out,size_t n){strcpy_s(out,n,"L01_TheExodus_BASE_m");}
 static bool ClassNameOf(BYTE* p,char* out,size_t n){
     return strcpy_s(out,n,p==data[2]?"TnInteractFuseBox":p==data[6]?"TnWeaponFuse":
@@ -65,6 +67,40 @@ struct Activity {void note(const char*){}};
 static Activity storyActivity,previewEvents;
 """
 
+CLASS_TEST = r"""
+namespace types {
+static BYTE* g_classObjById[8192];
+static int g_classNameById[8192];
+static const char* typeName;
+static int names;
+static bool registered=true;
+static bool RegisteredClassCurrent(unsigned cid){return registered && g_classObjById[cid]!=nullptr;}
+static bool ClassNameOf(BYTE*,char* label,size_t n){++names;return strcpy_s(label,n,typeName)==0;}
+struct Prop {int off;};
+static Prop g_tpTrigCount;
+static bool MirrorPropFind(const char*,const char*,Prop&){return false;}
+// Insert the production sequence classifier here.
+template<class Check> void run(Check check) {
+    BYTE op[256]={}, cls[2]={};
+    *(unsigned*)(op+0x14)=17;*(int*)(op+0x70)=3;*(int*)(op+0x84)=12;
+    g_classObjById[17]=cls;g_classNameById[17]=12;typeName="SeqAct_SetCurrentObjective";
+    check(TraceIsSeqOp(op) && TraceCount(op)==3,"initial sequence action");
+    for(int i=0;i<20000;++i) TraceIsSeqOp(op);
+    check(names==1,"resolved the same class name for every operation");
+    typeName="TnInteractFuseBox";++g_classNameById[17];
+    check(!TraceIsSeqOp(op) && fuseActorClass[17],"class reused for a fuse box");
+    typeName="SeqEvent_Touch";++g_classNameById[17];
+    check(!TraceIsSeqOp(op) && !fuseActorClass[17],"stale event offset used before reflection arrived");
+    g_tpTrigCount.off=0x84;
+    check(TraceIsSeqOp(op) && TraceCount(op)==12,"late TriggerCount was not observed");
+    registered=false;
+    check(!TraceIsSeqOp(op),"retired class still considered executable");
+    registered=true;typeName="SeqAct_Interp";g_classObjById[17]=cls+1;
+    check(TraceIsSeqOp(op) && TraceCount(op)==3,"class pointer changed but retained event offset");
+}
+}
+"""
+
 CASES = r"""
 int main(){
     TickObjs t={1,1,{data[3]},{data[7]}};
@@ -74,6 +110,7 @@ int main(){
     *(BYTE**)(data[4]+256)=data[5];*(BYTE**)(data[5]+260)=data[6];
     int failures=0;
     auto check=[&](bool ok,const char* why){if(!ok){printf("FAIL: %s\n",why);++failures;}};
+    types::run(check);
     progressStamp={9,91,1,1,clockMs,false};
     TickKismetLog(t);
     check(!has("epoch=10 seq=91") && has("fuse mode=host epoch=10 seq=0"),"previous load stamped on fuse baseline");
@@ -108,6 +145,8 @@ int main(){
     progressStamp={11,12,1,0,clockMs,false};TickKismetLog(t);
     check(!has("epoch=11 seq=12"),"previous connection stamped on new fuse event");
     // Sequence capacity must not prevent counting an actor after the last operation.
+    fired=0;++traceVersion;++data[0][0];clockMs+=250;TickKismetLog(t);
+    check(!fired,"old counter replayed when the sequence class was reloaded");
     std::vector<std::vector<BYTE>> many(12000,std::vector<BYTE>(64));
     std::vector<void*> crowded;
     for(auto& obj:many)crowded.push_back(obj.data());
@@ -120,7 +159,7 @@ int main(){
     check(has("at_limit=1"),"hitting the tracking limit without changing box count was not reported");
     check(has("boxes=1 hidden=0"),"sequence cap hid the remaining fuse actors");
     if(failures)return 1;
-    puts("PASS: Kismet slot reuse, same-label observations, bounded tracking and fresh fuse sequences");
+    puts("PASS: Kismet class and slot reuse, late TriggerCount, bounded tracking and fresh fuse sequences");
 }
 """
 
@@ -129,11 +168,14 @@ def main(root):
     src = root / "src/proxy_dinput8"
     sync = (src / "sync.inc").read_text(encoding="utf-8")
     trace = (src / "trace.inc").read_text(encoding="utf-8")
-    objects = sync[sync.index("struct StoryObject"):sync.index("struct GuestLoadOwner")]
+    gameplay = (src / "gametick.inc").read_text(encoding="utf-8")
+    objects = gameplay[gameplay.index("struct StoryObject"):gameplay.index("// Offsets discovered")]
     stamp = sync[sync.index("struct ProgressStamp"):sync.index("struct ReceivedSnapshot")]
     tracker = trace[trace.index("struct FuseFields"):trace.index("// ---", trace.index("static void TickKismetLog"))]
+    classifier=trace[trace.index("// ---",trace.index("static void KMirrorHostOp")):trace.index("// Host-only sharing")]
+    types=CLASS_TEST.replace("// Insert the production sequence classifier here.",classifier)
     with tempfile.TemporaryDirectory() as work:
-        (Path(work) / "tracker.cpp").write_text(STUB+objects+stamp+tracker+CASES, encoding="utf-8")
+        (Path(work) / "tracker.cpp").write_text(STUB+objects+stamp+tracker+types+CASES, encoding="utf-8")
         subprocess.run(f'call "{vcvars()}" >nul && cl /nologo /utf-8 /O2 /MT /EHsc tracker.cpp',
                        cwd=work, shell=True, check=True, timeout=60)
         subprocess.run([Path(work)/"tracker.exe"], cwd=work, check=True, timeout=10)

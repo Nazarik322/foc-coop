@@ -2,29 +2,35 @@
 
 **English** · [Русский](README.ru.md)　 /　 [Changes](CHANGELOG.md#english) · [Playtest guide](docs/testing.md#english) · [Build from source](docs/development.md#english)
 
-Play the *Transformers: Fall of Cybertron* campaign with up to three friends. Create a private lobby in the campaign menu, choose a chapter and difficulty, and wait for everyone to be ready.
+Play the *Transformers: Fall of Cybertron* campaign solo or with up to three friends. Create a private lobby in the campaign menu, pick a chapter and difficulty, and invite your squad.
+
+**[Download FoCCoop-1.1.1.exe](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.1.1/FoCCoop-1.1.1.exe)**　·　[SHA-256](https://github.com/Nazarik322/foc-coop/releases/download/coop-v1.1.1/FoCCoop-1.1.1.exe.sha256)　·　[Release page](https://github.com/Nazarik322/foc-coop/releases/tag/coop-v1.1.1)
 
 | Version | Players | Game | Status |
 | --- | --- | --- | --- |
-| **1.1.0** | 1–4 | Steam build 12831 on Windows | Two-PC playtest pending |
+| **1.1.1** | 1–4 | Windows · Steam · build 12831 | Pre-release |
 
 > [!IMPORTANT]
-> This branch contains source code. The single Windows manager is `FoCCoop-1.1.0.exe`. No binary release of this version has been published. Offline checks cover the mod and installer. The story fuse after **Restart Checkpoint** and the host crash after **Restart Level** still need a paired run in *The Exodus*.
+> The mod and manager passed offline checks. The host crash after **Restart Level** and the story fuse after **Restart Checkpoint** still need a two-PC run in *The Exodus*. Use a separate save for testing.
 
 ## Get the squad together
 
-1. **Everyone** needs their own copy of the game, Steam running and the same manager file. Close the game, open the manager, select the game folder and click **Install / repair**. Launch from Steam.
-2. **Host** — open **Co-op → Create Lobby**. Select a free slot to invite a friend. Choose an unlocked chapter and difficulty, then click **Confirm**.
-3. **Guests** — accept the invitation, check the selected chapter and click **Ready**. The host can select **Play** when everyone is ready.
+1. **Everyone** needs their own copy of the game on Steam. Download the same manager on each PC, close the game, select its folder and click **Install / repair**. Launch the game from Steam.
+2. **Host** — open **Co-op → Create Lobby**. Invite friends through the free slots. Pick an unlocked chapter and difficulty, then click **Confirm**.
+3. **Guests** — accept the invite, check the selected chapter and click **Ready**. The host can select **Play** when everyone is ready. For a solo run, leave just the host in the lobby.
 
-For solo play, start with one occupied slot. To restore the original menu, close the game and run **Remove mod** in the same manager. If it reports unknown files, keep the originals and backups.
+## Update or remove
+
+Install over an intact, manager-installed 1.0.9 with its manifest and verified menu backups. The manager also recognizes the verified installation of 1.1.0. If the manager reports unrecognized files, keep them and the original backups. The manager includes the Steam library the mod needs.
+
+To restore the stock menus, close the game and click **Remove mod**. If an installation fails, the manager attempts to roll back the changes. Reinstalling an older version requires that version’s installer.
 
 ## Report a problem
 
-Open **Diagnostics** in the manager on each PC. The archive is saved locally. Record the chapter, checkpoint, action, time zone and what each player saw. Share both archives privately. **Dev Stats** is optional and requires consent.
+Open **Diagnostics** on both PCs. Save both ZIPs before relaunching and share them privately. Include the host role, chapter, checkpoint and what each player did and saw. **Dev Stats** is optional and requires consent.
 
-[How to reproduce a restart and compare logs](docs/testing.md#english) · [Offline tests and repository map](docs/development.md#english)
+[Reproduce a restart and compare logs](docs/testing.md#english) · [Tests and repository map](docs/development.md#english)
 
 ---
 
-Unofficial fan project. No affiliation with Hasbro, High Moon Studios or Activision. The repository includes [Dear ImGui](third_party/imgui/LICENSE.txt). The game and the Steam redistributable are separate requirements.
+Unofficial fan project. No affiliation with Hasbro, High Moon Studios or Activision. Includes [Dear ImGui](third_party/imgui/LICENSE.txt). You need your own copy of the game.

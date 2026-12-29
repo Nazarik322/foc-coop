@@ -14,8 +14,16 @@ static void ClearDeathTimers(){}
 static DWORD clockMs=10000, g_movieEnd=0;
 #define GetTickCount() clockMs
 static CRITICAL_SECTION g_syncCs;
+static bool tickAtLock;
+static void takeLock(CRITICAL_SECTION* cs) {
+    EnterCriticalSection(cs);
+    if(tickAtLock){++clockMs;tickAtLock=false;}
+}
+#define EnterCriticalSection takeLock
 static int expected=2, launch=2, g_waitGuestSec=60, aborts=0;
 static int StoryLaunchGuestCount(){return launch;}
+static int positionEpoch;
+static void SetPositionLoad(int epoch){positionEpoch=epoch;}
 static void QueueCommand(const char* c){assert(!strcmp(c,"disconnect"));++aborts;}
 static char guestWorldMap[96];
 static char level[96]="L01_Test";
@@ -35,6 +43,10 @@ static const char* GuestMissionMap(){return level;}
 static void ClassNameOf(BYTE*,char* out,size_t n){strcpy_s(out,n,"TnPlayerControllerCampaign");}
 static bool PartyLoaded(int epoch,int required){return viaSteam && epoch>0 && required==2;}
 static bool MoviePlaying(){return movie;}
+static float position[3]={10.f,20.f,30.f};
+static float* LocOf(BYTE*){return position;}
+static void StateName(BYTE*,char* name,size_t n){strcpy_s(name,n,"Idle");}
+namespace Movement {static bool Valid(float* p){return p!=nullptr;}}
 static void Log(const char*,...){}
 struct TArr {void** Data; int Num,Max;};
 static bool StoryMapNow(const TickObjs&){return true;}
@@ -69,6 +81,10 @@ static void report(int who, const char* map=level,int epoch=0){
 }
 static void step(bool paused){
     TickWaitGuest(host);
+    // A guest before release and an aborted host stay blocked even though
+    // neither owns a fresh countdown in the local WorldInfo.
+    assert(StoryLoadBlocked()==(paused || g_lobbyGuest || g_loadFailed));
+    if(paused)assert(!positionEpoch);
     assert((*pauser!=nullptr)==paused);
     assert((g_waitingGuest!=0)==paused);
 }
@@ -218,6 +234,22 @@ int main(){
         assert(!g_loadReady);
         report(1);report(2);step(true);clockMs+=500;step(false);
     }
+    // Closing a socket clears guest positions even if the same world is
+    // still live. The new connection needs its own release to enable them.
+    old=g_readyEpoch;++g_syncGeneration;SetPositionLoad(0);TickWaitGuest(host);
+    if(g_readyEpoch==old || g_releaseEpoch || !g_waitingGuest || positionEpoch) {
+        puts("FAIL: connection replaced in a released world without renewing readiness");++failures;
+    } else {
+        report(1,level,old);report(2,level,old);step(true);
+        assert(!g_loadReady && !positionEpoch);
+        report(1);report(2);
+        for(auto& report:g_ready) if(report.epoch==g_readyEpoch) report.at=clockMs+1;
+        tickAtLock=true;step(true);
+        if(g_loadReady!=2){puts("FAIL: ready arrived between tick start and lock");return 1;}
+        clockMs+=500;step(false);
+        assert(positionEpoch==g_readyEpoch && g_releaseEpoch==g_readyEpoch);
+        puts("PASS: new host socket requires fresh reports and reopens positions on release");
+    }
     localPC=objects[1];clockMs+=250;report(1);
     localPC=objects[1];++objects[1][0x18];
     if(GuestAckReady(host)) {puts("FAIL: changed controller index retained a guest ack");++failures;}
@@ -225,6 +257,25 @@ int main(){
     LoadPause(host,objects[5],true);++objects[4][0x18];LoadPause(host,nullptr,false);
     if(!*pauser) {puts("FAIL: unpaused another world with the same name");++failures;}
     *pauser=nullptr;
+    host.ngame=0;g_lobbyGuest=1;g_guestLoadedEpoch=42;
+    g_guestLoadedAt=clockMs;g_loadedGeneration=g_syncGeneration;
+    g_guestReleaseEpoch=0;assert(StoryLoadBlocked());
+    g_guestReleaseEpoch=41;assert(StoryLoadBlocked());
+    g_guestReleaseEpoch=42;assert(!StoryLoadBlocked());
+    g_orderedPositions=true;
+    int stationary=0,moving=0;
+    for(int tick=0;tick<160;++tick) {
+        clockMs+=125;
+        g_syncPeers[0].seen=clockMs;packet[0]=0;
+        if(tick>=80)position[0]+=10;
+        SendPos(host);
+        if(packet[0])++(tick<80?stationary:moving);
+    }
+    assert(strstr(packet," 42:120\n"));
+    printf("PASS: position reports in 10 s: stationary=%d moving=%d\n",stationary,moving);
+    if(stationary!=40 || moving!=80){puts("FAIL: redundant stationary position messages or missed movement");++failures;}
+    assert(StoryLoadBlocked());
+    host.ngame=1;g_lobbyGuest=0;
     if(failures) return 1;
     puts("PASS: transient world omission, pointer reuse and epoch-scoped progress reports");
     DeleteCriticalSection(&g_syncCs);
@@ -234,9 +285,11 @@ int main(){
 
 def main(root):
     s=(root/'src/proxy_dinput8/sync.inc').read_text(encoding='utf8')
-    code = '\n'.join(s[s.index(start):s.index(end,s.index(start))] for start,end in [
+    gameplay=(root/'src/proxy_dinput8/gametick.inc').read_text(encoding='utf8')
+    identities=gameplay[gameplay.index('struct StoryObject'):gameplay.index('// Offsets discovered')]
+    code = identities+'\n'.join(s[s.index(start):s.index(end,s.index(start))] for start,end in [
         ('struct GuestReady','static void TexSyncQueue'),
-        ('static BYTE* GuestLoadController','// ---------------------------------------------------------------- Escalation:'),
+        ('static void SendPos','// ---------------------------------------------------------------- Escalation:'),
         ('static volatile LONG g_waitingGuest','// ---------------------------------------------------------------- calling script'),
         ('struct ProgressStamp','struct ReceivedSnapshot')])
     trace=(root/'src/proxy_dinput8/trace.inc').read_text(encoding='utf8')

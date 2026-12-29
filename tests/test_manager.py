@@ -52,6 +52,7 @@ class Driver {
 
 
 MENUS = ("UI_FrontEnd_m.xxx", "UI_Lobby_m.xxx", "UI_Lobby_ESC_m.xxx")
+BASELINE_110 = "6e2a2eaf698546209a1618754812fa370fd6ceab4b727fcfdc759b56847d4654"
 
 
 def digest(path):
@@ -63,8 +64,12 @@ def tree(path):
     return {p.relative_to(path): digest(p) for p in path.rglob("*") if p.is_file()}
 
 
-def test(manager, game_exe, originals, previous=None):
+def test(manager, game_exe, originals, previous=None, baseline_manager=None):
     manager = manager.resolve()
+    if baseline_manager is not None:
+        baseline_manager = baseline_manager.resolve()
+        if digest(baseline_manager) != BASELINE_110:
+            raise ValueError("Provide the original verified 1.1.0 manager")
     with tempfile.TemporaryDirectory() as work:
         tmp = Path(work)
         (tmp / "Click.cs").write_text(DRIVER, encoding="utf-8")
@@ -73,7 +78,7 @@ def test(manager, game_exe, originals, previous=None):
         subprocess.run([compiler, "/nologo", "/platform:x86", "/r:System.Windows.Forms.dll",
                         "/r:System.Drawing.dll", "/out:Click.exe", "Click.cs"], cwd=tmp, check=True)
 
-        def exercise(case, source):
+        def exercise(case, source, baseline=False):
             root = tmp / case / "Mock FoC"
             bin_dir = root / "Binaries"
             menu = root / "TransGame/CookedPC"
@@ -98,8 +103,8 @@ def test(manager, game_exe, originals, previous=None):
             legacy = tree(bin_dir / "foc_relay_109")
             (bin_dir / "steam_api.dll").write_bytes(b"untouched fixture")
 
-            def command(action, success=True):
-                result = subprocess.run([manager, "--"+action, root], cwd=tmp, timeout=100,
+            def command(action, success=True, tool=manager):
+                result = subprocess.run([tool, "--"+action, root], cwd=tmp, timeout=100,
                                         creationflags=subprocess.CREATE_NO_WINDOW)
                 assert result.returncode == (0 if success else 1), (case, action, result.returncode)
 
@@ -112,7 +117,29 @@ def test(manager, game_exe, originals, previous=None):
                 command(action, False)
                 assert tree(root) == before, f"{case}: failed {action} changed files"
 
-            if source:
+            if baseline:
+                # Only launch the control manager after verifying its exact digest.
+                command("install", tool=baseline_manager)
+                (relay / "retained.log").write_bytes(b"private")
+                original_proxy = proxy.read_bytes()
+                old_manifest = relay / "manifest.txt"
+                old_files = tree(root)
+                assert old_manifest.read_text().splitlines()[0] == "FoC Co-op 1.1.0"
+                for path in (proxy, relay/"FoCRelay.exe", relay/"steam_api.dll", old_manifest,
+                             menu/MENUS[0], menu/MENUS[1], menu/(MENUS[0]+".foc-coop.previous")):
+                    saved = path.read_bytes()
+                    path.write_bytes(b"unknown content")
+                    reject("install")
+                    path.write_bytes(saved)
+                (relay / "FoCRelay.exe").unlink()
+                reject("install")
+                command("install", tool=baseline_manager)
+                # Fail at the last replacement after updating the front menu.
+                with old_manifest.open("rb"):
+                    reject("install")
+                assert tree(root) == old_files
+                print("PASS: verified 1.1.0 only, missing or modified files rejected, late upgrade rolled back")
+            elif source:
                 original_proxy = proxy.read_bytes()
                 proxy.write_bytes(b"foreign proxy")
                 reject("install")
@@ -132,8 +159,11 @@ def test(manager, game_exe, originals, previous=None):
             assert proxy.read_bytes() in manager.read_bytes()
             assert (relay / "FoCRelay.exe").read_bytes() in manager.read_bytes()
             assert (relay / "manifest.txt").read_text().splitlines()[0] == "FoC Co-op "+VERSION
-            if source:
+            if source or baseline:
                 assert any(f.read_bytes()==original_proxy for f in bin_dir.glob("FoC-backup-*/*dinput8.dll.bak"))
+            if baseline:
+                assert (relay / "retained.log").read_bytes() == b"private"
+                assert hashes[0] != old_files[Path("TransGame/CookedPC")/MENUS[0]]
             before = tree(root)
             click("install")
             assert tree(root) == before
@@ -141,7 +171,7 @@ def test(manager, game_exe, originals, previous=None):
             command("install")
             assert tree(root) == before
 
-            if not source:
+            if not source and not baseline:
                 # The last locked payload forces rollback after menu and proxy changes.
                 with (relay / "steam_api.dll").open("rb"):
                     reject("remove")
@@ -153,6 +183,11 @@ def test(manager, game_exe, originals, previous=None):
                     path.write_bytes(saved)
                 assert tree(root) == before
                 print("PASS: foreign files rejected, late failure rolled back, missing relay repaired")
+                # Restoration must work from a saved copy even if Steam has
+                # removed one of the unchanged lobby files.
+                (menu / MENUS[1]).unlink()
+                command("install")
+                assert tree(root) == before
 
             (relay / "retained.log").write_bytes(b"private")
             click("remove")
@@ -176,6 +211,9 @@ def test(manager, game_exe, originals, previous=None):
         if previous is not None:
             assert installed == exercise("upgrade from 1.0.9", previous)
             print("PASS: clean install and migration produce identical menus")
+        if baseline_manager is not None:
+            assert installed == exercise("upgrade from 1.1.0", None, True)
+            print("PASS: 1.1.0 upgrade and clean install produce identical menus")
 
 
 if __name__ == "__main__":
@@ -184,4 +222,5 @@ if __name__ == "__main__":
     cli.add_argument("game_exe", type=Path)
     cli.add_argument("originals", type=Path)
     cli.add_argument("--previous", type=Path, help="Local 1.0.9 fixture with Binaries and TransGame")
+    cli.add_argument("--baseline-manager", type=Path, help="Pinned 1.1.0 manager for the isolated upgrade test")
     test(**vars(cli.parse_args()))

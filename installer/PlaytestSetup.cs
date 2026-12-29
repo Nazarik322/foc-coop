@@ -15,6 +15,14 @@ sealed class PlaytestSetup : Form {
     const string TitleText = BuildInfo.Product;
     const string GameHash = "4ffb4d0a0cd9017bf7ddd5e4e8ba6e54b0b81cab76568710662a508e4252d8df";
     const string ApiHash = "fdafb7c65ec7d4182b42bf92cc8671c68e4dc547cc6e613899d2618a47eb65da";
+    // Pinned local 1.1.0 manager. A matching version string alone never
+    // grants permission to replace another build or a user-modified file.
+    const string Manifest110 = "657eb6757687d51ecbfc60f7706d04dc25cf8dbc4db66330a11fda42a8be9f9c";
+    const string Front110 = "880170f37719812fa5215df3c0aeab41fc667e0591a7de22b9fdedc302f375ea";
+    static readonly string[] Payload110 = {
+        "1a6e55a6b109dd07e0c00bf01a551f25846129b8c726f28b133eb01da1f1edeb",
+        "300a1256a812bc57aaf12a7ab4b5269bb59ba64ac8c4fed85380a8ca016231b1", ApiHash
+    };
     static readonly string[] Names = { "dinput8.dll", @"foc_coop\FoCRelay.exe",
         @"foc_coop\steam_api.dll", @"foc_coop\manifest.txt" };
 
@@ -83,15 +91,20 @@ sealed class PlaytestSetup : Form {
     // Only fixed paths are accepted. A local manifest records ownership, not
     // provenance. Never load a previous DLL or execute an archived program.
     sealed class Change {
-        public string path, before, backup, temp;
+        public string path, before, after, source, backup, temp;
         public byte[] next;
         public bool keep, done;
     }
     sealed class Plan {
         readonly List<Change> changes=new List<Change>();
         public void Set(string file,string expected,byte[] next,bool keep) {
-            if (expected==(next==null?null:Hash(next))) return;
-            changes.Add(new Change {path=file,before=expected,next=next,keep=keep});
+            string after=next==null?null:Hash(next);
+            if (expected==after) return;
+            changes.Add(new Change {path=file,before=expected,after=after,next=next,keep=keep});
+        }
+        public void CopyStock(string file,string expected,string source,string hash) {
+            if (expected==hash) return;
+            changes.Add(new Change {path=file,before=expected,after=hash,source=source});
         }
         public string Commit(string bin,string relay) {
             if (changes.Count==0) return null;
@@ -104,20 +117,26 @@ sealed class PlaytestSetup : Form {
                 int n=0;
                 foreach(Change c in changes) {
                     c.backup=Path.Combine(stage,(++n)+"-"+Path.GetFileName(c.path)+".bak");
-                    if (c.next!=null) {
+                    if (c.after!=null) {
                         c.temp=Path.Combine(stage,n+".new");
-                        using (FileStream f=File.Open(c.temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
-                            f.Write(c.next,0,c.next.Length);
+                        using (FileStream f=File.Open(c.temp,FileMode.CreateNew,FileAccess.Write,FileShare.None)) {
+                            if(c.source==null) f.Write(c.next,0,c.next.Length);
+                            else {
+                                NoLink(c.source);
+                                using (var original=File.OpenRead(c.source)) original.CopyTo(f);
+                            }
+                        }
+                        if(c.source!=null) Check(Digest(c.temp)==c.after,T("Оригинал меню изменился.","The original menu changed."));
                     }
                 }
                 foreach(Change c in changes) {
                     Check(Digest(c.path)==c.before,T("Файл изменился во время установки: ","File changed during installation — ")+c.path);
-                    if (c.next==null) File.Move(c.path,c.backup);
+                    if (c.after==null) File.Move(c.path,c.backup);
                     else if (c.before==null) File.Move(c.temp,c.path);
                     else File.Replace(c.temp,c.path,c.backup);
                     c.done=true;
                     Check((c.before==null || Digest(c.backup)==c.before) &&
-                        (c.next==null || Same(c.path,c.next)),T("Ошибка проверки: ","Verification failed for ")+c.path);
+                        Digest(c.path)==c.after,T("Ошибка проверки: ","Verification failed for ")+c.path);
                 }
                 success=true;
             } catch (Exception error) {
@@ -126,9 +145,9 @@ sealed class PlaytestSetup : Form {
                     Change c=changes[i];
                     if(!c.done) continue;
                     try {
-                        if(c.next==null) File.Move(c.backup,c.path);
+                        if(c.after==null) File.Move(c.backup,c.path);
                         else {
-                            Check(Same(c.path,c.next),T("Файл изменён извне.","A file was modified externally."));
+                            Check(Digest(c.path)==c.after,T("Файл изменён извне.","A file was modified externally."));
                             if(c.before==null) File.Move(c.path,c.temp);
                             else File.Replace(c.backup,c.path,c.temp);
                         }
@@ -142,7 +161,7 @@ sealed class PlaytestSetup : Form {
                 // Cleanup must never undo a successful transaction or hide a
                 // rollback error. Only discard verified, reproducible bytes.
                 foreach(Change c in changes) try {
-                    if(c.temp!=null && Exists(c.temp) && Same(c.temp,c.next)) File.Delete(c.temp);
+                    if(c.temp!=null && Digest(c.temp)==c.after) File.Delete(c.temp);
                     if(success && !c.keep && c.before!=null && Digest(c.backup)==c.before) File.Delete(c.backup);
                 } catch(IOException) {} catch(UnauthorizedAccessException) {}
                 try {
@@ -154,7 +173,10 @@ sealed class PlaytestSetup : Form {
         }
     }
 
-    static void Menus(Plan plan,string bin,bool uninstall,bool upgrading) {
+    // Cache only the digest of the front menu generated from verified stock
+    // by this process. Always hash live files, including both lobby menus.
+    static string builtFront;
+    static void Menus(Plan plan,string bin,bool uninstall,bool upgrading109,bool upgrading110) {
         string trans=Path.Combine(Directory.GetParent(bin).FullName,"TransGame"), cooked=Path.Combine(trans,"CookedPC");
         NoLink(trans); NoLink(cooked);
         for(int i=0;i<files.Length;i++) {
@@ -163,24 +185,40 @@ sealed class PlaytestSetup : Form {
             string saved=active+".foc-coop.previous";
             string savedHash=Digest(saved);
             Check(savedHash==null || savedHash==stock[i],T("Изменена резервная копия ","Backup modified for ")+files[i]+T(". Файлы сохранены.",". Files preserved."));
+            if(upgrading110)
+                Check(savedHash==stock[i] && current==(i==0?Front110:stock[i]),
+                    T("Не удалось подтвердить меню и копию 1.1.0. Файлы сохранены.","Could not verify the 1.1.0 menu and backup. Files preserved."));
             string source=current==stock[i] ? active : savedHash==stock[i] ? saved : null;
-            if(source==null && upgrading) {
+            if(source==null && upgrading109) {
                 string prior=active+".foc-dev109.previous";
                 if(Digest(prior)==stock[i]) source=prior;
             }
             Check(source!=null,T("Нет проверенного оригинала ","No verified original for ")+files[i]+T(". Проверьте целостность игры в Steam. Файлы не изменены.",". Verify the game files in Steam. No changes were made."));
-            byte[] clean=File.ReadAllBytes(source);
-            Check(Hash(clean)==stock[i],T("Оригинал меню изменился.","The original menu changed."));
             bool vanilla=current==stock[i];
-            byte[] updated=(!uninstall || !vanilla) ? PartyPatch.Build(clean,i) : null;
-            bool ours=!vanilla && current!=null && current==Hash(updated);
+            if(uninstall) plan.Set(saved,savedHash,null,false);
+            else plan.CopyStock(saved,savedHash,source,stock[i]);
+            // Both native lobby menus stay stock. Stream their backups
+            // directly to staging instead of allocating whole package arrays.
+            if(i!=0) {
+                Check(vanilla || current==null,T("Неизвестное меню ","Unrecognized menu ")+files[i]);
+                plan.CopyStock(active,current,source,stock[i]);
+                continue;
+            }
+            if(uninstall && vanilla) continue;
+            bool ours=current!=null && current==builtFront;
+            byte[] updated=null;
+            if(!ours && !(uninstall && upgrading110)) {
+                updated=PartyPatch.Build(File.ReadAllBytes(source),i);
+                builtFront=Hash(updated);
+                ours=current==builtFront;
+            }
             if(!vanilla && !ours && current!=null) {
-                Check(upgrading && new FileInfo(active).Length<=60000000 &&
-                      PartyPatch.MatchesPrevious(File.ReadAllBytes(active),i),
+                Check(upgrading110 || (upgrading109 && new FileInfo(active).Length<=60000000 &&
+                      PartyPatch.MatchesPrevious(File.ReadAllBytes(active),i)),
                       T("Неизвестное меню ","Unrecognized menu ")+files[i]+T(". Файлы сохранены.",". Files preserved."));
             }
-            plan.Set(saved,savedHash,uninstall ? null : clean,false);
-            plan.Set(active,current,uninstall ? clean : updated,!vanilla && !ours);
+            if(uninstall) plan.CopyStock(active,current,source,stock[i]);
+            else if(!ours) plan.Set(active,current,updated,!vanilla);
         }
     }
 
@@ -222,21 +260,23 @@ sealed class PlaytestSetup : Form {
         var plan=new Plan();
         string[] before=Array.ConvertAll(dest,Digest);
         bool managed=before[3]!=null;
-        bool upgrading=!managed && before[0]!=null;
+        bool upgrading109=!managed && before[0]!=null;
+        bool upgrading110=before[3]==Manifest110 && before[3]!=Hash(data[3]);
         if(managed) {
-            Check(Same(dest[3],data[3]),T("Опись отличается от этой сборки. Файлы сохранены.","Manifest does not match this build. Files preserved."));
+            Check(upgrading110 || before[3]==Hash(data[3]),T("Опись отличается от этой сборки. Файлы сохранены.","Manifest does not match this build. Files preserved."));
             for(int i=0;i<3;i++)
-                Check(before[i]==null || before[i]==Hash(data[i]),T("Изменён файл ","Modified file ")+Names[i]+T(". Перезапись отменена.",". Overwrite cancelled."));
+                Check(upgrading110 ? before[i]==Payload110[i] : before[i]==null || before[i]==Hash(data[i]),
+                    T("Файл изменён или отсутствует — ","Modified or missing file — ")+Names[i]+T(". Перезапись отменена.",". Overwrite cancelled."));
         } else {
             Check(before[1]==null && before[2]==null,T("В foc_coop найдены файлы без описи. Сторонние файлы сохранены.","Files in foc_coop have no manifest. They were left untouched."));
-            if(upgrading) {
+            if(upgrading109) {
                 Check(!uninstall,T("Удалите прежнюю сборку её менеджером или обновите её.","Use the previous manager to remove the mod, or upgrade it."));
                 CheckPrevious(bin,before[0]);
             }
         }
-        Menus(plan,bin,uninstall,upgrading);
+        Menus(plan,bin,uninstall,upgrading109,upgrading110);
         for(int i=0;i<dest.Length;i++)
-            plan.Set(dest[i],before[i],uninstall?null:data[i],before[i]!=null && (!managed || before[i]!=Hash(data[i])));
+            plan.Set(dest[i],before[i],uninstall?null:data[i],!uninstall && (upgrading109 || upgrading110));
         return plan.Commit(bin,relay);
     }
     static string FindGame() {

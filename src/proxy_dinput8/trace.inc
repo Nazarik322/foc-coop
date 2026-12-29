@@ -44,30 +44,55 @@ static void TickTrace(const TickObjs& t) {
 
 static void KMirrorHostOp(BYTE* op, const char* cls);   // kmirror.inc
 // ---------------------------------------------------------------- Kismet activity (host)
-static bool g_isSeqClass[8192]; static bool g_seqClassKnown[8192]; static short g_seqCntOff[8192];   // g_tpTrigCount: scene.inc
+// A streamed package can reuse both the class ID and its allocation. Track
+// the registered name as well, and take a fresh counter baseline after reuse.
+struct TraceClass {
+    BYTE* cls;
+    int name,offset;
+    unsigned version;
+    bool sequence,event;
+};
+static TraceClass traceClasses[8192];
 static bool fuseActorClass[8192];
-static bool TraceIsSeqOp(BYTE* o) {
-    unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff;
-    if (!g_seqClassKnown[cid]) {
-        char cn[96] = ""; ClassNameOf(o, cn, sizeof(cn));
-        if (cn[0]) {
-            g_seqClassKnown[cid] = true;
-            fuseActorClass[cid] = !strcmp(cn,"TnInteractFuseBox") || !strcmp(cn,"TnWeaponFuse");
-            g_isSeqClass[cid] = strstr(cn, "SeqAct_") || strstr(cn, "SeqEvent_") || strstr(cn, "SeqCond_") || !strcmp(cn, "Sequence");
-            // 2026-10-24: events count their firings in SequenceEvent.TriggerCount, not in ActivateCount (+0x70), so the
-            // tracker never saw a Touch / Used event (the scene activator, scene.inc)
-            g_seqCntOff[cid] = 0x70;
-            if (strstr(cn, "SeqEvent_") && (g_tpTrigCount.off > 0 || MirrorPropFind("SequenceEvent", "TriggerCount", g_tpTrigCount)))
-                g_seqCntOff[cid] = (short)g_tpTrigCount.off;
-        }
-    }
-    return g_isSeqClass[cid];
+static unsigned TraceVersion(BYTE* o) {
+    return traceClasses[*(unsigned*)(o+0x14)&0x1fff].version;
 }
-static int TraceCount(BYTE* o) { unsigned cid = *(unsigned*)(o + 0x14) & 0x1fff; int off = g_seqCntOff[cid] ? g_seqCntOff[cid] : 0x70; return *(int*)(o + off); }
+static bool TraceIsSeqOp(BYTE* o) {
+    unsigned cid=*(unsigned*)(o+0x14)&0x1fff;
+    TraceClass& info=traceClasses[cid];
+    if(!info.cls || info.cls!=g_classObjById[cid] || info.name!=g_classNameById[cid]) {
+        info.cls=nullptr;
+        fuseActorClass[cid]=false;
+        if(!RegisteredClassCurrent(cid)) return false;
+        char cn[96]={};
+        if(!ClassNameOf(o,cn,sizeof(cn)) || !cn[0]) return false;
+        info.cls=g_classObjById[cid];info.name=g_classNameById[cid];++info.version;
+        fuseActorClass[cid]=!strcmp(cn,"TnInteractFuseBox") || !strcmp(cn,"TnWeaponFuse");
+        info.event=strstr(cn,"SeqEvent_")!=nullptr;
+        info.sequence=info.event || strstr(cn,"SeqAct_") || strstr(cn,"SeqCond_") || !strcmp(cn,"Sequence");
+        info.offset=info.event ? 0 : 0x70;
+    } else if((info.sequence || fuseActorClass[cid]) && !RegisteredClassCurrent(cid)) {
+        info.cls=nullptr;fuseActorClass[cid]=false;
+        return false;
+    }
+    // A cold reflection pass may precede the event property. ActivateCount
+    // is a different field. Never treat it as an event or replay the change
+    // from a placeholder value when TriggerCount becomes available.
+    if(info.event && !info.offset) {
+        if(g_tpTrigCount.off<=0 && !MirrorPropFind("SequenceEvent","TriggerCount",g_tpTrigCount)) return false;
+        if(g_tpTrigCount.off<=0) return false;
+        info.offset=g_tpTrigCount.off;
+    }
+    return info.sequence;
+}
+static int TraceCount(BYTE* o) {
+    int off=traceClasses[*(unsigned*)(o+0x14)&0x1fff].offset;
+    return *(int*)(o+off);
+}
 // Host-only sharing for standard ammo crates. A script notification by itself
 // does not prove a pickup: require the actual factory state transition.
 struct CrateSample {
-    BYTE* obj;
+    StoryObject crate;
     DWORD last;
     bool available;
     bool consumed(bool pickup,bool sleeping,DWORD now) {
@@ -79,11 +104,16 @@ static CrateSample crates[128];
 static int ncrates;
 static unsigned crateClass,weaponClass;
 static void WatchCrate(BYTE* obj) {
-    for(int i=0;i<ncrates;i++) if(crates[i].obj==obj) return;
-    if(ncrates>=128 || !IsObjFast(obj)) return;
+    if(!IsObjFast(obj)) return;
+    for(int i=0;i<ncrates;i++) if(crates[i].crate.object==obj) {
+        if(crates[i].crate.matches(obj)) return;
+        crates[i]=crates[--ncrates];
+        break;
+    }
+    if(ncrates>=128) return;
     char name[96]={};
     if(!ObjNameStr(obj,name,sizeof(name)) || strncmp(name,"TnAmmoCratePickupFactory",24)) return;
-    crates[ncrates++]={obj,0,false};
+    crates[ncrates++]={StoryObject::capture(obj),0,false};
 }
 static int InventoryObjectField(const char* owner,const char* field) {
     // A function local with the same name is not an object member.
@@ -137,8 +167,8 @@ static void ShareReserve(const TickObjs& t,BYTE* crate) {
 static void TickCrates(const TickObjs& t,DWORD now,bool preview=false) {
     bool blocked=!preview && (t.npc<2 || g_waitingGuest || g_loadFailed || TpAnyCinematic());
     for(int i=0;i<ncrates;) {
-        CrateSample& sample=crates[i]; BYTE* o=sample.obj;
-        if(!IsObjFast(o) || (*(unsigned*)(o+0x14)&0x1fff)!=crateClass) {
+        CrateSample& sample=crates[i]; BYTE* o=sample.crate.object;
+        if(!IsObjFast(o) || !sample.crate.matches(o) || (*(unsigned*)(o+0x14)&0x1fff)!=crateClass) {
             sample=crates[--ncrates];continue;
         }
         ++i;
@@ -271,8 +301,10 @@ struct WatchedOp {
     StoryObject op;
     unsigned watch;
     int count;
+    unsigned version;
     bool current() const {
-        return IsObjFast(op.object) && op.matches(op.object) && TraceIsSeqOp(op.object);
+        return IsObjFast(op.object) && op.matches(op.object) && TraceIsSeqOp(op.object) &&
+               TraceVersion(op.object)==version;
     }
 };
 static void TickKismetLog(const TickObjs& t,bool preview=false) {
@@ -339,7 +371,8 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         }
         auto found=have.find(o);
         bool known=found!=have.end();
-        if (known ? ops[found->second].op.matches(o) : nops>=12000) continue;
+        if (known ? (ops[found->second].op.matches(o) && ops[found->second].version==TraceVersion(o))
+                  : nops>=12000) continue;
         char nm[80]; if (!ObjNameStr(o, nm, sizeof(nm)) || !strncmp(nm, "Default__", 9)) continue;
         // A restart rebuilds the watch list after the engine may have already
         // fired the checkpoint chain. Record the baseline without replaying it.
@@ -348,7 +381,7 @@ static void TickKismetLog(const TickObjs& t,bool preview=false) {
         int slot=known ? found->second : nops++;
         if(!known) have.emplace(o,slot);
         WatchedOp& entry=ops[slot];
-        entry={StoryObject::capture(o),++watch,TraceCount(o)};
+        entry={StoryObject::capture(o),++watch,TraceCount(o),TraceVersion(o)};
         if(fuseAudit) AuditFuseOp(o,preview,true,entry.count,entry.watch);
     }
     if(preview && scanPos==0 && !lastCheck) Log("activity: solo baseline slots=%d",go->Num);

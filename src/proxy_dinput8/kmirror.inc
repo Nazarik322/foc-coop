@@ -122,7 +122,12 @@ static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismet
     char lab[96]; ObjLabel(op, lab, sizeof(lab));
     char map[96]; MapName(g_to, map, sizeof(map));
     if (!lab[0] || map[0] != 'L' || map[1] < '0' || map[1] > '9') return;
-    char msg[208]; int n = _snprintf_s(msg, _TRUNCATE, "FOCK1\n%s %d %s\n", lab, in, map);
+    static int sequence;
+    sequence=sequence>=2147483647?1:sequence+1;
+    char msg[240];
+    int n = g_readyEpoch>0 ?
+        _snprintf_s(msg,_TRUNCATE,"FOCK1\n%s %d %s %d:%d\n",lab,in,map,g_readyEpoch,sequence) :
+        _snprintf_s(msg,_TRUNCATE,"FOCK1\n%s %d %s\n",lab,in,map);
     if (n <= 0) return;
     unsigned attempts=0,ok=0;
     EnterCriticalSection(&g_syncCs);
@@ -133,20 +138,41 @@ static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismet
     LeaveCriticalSection(&g_syncCs);
     Log("kmirror: host op=%s input=%d attemptedMask=%x acceptedMask=%x",lab,in,attempts,ok);
 }
-// Network thread copies only text. Game thread owns the pending set and index.
+// Network thread validates the text without touching game objects. The game
+// thread owns the pending set and the per-label sequence history.
 // Never retain a UObject pointer while streamed levels can be unloaded.
-struct KmPacket { DWORD at; char text[208]; };
-struct KmPending { DWORD at; char label[96], map[96]; int input; bool needsScan; };
+struct KmPacket {
+    DWORD at; LONG generation;
+    char label[96],map[96];
+    int input,epoch,sequence;
+};
+struct KmPending : KmPacket { bool needsScan; };
 static KmPacket g_kmRx[256];
 static unsigned g_kmHead, g_kmTail;
 static void KMirrorQueue(const char* buf, int len) {
-    if (!g_kMirror || len <= 6 || len >= (int)sizeof(g_kmRx[0].text)) return;
+    if(!g_kMirror) return;
+    char text[240],*fields[4];
+    KmPacket pkt={};
+    int n=SyncFields(buf,len,text,fields);
+    if(n<2 || strlen(fields[0])>=sizeof(pkt.label) || !SyncNatural(fields[1],pkt.input) || pkt.input>1) return;
+    strcpy_s(pkt.label,fields[0]);
+    if(n>=3) {
+        if(strlen(fields[2])>=sizeof(pkt.map)) return;
+        strcpy_s(pkt.map,fields[2]);
+    }
+    if(n>=3 && (pkt.map[0]!='L' || pkt.map[1]<'0' || pkt.map[1]>'9')) return;
+    if(n==4 && !SyncOrder(fields[3],pkt.epoch,pkt.sequence)) return;
     EnterCriticalSection(&g_syncCs);
     if (g_kmHead - g_kmTail == 256) ++g_kmTail;
-    KmPacket& pkt = g_kmRx[g_kmHead++ % 256];
-    pkt.at = GetTickCount();
-    memcpy(pkt.text, buf, len); pkt.text[len] = 0;
+    pkt.at=GetTickCount();pkt.generation=g_syncGeneration;
+    g_kmRx[g_kmHead++ % 256]=pkt;
     LeaveCriticalSection(&g_syncCs);
+}
+static bool KmSameTarget(const KmPacket& a,const KmPacket& b) {
+    return a.epoch==b.epoch && !strcmp(a.map,b.map) && !strcmp(a.label,b.label);
+}
+static bool KmCurrent(const KmPending& p,const char* map) {
+    return (!p.epoch || p.epoch==g_guestLoadedEpoch) && !strcmp(p.map,map);
 }
 static bool KmMatches(BYTE* obj, const KmPending& p) {
     if (!IsObjFast(obj) || !TraceIsSeqOp(obj)) return false;
@@ -163,25 +189,38 @@ static bool KmAllowed(BYTE* obj, const KmPending& p, DWORD now) {
 }
 static void TickKMirrorGuest(const TickObjs& t) {
     static std::unordered_map<std::string, int> ops;
+    static StoryLabelFilter names;
     static char indexedMap[96] = "";
     static KmPending pending[256];
+    static KmPacket latest[256];
+    static unsigned nextLatest;
     static int count, cursor, end;
     static int indexedSize;
     static DWORD scannedAt, lastTry;
     static int appliedLoad;
     static LONG connection;
-    const bool reset=connection!=g_syncGeneration || (appliedLoad>0 && appliedLoad!=g_guestLoadedEpoch);
+    const LONG generation=g_syncGeneration;
+    const bool reconnect=connection!=generation;
+    const bool reset=reconnect || (appliedLoad>0 && appliedLoad!=g_guestLoadedEpoch);
     if(reset) {
-        count=cursor=end=indexedSize=0; scannedAt=lastTry=0; indexedMap[0]=0; ops.clear();
+        int keep=0;
+        if(!reconnect) for(int i=0;i<count;++i)
+            if(pending[i].epoch && pending[i].epoch>=g_guestLoadedEpoch) pending[keep++]=pending[i];
+        count=keep; cursor=end=indexedSize=0; scannedAt=lastTry=0; indexedMap[0]=0; ops.clear();
+        if(reconnect) {nextLatest=0;memset(latest,0,sizeof(latest));}
     }
-    connection=g_syncGeneration;appliedLoad=g_guestLoadedEpoch;
+    connection=generation;appliedLoad=g_guestLoadedEpoch;
     KmPacket batch[16]; int received = 0;
-    if (!g_syncOn) return;
     EnterCriticalSection(&g_syncCs);
-    if (reset || !g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
-    while (g_kmTail != g_kmHead && received < 16) batch[received++] = g_kmRx[g_kmTail++ % 256];
+    if (!g_syncOn || !g_kMirror || t.ngame > 0) g_kmTail = g_kmHead;
+    while (g_kmTail != g_kmHead && received < 16 && generation==g_syncGeneration) {
+        const KmPacket& pkt=g_kmRx[g_kmTail++ % 256];
+        if(pkt.generation!=generation || (reset && !pkt.epoch) ||
+           (pkt.epoch && pkt.epoch<g_guestLoadedEpoch)) continue;
+        batch[received++]=pkt;
+    }
     LeaveCriticalSection(&g_syncCs);
-    if (!g_kMirror || t.ngame > 0) {
+    if (!g_syncOn || !g_kMirror || t.ngame > 0) {
         count = end = 0; indexedMap[0] = 0;
         return;
     }
@@ -200,17 +239,25 @@ static void TickKMirrorGuest(const TickObjs& t) {
         strncpy_s(indexedMap, map, _TRUNCATE);
     }
     bool ready = false;
-    for (int i = 0; story && i < t.npc; ++i)
+    for (int i = 0; story && !StoryLoadBlocked() && i < t.npc; ++i)
         if (IsObjFast(t.pc[i]) && IsLocalPC(t.pc[i]) && PawnOf(t.pc[i])) { ready = true; break; }
     for (int i = 0; i < received; ++i) {
-        KmPending p = {}; p.at = batch[i].at;
-        int n = sscanf_s(batch[i].text + 6, "%95s %d %95s", p.label, (unsigned)sizeof(p.label),
-                         &p.input, p.map, (unsigned)sizeof(p.map));
-        if (n == 2 && ready) strncpy_s(p.map, map, _TRUNCATE); // legacy, only when already in play
-        if (n < 2 || p.input < 0 || p.input > 1 || p.map[0] != 'L' || p.map[1] < '0' || p.map[1] > '9') continue;
+        KmPending p={};
+        static_cast<KmPacket&>(p)=batch[i];
+        if(!p.map[0]) {
+            if(!ready) continue;
+            strncpy_s(p.map,map,_TRUNCATE);
+        }
+        if(p.sequence) {
+            KmPacket* last=nullptr;
+            for(auto& seen:latest) if(KmSameTarget(p,seen)) {last=&seen;break;}
+            if(last && p.sequence<=last->sequence) continue;
+            if(!last) last=&latest[nextLatest++%256];
+            *last=p;
+        }
         // Only the most recent visibility/material state matters while loading.
         int j = 0;
-        while (j < count && (strcmp(pending[j].map, p.map) || strcmp(pending[j].label, p.label))) ++j;
+        while(j<count && !KmSameTarget(pending[j],p)) ++j;
         // A positive index only proves uniqueness at the time of its scan.
         // Recheck the next request even if a package reused an existing slot
         // without changing GObjects.Num. Coalesce arrivals in the same scan.
@@ -232,14 +279,20 @@ static void TickKMirrorGuest(const TickObjs& t) {
     if (ready && !end) {
         bool scan=false;
         for (int i = 0; i < count; ++i) {
-            if (strcmp(pending[i].map, map)) continue;
+            if(!KmCurrent(pending[i],map)) continue;
             auto indexed = ops.find(pending[i].label);
             bool hit=indexed!=ops.end() && indexed->second>=0;
-            if(hit ? pending[i].needsScan : now-scannedAt>=1500) {scan=true;break;}
+            // Only a previously attempted lookup should wait for streamed
+            // assets. An unrelated cooldown can outlast a camera impulse.
+            if(pending[i].needsScan || (!hit && now-scannedAt>=1500)) {scan=true;break;}
         }
         if(scan) {
-            ops.clear(); cursor=0; end=go->Num;
-            for(int i=0;i<count;++i) if(!strcmp(pending[i].map,map)) pending[i].needsScan=false;
+            ops.clear(); cursor=0; end=go->Num; names={};
+            for(int i=0;i<count;++i) if(KmCurrent(pending[i],map)) {
+                names.add(pending[i].label);
+                ops.emplace(pending[i].label,-1);
+                pending[i].needsScan=false;
+            }
         }
     }
     if (ready && end) {
@@ -247,9 +300,10 @@ static void TickKMirrorGuest(const TickObjs& t) {
         while (cursor < end && cursor < go->Num && budget-- > 0) {
             int idx = cursor++;
             BYTE* o = (BYTE*)go->Data[idx];
-            if (!o || !TraceIsSeqOp(o)) continue;
+            if (!o || !TraceIsSeqOp(o) || !names.possible(o)) continue;
             char lab[96] = ""; ObjLabel(o, lab, sizeof(lab));
-            if (lab[0] && !ops.emplace(lab, idx).second) ops[lab] = -1;
+            auto requested=ops.find(lab);
+            if(requested!=ops.end()) requested->second=requested->second==-1 ? idx : -2;
         }
         if (cursor >= end || cursor >= go->Num) { end = 0; scannedAt = now; }
         else if (!received && now - lastTry < 250) return;
@@ -261,7 +315,7 @@ static void TickKMirrorGuest(const TickObjs& t) {
         if (now - p.at >= 30000) { Log("kmirror: expired %s on %s", p.label, p.map); continue; }
         // A streamed package can reuse the same label. Wait for the full
         // scan and retry ambiguous labels once a package has unloaded.
-        if (ready && !end && !p.needsScan && budget && !strcmp(map, p.map)) {
+        if (ready && !end && !p.needsScan && budget && KmCurrent(p,map) && generation==g_syncGeneration) {
             auto it = ops.find(p.label);
             if (it != ops.end() && it->second >= 0) {
                 int slot = it->second;

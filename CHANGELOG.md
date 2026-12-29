@@ -1,29 +1,27 @@
-# FoC Co-op 1.1.0
+# FoC Co-op 1.1.1
 
 [Русский](README.ru.md) · [English](README.md) · [Проверка / Verification](docs/testing.md)
 
 ## Русский
 
-Один менеджер для установки, ремонта, удаления и диагностики. Номер версии виден в меню, окне менеджера и игровых журналах.
+**Предварительный выпуск.** У всех участников должен быть один и тот же `FoCCoop-1.1.1.exe`. Один менеджер устанавливает, проверяет и удаляет мод, а также сохраняет диагностические журналы.
 
-- **Перезапуски.** Добавлена защита от обращения к отсутствующему диалогу обучения на хосте. Новый цикл загрузки сбрасывает готовность. Замена локального контроллера и повторный ID игрока больше не дают преждевременно запустить миссию.
-- **Мир и HUD.** Мод отслеживает владельца паузы и своих маркеров. Совпадающие имена объектов после подгрузки проверяются повторно. Локальные маркеры сохраняются при совпадении номеров.
-- **Кооператив.** Обновлены расположение кнопок, подтверждение выбора главы, отображение сложности, фокус и длинные имена на кириллице.
-- **Сеть.** Гость пропускает повторное копирование неизменившегося снимка. Статистика прежней загрузки не подменяет подтверждение новой.
-- **Kismet.** При замене объекта мод заново считывает начальный счётчик. Перестановка объектов GameInfo при подгрузке сохраняет историю активаций.
-- **Диагностика.** Экспорт включает локальные замеры гостя и события предохранителя. Если оба игрока включили статистику, случайная метка связывает два журнала одного прогона.
+- **Перезапуски.** Добавлена проверка диалога обучения на хосте. При смене мира или соединения мод заново проверяет готовность игроков. Действия от предыдущей загрузки не должны попадать в следующую сцену.
+- **Сеть.** Новые пакеты координат и визуальных событий привязаны к загрузке. Для неподвижного персонажа частота отчётов снижена с 8 до 4 в секунду. При кратком отказе отправки relay повторяет доставку визуальных событий по порядку в пределах 250 мс.
+- **Камера и движение.** Исправлены возврат камеры после ролика, перенос таймеров между персонажами и повторные попытки перемещения при смене соединения.
+- **HUD и лобби.** Уточнены выбор главы, отображение готовности и длинных имён. Мод сохраняет локальные цели при совпадении номеров и ищет объекты для всей группы меток за один проход.
+- **Диагностика.** Добавлены наблюдения за сюжетным предохранителем. Экспорт выполняется в фоне. Сравнение двух журналов отмечает неполные данные и несовпадающие сеансы.
 
-Проверено локально, в том числе обновление с 1.0.9 и восстановление меню. Предохранитель после рестарта остаётся открытой проблемой. Проверки в игре, замеры FPS и задержки через Steam впереди.
+На локальных стендах проверены установка, обновление, откат при сбое, игровые сценарии с имитацией объектов UE3 и обмен через имитатор relay. В *The Exodus* нужны два ПК для проверки вылета хоста после **Restart Level** и предохранителя после **Restart Checkpoint**.
 
 ## English
 
-One manager installs, repairs and removes the mod and exports diagnostics. The menu, manager and gameplay log share one version number.
+**Pre-release.** Use the same `FoCCoop-1.1.1.exe` on every PC. One manager installs, repairs and removes the mod and saves diagnostic logs.
 
-- **Restarts.** Guarded the missing tutorial dialog on the host. A new load resets readiness. Replaced local controllers and duplicate player IDs can no longer release the load early.
-- **World and HUD.** The mod tracks ownership of pauses and mirrored markers, rechecks duplicate labels after streaming and keeps native markers when IDs collide.
-- **Co-op.** Revised the button layout, chapter confirmation, difficulty labels, focus feedback and long Cyrillic names.
-- **Network.** Guests skip repeat copies of unchanged snapshots. Progress from a previous load cannot replace a new load acknowledgement.
-- **Kismet.** The mod reads a fresh activation counter for a replacement object and keeps tracking active operations when GameInfo objects change order during streaming.
-- **Diagnostics.** Exports include local guest samples and fuse events. When both players enable stats, a random label links their logs for comparison.
+- **Restarts.** The host checks that the tutorial dialog exists. A world or connection change renews readiness checks. The guest processes the new load before applying queued effects.
+- **Networking.** Position and visual updates carry load identifiers. Stationary players send four reports per second, down from eight. The relay retries briefly blocked visual events in order for up to 250 ms.
+- **Camera and movement.** Fixed camera restoration after a cutscene, timers carrying over to replacement players, and repeated movement attempts during a reconnect.
+- **HUD and lobby.** Improved chapter selection, readiness display and long names. Local objectives survive ID collisions. A single object scan resolves a batch of marker targets.
+- **Diagnostics.** Added story fuse observations and background log export. Paired reports flag incomplete data and conflicting sessions.
 
-Offline checks include upgrading from 1.0.9 and restoring the original menu. The missing fuse remains open. In-game verification, frame rate and Steam latency measurements are pending.
+Offline checks cover installation, upgrade, rollback on failure, simulated UE3 objects and mock relay traffic. The host crash after **Restart Level** and the fuse after **Restart Checkpoint** still need a two-PC run in *The Exodus*.

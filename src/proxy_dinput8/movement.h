@@ -22,10 +22,10 @@ struct Trail {
         if (!Valid(p)) { count=0; return; }
         if (count) {
             unsigned elapsed=now-at(0).at;
-            if (elapsed<100) return;
             const float* q=at(0).xyz;
             if (elapsed>500 || std::fabs(q[2]-p[2])>200 ||
                 std::fabs(q[0]-p[0])>900 || std::fabs(q[1]-p[1])>900) count=0;
+            else if (elapsed<100) return;
         }
         Point& next=samples[head++ % capacity];
         std::memcpy(next.xyz,p,sizeof(next.xyz)); next.at=now;
@@ -39,10 +39,11 @@ struct Trail {
         }
         return false;
     }
-    // Prefer a point the anchor actually occupied on the same elevation.
-    bool previous(const float* p, unsigned now, float* out, unsigned skip=0,
-                  bool allowWaiting=false, unsigned* sampled=nullptr) const {
-        if (!stable(p,now)) return false;
+    // Visit each candidate at most once, even if a long wait left dozens
+    // of identical blocked points. The caller must not mutate this trail.
+    struct Search { unsigned index, horizon; };
+    Search search(const float* p, unsigned now, bool allowWaiting) const {
+        if (!stable(p,now)) return {count,0};
         // A stopped leader can outwait the fall detector or a scripted input
         // lock. Only extend the age of the final approach while they remain
         // still, without a gap, jump or barrier in the recording.
@@ -53,14 +54,17 @@ struct Trail {
             if (dx*dx+dy*dy>96*96 || std::fabs(q.xyz[2]-p[2])>45.f) break;
             held=now-q.at;
         }
-        const unsigned horizon=held>6600?9000:held+2400;
-        for (unsigned i=0;i+1<count && now-at(i).at<=horizon; ++i) {
-            const float* q=at(i).xyz;
+        return {0,held>6600?9000:held+2400};
+    }
+    bool next(Search& cursor,const float* p,unsigned now,float* out,unsigned* sampled=nullptr) const {
+        while (cursor.index+1<count) {
+            const Point& current=at(cursor.index++);
+            if (now-current.at>cursor.horizon) break;
+            const float* q=current.xyz;
             float x=q[0]-p[0], y=q[1]-p[1], r=x*x+y*y;
             if (std::fabs(q[2]-p[2])>65) break;
-            if (r>=320*320 && r<=1000*1000 && std::fabs(at(i+1).xyz[2]-q[2])<=45) {
-                if (skip) { --skip; continue; }
-                if (sampled) *sampled=at(i).at;
+            if (r>=320*320 && r<=1000*1000 && std::fabs(at(cursor.index).xyz[2]-q[2])<=45) {
+                if (sampled) *sampled=current.at;
                 std::memcpy(out,q,3*sizeof(float)); out[2]+=20; return true;
             }
         }
