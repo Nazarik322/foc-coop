@@ -16,7 +16,7 @@ STUB = r'''
 struct TickObjs { int ngame, npc; BYTE* pc[1]; };
 struct TArr { int Num; void** Data; };
 struct Obj { const char* name; const char* cls; };
-static void* slots[16385];
+static void* slots[16390];
 static TArr data = {16385, slots};
 static DWORD clockMs;
 #define GetTickCount() clockMs
@@ -102,6 +102,24 @@ int main() {
     slots[1] = &other;
     tick(1800); tick(); tick();
     assert(accepted==4 && lastInput==0);
+    // A second streamed package may occupy an existing slot after the
+    // first successful match. No map, epoch or array size has changed.
+    slots[1] = &duplicate;
+    send("Toggle_1 1 L04"); tick(); tick(); tick();
+    if(accepted!=4) {puts("FAIL: cached visual label reused after duplicate streamed in");return 1;}
+    slots[1] = &other; tick(1800); tick(); tick();
+    assert(accepted==5 && lastInput==1);
+    puts("PASS: revalidate a previously unique label after slot reuse");
+    // Streaming can grow GObjects for several consecutive ticks. Keep
+    // advancing through the old range and check the appended slots too.
+    send("Toggle_1 0 L04"); tick();
+    int start=scanned;
+    slots[data.Num++] = &duplicate; tick();
+    slots[data.Num++] = &other; tick();
+    assert(accepted==5 && scanned-start==8195);
+    data.Num=16385;tick();tick();tick();
+    assert(accepted==6 && lastInput==0);
+    puts("PASS: scan growth, a duplicate in the new tail and recovery after shrink");
     DeleteCriticalSection(&g_syncCs);
 }
 '''

@@ -24,12 +24,12 @@ static unsigned ClassIdByName(const char* s){return !strcmp(s,"TargetPoint") ? 1
 static void* actors[3]={obj[2],obj[6],obj[7]};
 static TArr all={actors,3,3};
 static TArr* GObj(){return &all;}
-BYTE* FindObjByLabel(const char* s){return loaded || !strcmp(s,"Door_2")?obj[2]:nullptr;}
+BYTE* FindObjByLabel(const char* s,bool unique){assert(unique);return loaded || !strcmp(s,"Door_2")?obj[2]:nullptr;}
 BYTE* FindInstanceOfClass(const char*,BYTE** cls){*cls=obj[3];return obj[4];}
 const char* markerType="TnObjectiveMarkerTypeGoal";
 const char* ownerType="TnPanel";
 void ClassNameOf(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[2]?ownerType:markerType);}
-void ObjLabel(BYTE*,char* s,size_t n){strcpy_s(s,n,"Door_1");}
+void ObjLabel(BYTE* p,char* s,size_t n){strcpy_s(s,n,p==obj[7]?"Door_2":"Door_1");}
 void* GameRealloc(void*,int){return nullptr;}
 struct FStr {wchar_t* Data;int Num,Max;};
 bool Rd(const void* ptr,size_t){return ptr!=nullptr;}
@@ -92,6 +92,15 @@ int main(){
     int ambiguous=0;
     for(int k:{2,6}) {*(unsigned*)(obj[k]+0x14)=17;LocOf(obj[k])[0]=1500.f;}
     assert(!MarkerActor("Door_2","TargetPoint",1501,0,0,ambiguous) && ambiguous==1);
+    int failures=0;
+    if(MarkerActor("Door_1","TargetPoint",1501,0,0,ambiguous)) {
+        puts("FAIL: first duplicate exact marker selected"); ++failures;
+    }
+    *(unsigned*)(obj[7]+0x14)=17;LocOf(obj[7])[0]=1500.f;
+    if(MarkerActor("Door_2","TargetPoint",1501,0,0,ambiguous)!=obj[7]) {
+        puts("FAIL: unique exact marker hidden by two earlier nearby actors"); ++failures;
+    }
+    *(unsigned*)(obj[7]+0x14)=0;
     LocOf(obj[6])[0]=1900.f;
     assert(MarkerActor("Door_2","TargetPoint",1501,0,0,ambiguous)==obj[2]);
     assert(!MarkerActor("Door_2","TnPlayerPawn",1501,0,0,ambiguous));
@@ -139,6 +148,21 @@ int main(){
     ApplyMarkers(obj[0],"\nmk=Door_1,TnObjectiveMarkerTypeGoal,5\nmk=Door_2,TnObjectiveMarkerTypeGoal,6\n",22,3);
     assert(a->Num==2 && *(int*)(obj[1]+0x10)==17);
     ApplyMarkers(obj[0],"\nmkdone=1\n",22,4);assert(a->Num==1);
+    // Native IDs are not reserved for us. Even an empty host update must
+    // preserve a native row, including when a mirrored wire ID collides.
+    loaded=true;
+    *(int*)(obj[1]+0x10)=1005;
+    *(BYTE**)(obj[1]+0xc)=obj[12];
+    ApplyMarkers(obj[0],text,22,5);
+    if(a->Num!=2 || *(int*)(obj[1]+0x10)!=1005 || *(int*)(obj[1]+0x1c+0x10)==1005) {
+        puts("FAIL: local marker lost or ID reused on collision"); ++failures;
+    }
+    ApplyMarkers(obj[0],"\nmkdone=1\n",22,6);
+    if(a->Num!=1 || *(BYTE**)(obj[1]+0xc)!=obj[12]) {
+        puts("FAIL: empty host update removed a native marker"); ++failures;
+    }
+    if(failures) return 1;
+    puts("PASS: native marker ownership, ID collision and order-independent landmark matches");
     TickObjs t={1,2,{obj[5],obj[6],obj[7],obj[8]}};
     a->Num=0;
     previewEvents.note("SeqEvent_PickupStatusChange");

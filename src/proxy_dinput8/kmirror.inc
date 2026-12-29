@@ -136,7 +136,7 @@ static void KMirrorHostOp(BYTE* op, const char* cls) {   // trace.inc TickKismet
 // Network thread copies only text. Game thread owns the pending set and index.
 // Never retain a UObject pointer while streamed levels can be unloaded.
 struct KmPacket { DWORD at; char text[208]; };
-struct KmPending { DWORD at; char label[96], map[96]; int input; };
+struct KmPending { DWORD at; char label[96], map[96]; int input; bool needsScan; };
 static KmPacket g_kmRx[256];
 static unsigned g_kmHead, g_kmTail;
 static void KMirrorQueue(const char* buf, int len) {
@@ -166,12 +166,13 @@ static void TickKMirrorGuest(const TickObjs& t) {
     static char indexedMap[96] = "";
     static KmPending pending[256];
     static int count, cursor, end;
+    static int indexedSize;
     static DWORD scannedAt, lastTry;
     static int appliedLoad;
     static LONG connection;
     const bool reset=connection!=g_syncGeneration || (appliedLoad>0 && appliedLoad!=g_guestLoadedEpoch);
     if(reset) {
-        count=cursor=end=0; scannedAt=lastTry=0; indexedMap[0]=0; ops.clear();
+        count=cursor=end=indexedSize=0; scannedAt=lastTry=0; indexedMap[0]=0; ops.clear();
     }
     connection=g_syncGeneration;appliedLoad=g_guestLoadedEpoch;
     KmPacket batch[16]; int received = 0;
@@ -210,6 +211,10 @@ static void TickKMirrorGuest(const TickObjs& t) {
         // Only the most recent visibility/material state matters while loading.
         int j = 0;
         while (j < count && (strcmp(pending[j].map, p.map) || strcmp(pending[j].label, p.label))) ++j;
+        // A positive index only proves uniqueness at the time of its scan.
+        // Recheck the next request even if a package reused an existing slot
+        // without changing GObjects.Num. Coalesce arrivals in the same scan.
+        p.needsScan=j<count ? pending[j].needsScan : true;
         if (j == 256) {
             memmove(pending, pending + 1, 255 * sizeof(*pending)); j = 255;
         } else if (j == count) ++count;
@@ -218,13 +223,23 @@ static void TickKMirrorGuest(const TickObjs& t) {
     // Scan in slices, including while a retry is waiting. Do not retain an
     // old object's address when the engine reuses its slot between frames.
     TArr* go = GObj();
-    if (!go || !go->Data) return;
-    if (ready && !end && now - scannedAt >= 1500) {
+    if (!go || !go->Data || go->Num<=0) return;
+    if(end && go->Num>end) {
+        indexedSize=end=go->Num;
+    } else if(indexedSize!=go->Num) {
+        indexedSize=go->Num; end=0; ops.clear(); scannedAt=now-1500;
+    }
+    if (ready && !end) {
+        bool scan=false;
         for (int i = 0; i < count; ++i) {
             if (strcmp(pending[i].map, map)) continue;
             auto indexed = ops.find(pending[i].label);
-            if (indexed != ops.end() && indexed->second >= 0) continue;
-            ops.clear(); cursor = 0; end = go->Num; break;
+            bool hit=indexed!=ops.end() && indexed->second>=0;
+            if(hit ? pending[i].needsScan : now-scannedAt>=1500) {scan=true;break;}
+        }
+        if(scan) {
+            ops.clear(); cursor=0; end=go->Num;
+            for(int i=0;i<count;++i) if(!strcmp(pending[i].map,map)) pending[i].needsScan=false;
         }
     }
     if (ready && end) {
@@ -246,7 +261,7 @@ static void TickKMirrorGuest(const TickObjs& t) {
         if (now - p.at >= 30000) { Log("kmirror: expired %s on %s", p.label, p.map); continue; }
         // A streamed package can reuse the same label. Wait for the full
         // scan and retry ambiguous labels once a package has unloaded.
-        if (ready && !end && budget && !strcmp(map, p.map)) {
+        if (ready && !end && !p.needsScan && budget && !strcmp(map, p.map)) {
             auto it = ops.find(p.label);
             if (it != ops.end() && it->second >= 0) {
                 int slot = it->second;

@@ -256,7 +256,7 @@ static void TickPartyUI(const TickObjs& t) {
         connected=false; failedMovie=nullptr; failures=0;
         static DWORD sentAt=0;
         if (g_relayGo[0] && now-sentAt>1500) {
-            bool guest=g_lobbyRole==2 && StoryGuestLoaded();
+            bool guest=g_lobbyRole==2 && GuestAckReady(t);
             int seq=atoi(g_relayGo);
             if(seq>0 && (guest || g_lobbyRole==1)) {
                 if(!(partyMetrics && CampaignMetrics(t,seq,guest)) && guest) {

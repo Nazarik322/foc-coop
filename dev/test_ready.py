@@ -20,7 +20,7 @@ static char guestWorldMap[96];
 static char level[96]="L01_Test";
 static bool movie=false, spawned=true;
 static BYTE objects[10][1024];
-struct TickObjs { int npc,ngame,nuworld,nworld; BYTE *pc[3], *uworld[1], *world[1], *game[2]; };
+struct TickObjs { int npc,ngame,nuworld,nworld; BYTE *pc[4], *uworld[1], *world[1], *game[2]; };
 static TickObjs host={2,1,1,1,{objects[0],objects[1],objects[2]},{objects[3]},{objects[4]},{objects[6]}};
 static BYTE** pauser=(BYTE**)(objects[4]+0x394);
 static BYTE* localPC=objects[0];
@@ -143,6 +143,38 @@ int main(){
     report(1,level,old);report(2,level,old);step(true);assert(!g_loadReady);
     report(1);report(2);step(true);clockMs+=500;step(false);
     puts("PASS: delayed local PlayerID, Steam quorum, same-map checkpoint, stale restart reports");
+    int failures=0;
+    localPC=objects[1];g_syncPeers[0].seen=clockMs;
+    SendReady(host,level,g_readyEpoch);assert(StoryGuestLoaded());
+    clockMs+=50;packet[0]=0;
+    localPC=objects[8];SendReady(host,level,g_readyEpoch);
+    if(StoryGuestLoaded() || packet[0]) {puts("FAIL: stale guest ready during controller gap"); ++failures;}
+    localPC=objects[1];clockMs+=250;
+    SendReady(host,level,g_readyEpoch);assert(StoryGuestLoaded());
+    clockMs+=50;SendReady(host,"L08_Test",g_readyEpoch);
+    if(StoryGuestLoaded()) {puts("FAIL: stale guest ready after map mismatch"); ++failures;}
+    clockMs+=250;SendReady(host,level,g_readyEpoch);assert(GuestAckReady(host));
+    objects[1][4]++; // address reused with a new packed FName
+    assert(!GuestAckReady(host) && !StoryGuestLoaded());
+    clockMs+=250;SendReady(host,level,g_readyEpoch);assert(GuestAckReady(host));
+    objects[1][0]=42;
+    assert(!GuestAckReady(host));objects[1][0]=11;
+    clockMs+=250;SendReady(host,level,g_readyEpoch);assert(GuestAckReady(host));
+    ++g_syncGeneration;assert(!GuestAckReady(host));
+    localPC=objects[0];clockMs+=250;
+    // A transitioning world can expose the local PC twice. A full guest
+    // roster alone must not release an ambiguous world.
+    strcpy_s(level,"L08_Test");step(true);
+    host.pc[3]=objects[0];host.npc=4;
+    report(1);report(2);TickWaitGuest(host);clockMs+=600;TickWaitGuest(host);
+    if(!g_waitingGuest || g_releaseEpoch) {puts("FAIL: released with duplicate local controller"); ++failures;}
+    host.npc=3;host.pc[3]=nullptr;
+    if(failures) return 1;
+    report(1);report(2);step(true);clockMs+=500;step(false);
+    strcpy_s(level,"L09_Test");step(true);
+    objects[0][0]=11;report(1);report(2);step(true);clockMs+=500;step(true);
+    objects[0][0]=0;report(1);report(2);step(true);clockMs+=500;step(false);
+    puts("PASS: controller loss, map mismatch, ambiguous local roster and recovery");
     DeleteCriticalSection(&g_syncCs);
     puts("PASS readiness: multi-guest, map/reload, stale, pre-spawn, duplicate ID, movie, 60s abort, dropped peer, release, guest, solo");
 }
@@ -152,7 +184,7 @@ def main(root):
     s=(root/'src/proxy_dinput8/sync.inc').read_text(encoding='utf8')
     code = '\n'.join(s[s.index(start):s.index(end,s.index(start))] for start,end in [
         ('struct GuestReady','static void TexSyncQueue'),
-        ('static void SendReady','// ---------------------------------------------------------------- Escalation:'),
+        ('static BYTE* GuestLoadController','// ---------------------------------------------------------------- Escalation:'),
         ('static volatile LONG g_waitingGuest','// ---------------------------------------------------------------- calling script')])
     vc=Path(r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars32.bat')
     with tempfile.TemporaryDirectory() as d:
